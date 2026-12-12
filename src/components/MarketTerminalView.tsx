@@ -1,0 +1,4802 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUpRight,
+  Bell,
+  BellOff,
+  BookOpen,
+  Brush,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Crosshair,
+  Expand,
+  History,
+  Loader2,
+  Pencil,
+  Plus,
+  Radar,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Star,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { TradingViewChart } from './TradingViewChart';
+import { SentimentLayerPanel } from './SentimentLayerPanel';
+import { SymbolQuickSwitcher } from './SymbolQuickSwitcher';
+import { ImmersiveChartOverlay } from './ImmersiveChartOverlay';
+import { ChartAiCopilotPlugin } from './ChartAiCopilotPlugin';
+import { IndicatorSelectorModal } from './IndicatorSelectorModal';
+import { StrategyRadarPanel } from './StrategyRadarPanel';
+import { STRATEGY_MODE_LABELS } from '../quant/backtest';
+import {
+  DEFAULT_RADAR_SYMBOLS,
+  DEFAULT_RADAR_THRESHOLDS,
+  isTradableRadarSymbol,
+  normalizeBalanceAssetToRadarSymbol,
+} from '../quant/radarEngine';
+import {
+  ALL_TIMEFRAMES,
+  ASSET_CLASS_LABELS,
+  SYMBOLS,
+  getSymbolMeta,
+  inferSymbolMeta,
+  isPerpetualSymbol,
+  type SymbolMeta,
+} from '../quant/marketGenerator';
+import {
+  POSITION_ACTION_META,
+  anchorTradeFillsToCandles,
+  convertPaperOrdersToFills,
+} from '../quant/positionCost';
+import { getAdjacentSymbol, searchSymbols } from '../quant/symbolSearch';
+import { validateOrderRisk } from '../quant/risk';
+import {
+  computePresetTpSlPrice,
+  resolveOpeningDirection,
+  validateTpSlLevels,
+} from '../quant/tpSl';
+import { normalizeVenueOrder } from '../quant/venues';
+import type {
+  AnchoredSentimentEvent,
+  AnchoredTradeFill,
+  AssetClass,
+  BacktestResult,
+  Candle,
+  ChartAiModelPreset,
+  ChartAiPriceLevel,
+  ChartIndicatorId,
+  ChartQuickOrderIntent,
+  ChartSelectedRegion,
+  ExchangeAdapterInfo,
+  ExchangeId,
+  ExecutionMode,
+  ExecutionStatusPayload,
+  FuturesMarginMode,
+  FuturesOrderAction,
+  LiveAccountSnapshot,
+  MarketDataSource,
+  MarketSearchHit,
+  MarketTicker,
+  MarketType,
+  MaStrategyConfig,
+  OrderRecord,
+  OrderRequest,
+  OrderSide,
+  OrderType,
+  PositionRecord,
+  RadarHoldingInput,
+  RadarScanResult,
+  RadarThresholds,
+  RadarTicketPrefill,
+  RiskAuditEvent,
+  RiskConfig,
+  StrategyStudyAlert,
+  SymbolId,
+  SymbolTradeHistoryPayload,
+  Timeframe,
+  VenueBalanceItem,
+} from '../quant/types';
+
+interface MarketTerminalViewProps {
+  activeSymbol: SymbolId;
+  activeTimeframe: Timeframe;
+  activeExchange: ExchangeId;
+  catalogSymbols: SymbolMeta[];
+  executionMode: ExecutionMode;
+  executionStatus: ExecutionStatusPayload | null;
+  adapters: ExchangeAdapterInfo[];
+  tickers: Record<SymbolId, MarketTicker>;
+  candles: Candle[];
+  backtestPreview: BacktestResult;
+  strategyConfig: MaStrategyConfig;
+  riskConfig: RiskConfig;
+  positions: PositionRecord[];
+  orders: OrderRecord[];
+  riskEvents: RiskAuditEvent[];
+  cashUsdt: number;
+  totalEquityUsdt: number;
+  dailyPnlPct: number;
+  liveAccountSnapshot: LiveAccountSnapshot | null;
+  syncingLiveAccount: boolean;
+  liveTradeHistory: SymbolTradeHistoryPayload | null;
+  loadingLiveTrades: boolean;
+  manualCostOverrides: Record<string, number>;
+  liveTpSlOverrides?: Record<string, { takeProfitPrice?: number; stopLossPrice?: number }>;
+  onSyncLiveAccount: (venueId?: ExchangeId) => void;
+  onRefreshLiveTrades: () => void;
+  onSetManualCost: (symbolOrAsset: string, price: number | null) => void;
+  onUpdatePositionTpSl?: (
+    symbol: SymbolId,
+    side: 'LONG' | 'SHORT',
+    updates: { takeProfitPrice?: number | null; stopLossPrice?: number | null }
+  ) => void;
+  autoTradingEnabled: boolean;
+  circuitBreakerTripped: boolean;
+  dataSource: MarketDataSource;
+  sentimentEvents: AnchoredSentimentEvent[];
+  sentimentMeta: {
+    saTicker: string;
+    saLabel: string;
+    isProxy: boolean;
+    sourceMode: 'live-multi-source' | 'live-seeking-alpha' | 'unavailable';
+    activeProviders: {
+      id: string;
+      name: string;
+      shortLabel: string;
+      count: number;
+      ok: boolean;
+    }[];
+    message: string | null;
+  };
+  loadingSentiment: boolean;
+  analyzingEventId: string | null;
+  analysisError: string | null;
+  onRefreshSentiment: () => void;
+  onAnalyzeSentimentEvent: (ev: AnchoredSentimentEvent) => void;
+  onAddSubscriberNote: (note: {
+    title: string;
+    summary: string;
+    publishedAt: number;
+    author: string;
+    quantRating: string;
+  }) => void;
+  onSelectSymbol: (s: SymbolId) => void;
+  onSelectRemoteHit: (hit: MarketSearchHit) => void;
+  onSelectTimeframe: (tf: Timeframe) => void;
+  onSelectExchange: (id: ExchangeId) => void;
+  onChangeExecutionMode: (mode: ExecutionMode) => void;
+  onToggleAutoTrading: () => void;
+  activeIndicators: ChartIndicatorId[];
+  aiModelPreset: ChartAiModelPreset;
+  studyAlerts: StrategyStudyAlert[];
+  onToggleIndicator: (id: ChartIndicatorId) => void;
+  onResetIndicators: () => void;
+  onChangeAiModelPreset: (preset: ChartAiModelPreset) => void;
+  onGenerateStudyAlert: () => StrategyStudyAlert;
+  onClearStudyAlerts: () => void;
+  onPracticePaperSignal: (alert: StrategyStudyAlert) => void;
+  onSubmitOrder: (
+    req: OrderRequest
+  ) => Promise<{ approved: boolean; message: string; missingEnvVars?: string[] }>;
+  onCancelOrder: (order: OrderRecord) => Promise<{ ok: boolean; message: string }>;
+  onClosePosition: (symbol: SymbolId, side?: 'LONG' | 'SHORT') => void;
+  onOpenGateway: () => void;
+  onOpenSentimentGateway: () => void;
+}
+
+const TIMEFRAMES: Timeframe[] = ALL_TIMEFRAMES;
+const FAVORITES_STORAGE_KEY = 'quantdesk_favorite_symbols_v1';
+const RADAR_SYMBOLS_STORAGE_KEY = 'quantdesk_radar_symbols_v1';
+const DEFAULT_FAVORITES: SymbolId[] = ['BTC/USDT', 'NVDA.US', 'AAPL.US', '600519.SH'];
+
+function loadFavoriteSymbols(): SymbolId[] {
+  if (typeof window === 'undefined') return DEFAULT_FAVORITES;
+  try {
+    const raw = window.localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return DEFAULT_FAVORITES;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SymbolId[]) : DEFAULT_FAVORITES;
+  } catch {
+    return DEFAULT_FAVORITES;
+  }
+}
+
+function loadRadarSymbols(): SymbolId[] {
+  if (typeof window === 'undefined') return DEFAULT_RADAR_SYMBOLS;
+  try {
+    const raw = window.localStorage.getItem(RADAR_SYMBOLS_STORAGE_KEY);
+    if (!raw) return DEFAULT_RADAR_SYMBOLS;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return DEFAULT_RADAR_SYMBOLS;
+    const filtered = (parsed as string[]).filter((s) => isTradableRadarSymbol(s)) as SymbolId[];
+    return filtered.length > 0 ? filtered : DEFAULT_RADAR_SYMBOLS;
+  } catch {
+    return DEFAULT_RADAR_SYMBOLS;
+  }
+}
+
+function playRadarChime() {
+  if (typeof window === 'undefined') return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(660, ctx.currentTime);
+    osc.frequency.setValueAtTime(880, ctx.currentTime + 0.11);
+    gain.gain.setValueAtTime(0.05, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.28);
+  } catch {
+    // Ignore autoplay restriction errors
+  }
+}
+
+export function MarketTerminalView({
+  activeSymbol,
+  activeTimeframe,
+  activeExchange,
+  catalogSymbols,
+  executionMode,
+  executionStatus,
+  adapters,
+  tickers,
+  candles,
+  backtestPreview,
+  strategyConfig,
+  riskConfig,
+  positions,
+  orders,
+  riskEvents,
+  cashUsdt,
+  totalEquityUsdt,
+  dailyPnlPct,
+  liveAccountSnapshot,
+  syncingLiveAccount,
+  liveTradeHistory,
+  loadingLiveTrades,
+  manualCostOverrides,
+  liveTpSlOverrides = {},
+  onSyncLiveAccount,
+  onRefreshLiveTrades,
+  onSetManualCost,
+  onUpdatePositionTpSl,
+  autoTradingEnabled,
+  circuitBreakerTripped,
+  dataSource,
+  sentimentEvents,
+  sentimentMeta,
+  loadingSentiment,
+  analyzingEventId,
+  analysisError,
+  onRefreshSentiment,
+  onAnalyzeSentimentEvent,
+  onAddSubscriberNote,
+  onSelectSymbol,
+  onSelectRemoteHit,
+  onSelectTimeframe,
+  onSelectExchange,
+  onChangeExecutionMode,
+  onToggleAutoTrading,
+  activeIndicators,
+  aiModelPreset,
+  studyAlerts,
+  onToggleIndicator,
+  onResetIndicators,
+  onChangeAiModelPreset,
+  onGenerateStudyAlert,
+  onClearStudyAlerts,
+  onPracticePaperSignal,
+  onSubmitOrder,
+  onCancelOrder,
+  onClosePosition,
+  onOpenGateway,
+  onOpenSentimentGateway,
+}: MarketTerminalViewProps) {
+  const [assetFilter, setAssetFilter] = useState<'ALL' | 'FAVORITES' | AssetClass>('ALL');
+  const [watchlistQuery, setWatchlistQuery] = useState('');
+  const [watchlistRemoteHits, setWatchlistRemoteHits] = useState<MarketSearchHit[]>([]);
+  const [searchingWatchlistRemote, setSearchingWatchlistRemote] = useState(false);
+  const [favorites, setFavorites] = useState<SymbolId[]>(() => loadFavoriteSymbols());
+  const [recentSymbols, setRecentSymbols] = useState<SymbolId[]>([activeSymbol]);
+  const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+  const [immersiveMode, setImmersiveMode] = useState(false);
+  const [indicatorModalOpen, setIndicatorModalOpen] = useState(false);
+  const [brushMode, setBrushMode] = useState(false);
+  const [selectedRegion, setSelectedRegion] = useState<ChartSelectedRegion | null>(null);
+  const [aiPluginOpen, setAiPluginOpen] = useState(false);
+  const [externalAiPrompt, setExternalAiPrompt] = useState<{ id: string; text: string } | null>(
+    null
+  );
+  const [inspectedCandleTime, setInspectedCandleTime] = useState<number | null>(null);
+  const [pinnedPriceLevel, setPinnedPriceLevel] = useState<ChartAiPriceLevel | null>(null);
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+  const [blotterTab, setBlotterTab] = useState<
+    'radar' | 'alerts' | 'sentiment' | 'positions' | 'fills' | 'orders' | 'signals'
+  >('positions');
+
+  // Automated Multi-Symbol Strategy Radar state
+  const [radarAutoEnabled, setRadarAutoEnabled] = useState<boolean>(true);
+  const [radarSyncChartTf, setRadarSyncChartTf] = useState<boolean>(true);
+  const [radarTimeframe, setRadarTimeframe] = useState<Timeframe>('1h');
+  const [radarIntervalSec, setRadarIntervalSec] = useState<number>(30);
+  const [radarThresholds, setRadarThresholds] = useState<RadarThresholds>(DEFAULT_RADAR_THRESHOLDS);
+  const [radarSoundEnabled, setRadarSoundEnabled] = useState<boolean>(false);
+  const [radarMonitoredSymbols, setRadarMonitoredSymbols] = useState<SymbolId[]>(() =>
+    loadRadarSymbols()
+  );
+  const [radarResult, setRadarResult] = useState<RadarScanResult | null>(null);
+  const [radarScanning, setRadarScanning] = useState<boolean>(false);
+  const [dismissedRadarBannerId, setDismissedRadarBannerId] = useState<string | null>(null);
+  const [radarPrefill, setRadarPrefill] = useState<RadarTicketPrefill | null>(null);
+  const lastTopAlertIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!radarSyncChartTf) return;
+    if (
+      activeTimeframe === '5m' ||
+      activeTimeframe === '15m' ||
+      activeTimeframe === '1h' ||
+      activeTimeframe === '4h' ||
+      activeTimeframe === '1d'
+    ) {
+      setRadarTimeframe((cur) => (cur === activeTimeframe ? cur : activeTimeframe));
+    }
+  }, [activeTimeframe, radarSyncChartTf]);
+
+  const [editingCostKey, setEditingCostKey] = useState<string | null>(null);
+  const [editingCostInput, setEditingCostInput] = useState('');
+  const [editingTpSlKey, setEditingTpSlKey] = useState<string | null>(null);
+  const [editingTpInput, setEditingTpInput] = useState('');
+  const [editingSlInput, setEditingSlInput] = useState('');
+
+  const showMaLines = activeIndicators.includes('strategy_ma');
+  const showMarkers = activeIndicators.includes('strategy_alerts');
+  const showIctLayer = activeIndicators.includes('ict_structure');
+  const showSentimentLayer = activeIndicators.includes('sentiment_layer');
+
+  const [side, setSide] = useState<OrderSide>('BUY');
+  const [orderMarketType, setOrderMarketType] = useState<MarketType>(() =>
+    isPerpetualSymbol(activeSymbol) ? 'FUTURES' : 'SPOT'
+  );
+  const [futuresAction, setFuturesAction] = useState<FuturesOrderAction>('OPEN_LONG');
+  const [futuresLeverage, setFuturesLeverage] = useState<number>(3);
+  const [futuresMarginMode, setFuturesMarginMode] = useState<FuturesMarginMode>('CROSS');
+  const [orderType, setOrderType] = useState<OrderType>('MARKET');
+  const [quantityInput, setQuantityInput] = useState('0.1');
+  const [limitPriceInput, setLimitPriceInput] = useState('');
+  const [tpSlEnabled, setTpSlEnabled] = useState(false);
+  const [takeProfitInput, setTakeProfitInput] = useState('');
+  const [stopLossInput, setStopLossInput] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [cancelingId, setCancelingId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [accountViewMode, setAccountViewMode] = useState<'live' | 'paper'>('paper');
+  const userToggledAccountModeRef = useRef(false);
+
+  const hasLiveAccount = Boolean(liveAccountSnapshot?.ok);
+  const showLiveAccount = accountViewMode === 'live' && hasLiveAccount && liveAccountSnapshot !== null;
+
+  useEffect(() => {
+    if (liveAccountSnapshot?.ok && !userToggledAccountModeRef.current) {
+      setAccountViewMode('live');
+    }
+  }, [liveAccountSnapshot?.ok]);
+
+  const normalizeKey = (symbolOrAsset: string): string => {
+    const upper = symbolOrAsset.trim().toUpperCase();
+    if (upper.includes('/')) {
+      const base = upper.split('/')[0] ?? upper;
+      return base.startsWith('LD') && base.length > 2 ? base.slice(2) : base;
+    }
+    if (!upper.includes('.') && upper.startsWith('LD') && upper.length > 2) {
+      return upper.slice(2);
+    }
+    return upper;
+  };
+
+  const startEditCost = (symbolOrAsset: string, currentVal?: number | null) => {
+    const key = normalizeKey(symbolOrAsset);
+    setEditingCostKey(key);
+    setEditingCostInput(
+      currentVal && Number.isFinite(currentVal) && currentVal > 0 ? String(currentVal) : ''
+    );
+  };
+
+  const commitEditCost = (symbolOrAsset: string) => {
+    const parsed = Number(editingCostInput);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      onSetManualCost(symbolOrAsset, parsed);
+    }
+    setEditingCostKey(null);
+    setEditingCostInput('');
+  };
+
+  const firstConfiguredVenue = useMemo<ExchangeId | null>(() => {
+    if (!executionStatus?.venues) return null;
+    const priority: ExchangeId[] = ['binance', 'okx', 'bybit', 'alpaca', 'ibkr', 'futu', 'qmt', 'ctp'];
+    if (activeExchange !== 'paper' && executionStatus.venues[activeExchange]?.configured) {
+      return activeExchange;
+    }
+    return priority.find((id) => executionStatus.venues[id]?.configured) ?? null;
+  }, [executionStatus, activeExchange]);
+
+  const meta = getSymbolMeta(activeSymbol);
+  const activeTicker = tickers[activeSymbol];
+  const currentPrice =
+    activeTicker?.price ?? (candles.length > 0 ? candles[candles.length - 1].close : meta.basePrice);
+
+  const effectivePrice =
+    orderType === 'LIMIT' && Number(limitPriceInput) > 0 ? Number(limitPriceInput) : currentPrice;
+  const parsedQty = Number(quantityInput);
+
+  // Pick venue: use activeExchange if compatible with symbol's assetClass, otherwise show activeExchange (or paper)
+  const compatibleAdapters = useMemo(() => {
+    return adapters.filter(
+      (a) => a.id === 'paper' || a.supportedAssetClasses.includes(meta.assetClass)
+    );
+  }, [adapters, meta.assetClass]);
+
+  const effectiveVenueId: ExchangeId = compatibleAdapters.some((a) => a.id === activeExchange)
+    ? activeExchange
+    : meta.defaultVenue;
+
+  const supportsFuturesTicket =
+    isPerpetualSymbol(activeSymbol) ||
+    meta.assetClass === 'CRYPTO' ||
+    effectiveVenueId === 'paper' ||
+    effectiveVenueId === 'binance' ||
+    effectiveVenueId === 'okx' ||
+    effectiveVenueId === 'bybit';
+
+  const effectiveMarketType: MarketType = supportsFuturesTicket ? orderMarketType : 'SPOT';
+  const effectiveTicketSide: OrderSide =
+    effectiveMarketType === 'FUTURES'
+      ? futuresAction === 'OPEN_LONG' || futuresAction === 'CLOSE_SHORT'
+        ? 'BUY'
+        : 'SELL'
+      : side;
+  const effectiveReduceOnly =
+    effectiveMarketType === 'FUTURES' &&
+    (futuresAction === 'CLOSE_LONG' || futuresAction === 'CLOSE_SHORT');
+
+  const normalizedPreview = useMemo(() => {
+    return normalizeVenueOrder({
+      symbol: activeSymbol,
+      venueId: effectiveVenueId,
+      side: effectiveTicketSide,
+      type: orderType,
+      quantity: Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : meta.lotSize,
+      price: effectivePrice,
+      marketType: effectiveMarketType,
+      futuresAction: effectiveMarketType === 'FUTURES' ? futuresAction : undefined,
+      leverage: effectiveMarketType === 'FUTURES' ? futuresLeverage : 1,
+      reduceOnly: effectiveReduceOnly,
+      marginMode: futuresMarginMode,
+      adapters,
+    });
+  }, [
+    activeSymbol,
+    effectiveVenueId,
+    effectiveTicketSide,
+    orderType,
+    parsedQty,
+    meta.lotSize,
+    effectivePrice,
+    effectiveMarketType,
+    futuresAction,
+    futuresLeverage,
+    effectiveReduceOnly,
+    futuresMarginMode,
+    adapters,
+  ]);
+
+  const orderNotional =
+    Number.isFinite(parsedQty) && parsedQty > 0
+      ? normalizedPreview.normalizedQty * effectivePrice
+      : 0;
+
+  const openingDirection = resolveOpeningDirection({
+    side: effectiveTicketSide,
+    marketType: effectiveMarketType,
+    futuresAction: effectiveMarketType === 'FUTURES' ? futuresAction : undefined,
+  });
+
+  const parsedTakeProfit =
+    tpSlEnabled && openingDirection !== null && takeProfitInput.trim() !== ''
+      ? Number(takeProfitInput)
+      : undefined;
+  const parsedStopLoss =
+    tpSlEnabled && openingDirection !== null && stopLossInput.trim() !== ''
+      ? Number(stopLossInput)
+      : undefined;
+
+  const tpSlValidation = useMemo(() => {
+    if (
+      !tpSlEnabled ||
+      openingDirection === null ||
+      (parsedTakeProfit === undefined && parsedStopLoss === undefined)
+    ) {
+      return null;
+    }
+    return validateTpSlLevels({
+      positionSide: openingDirection,
+      entryPrice: effectivePrice,
+      takeProfitPrice: parsedTakeProfit,
+      stopLossPrice: parsedStopLoss,
+      quantity:
+        Number.isFinite(parsedQty) && parsedQty > 0
+          ? normalizedPreview.normalizedQty
+          : meta.lotSize,
+      contractMultiplier: meta.contractMultiplier,
+    });
+  }, [
+    tpSlEnabled,
+    openingDirection,
+    parsedTakeProfit,
+    parsedStopLoss,
+    effectivePrice,
+    parsedQty,
+    normalizedPreview.normalizedQty,
+    meta.lotSize,
+    meta.contractMultiplier,
+  ]);
+
+  const preTradePreview = useMemo(() => {
+    return validateOrderRisk({
+      order: {
+        symbol: activeSymbol,
+        exchange: effectiveVenueId,
+        side: effectiveTicketSide,
+        type: orderType,
+        quantity: Number.isFinite(parsedQty) && parsedQty > 0 ? normalizedPreview.normalizedQty : 0,
+        price: effectivePrice,
+        marketType: effectiveMarketType,
+        futuresAction: effectiveMarketType === 'FUTURES' ? futuresAction : undefined,
+        leverage: effectiveMarketType === 'FUTURES' ? futuresLeverage : 1,
+        reduceOnly: effectiveReduceOnly,
+        marginMode: futuresMarginMode,
+        executionMode,
+        source: 'MANUAL',
+      },
+      accountEquityUsdt: totalEquityUsdt,
+      positions,
+      dailyPnlPct,
+      riskConfig,
+      circuitBreakerTripped,
+    });
+  }, [
+    activeSymbol,
+    effectiveVenueId,
+    effectiveTicketSide,
+    orderType,
+    parsedQty,
+    normalizedPreview.normalizedQty,
+    effectivePrice,
+    effectiveMarketType,
+    futuresAction,
+    futuresLeverage,
+    effectiveReduceOnly,
+    futuresMarginMode,
+    executionMode,
+    totalEquityUsdt,
+    positions,
+    dailyPnlPct,
+    riskConfig,
+    circuitBreakerTripped,
+  ]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [favorites]);
+
+  const filteredSymbols = useMemo(() => {
+    return searchSymbols({
+      query: watchlistQuery,
+      assetFilter,
+      favorites,
+      recent: recentSymbols,
+      catalog: catalogSymbols,
+    });
+  }, [watchlistQuery, assetFilter, favorites, recentSymbols, catalogSymbols]);
+
+  // Live remote search in the left watchlist bar too (so typing "小米" or "比亚迪" finds global symbols directly)
+  useEffect(() => {
+    const trimmed = watchlistQuery.trim();
+    if (!trimmed || assetFilter === 'FAVORITES') {
+      setWatchlistRemoteHits([]);
+      setSearchingWatchlistRemote(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setSearchingWatchlistRemote(true);
+    const timer = window.setTimeout(() => {
+      const assetParam = assetFilter === 'ALL' ? 'ALL' : assetFilter;
+      fetch(
+        `/api/market/search?q=${encodeURIComponent(trimmed)}&assetClass=${encodeURIComponent(assetParam)}`,
+        { signal: controller.signal }
+      )
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { hits?: MarketSearchHit[] } | null) => {
+          if (controller.signal.aborted) return;
+          const localSet = new Set(catalogSymbols.map((s) => s.symbol));
+          const hits = Array.isArray(data?.hits)
+            ? data.hits.filter((h) => !localSet.has(h.symbol)).slice(0, 6)
+            : [];
+          setWatchlistRemoteHits(hits);
+          setSearchingWatchlistRemote(false);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setWatchlistRemoteHits([]);
+            setSearchingWatchlistRemote(false);
+          }
+        });
+    }, 240);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [watchlistQuery, assetFilter, catalogSymbols]);
+
+  const handleToggleFavorite = useCallback((sym: SymbolId) => {
+    setFavorites((prev) =>
+      prev.includes(sym) ? prev.filter((item) => item !== sym) : [sym, ...prev]
+    );
+  }, []);
+
+  const handleSelectSymbolWithDefaultQty = useCallback(
+    (sym: SymbolId) => {
+      const m = getSymbolMeta(sym);
+      onSelectSymbol(sym);
+      setOrderMarketType(isPerpetualSymbol(sym) ? 'FUTURES' : 'SPOT');
+      setInspectedCandleTime(null);
+      setSelectedRegion(null);
+      setBrushMode(false);
+      setPinnedPriceLevel(null);
+      setRecentSymbols((prev) => [sym, ...prev.filter((s) => s !== sym)].slice(0, 6));
+      setLimitPriceInput('');
+      setTpSlEnabled(false);
+      setTakeProfitInput('');
+      setStopLossInput('');
+      setFeedback(null);
+      if (m.lotSize >= 100) {
+        setQuantityInput('100');
+      } else if (m.lotSize >= 1) {
+        setQuantityInput(m.assetClass === 'CN_ASHARE_FUTURES' ? '1' : '10');
+      } else if (isPerpetualSymbol(sym)) {
+        setQuantityInput(sym.startsWith('BTC/') ? '0.1' : sym.startsWith('ETH/') ? '0.5' : '1');
+      } else {
+        setQuantityInput(sym === 'BTC/USDT' ? '0.1' : sym === 'ETH/USDT' ? '0.5' : '10');
+      }
+    },
+    [onSelectSymbol]
+  );
+
+  const handlePickRemoteHit = useCallback(
+    (hit: MarketSearchHit) => {
+      onSelectRemoteHit(hit);
+      const isPerp = hit.marketType === 'FUTURES' || isPerpetualSymbol(hit.symbol);
+      setOrderMarketType(isPerp ? 'FUTURES' : 'SPOT');
+      if (isPerp) {
+        setFuturesAction('OPEN_LONG');
+      }
+      setInspectedCandleTime(null);
+      setSelectedRegion(null);
+      setBrushMode(false);
+      setPinnedPriceLevel(null);
+      setRecentSymbols((prev) => [hit.symbol, ...prev.filter((s) => s !== hit.symbol)].slice(0, 6));
+      setWatchlistQuery('');
+      setWatchlistRemoteHits([]);
+      setLimitPriceInput('');
+      setTpSlEnabled(false);
+      setTakeProfitInput('');
+      setStopLossInput('');
+      setFeedback(null);
+      if (hit.lotSize >= 100) {
+        setQuantityInput('100');
+      } else if (hit.lotSize >= 1) {
+        setQuantityInput(hit.assetClass === 'CN_ASHARE_FUTURES' ? '1' : '10');
+      } else if (isPerp) {
+        setQuantityInput(hit.livePrice && hit.livePrice > 100 ? '1' : '10');
+      } else {
+        setQuantityInput(hit.livePrice && hit.livePrice > 100 ? '1' : '10');
+      }
+    },
+    [onSelectRemoteHit]
+  );
+
+  const handleSelectRegionFromChart = useCallback((region: ChartSelectedRegion | null) => {
+    setSelectedRegion(region);
+    if (region) {
+      setInspectedCandleTime(null);
+      setAiPluginOpen(true);
+    }
+  }, []);
+
+  const handleAskAboutCandle = useCallback((candleTime: number) => {
+    setInspectedCandleTime(candleTime);
+    setSelectedRegion(null);
+    setAiPluginOpen(true);
+    setExternalAiPrompt({
+      id: `candle-${candleTime}-${Date.now()}`,
+      text: '结合当前均线、已开启指标与 ICT 价格行为结构，用适合学习的语言详细解释我点选的这根 K 线发生了什么、多空博弈含义以及后续该观察什么确认信号？',
+    });
+  }, []);
+
+  const handleAskAiAboutStudyAlert = useCallback((alert: StrategyStudyAlert) => {
+    setAiPluginOpen(true);
+    setExternalAiPrompt({
+      id: `alert-${alert.id}-${Date.now()}`,
+      text: `请用教学风格详细拆解刚生成的策略学习提醒「${alert.title}」（共振度 ${alert.confluenceScore}%）：1）为什么当前均线和 ICT 结构给出这个方向判断；2）参考观察位与失效止损位的逻辑是什么；3）如果我想等待更高胜率确认，应该盯哪几个盘面细节？`,
+    });
+  }, []);
+
+  const handleTriggerStudyReminder = useCallback(() => {
+    onGenerateStudyAlert();
+    setBlotterTab('alerts');
+  }, [onGenerateStudyAlert]);
+
+  // Persist user's custom radar monitored symbol list
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(RADAR_SYMBOLS_STORAGE_KEY, JSON.stringify(radarMonitoredSymbols));
+    } catch {
+      // ignore quota errors
+    }
+  }, [radarMonitoredSymbols]);
+
+  // Derive unified live + paper holdings to feed into the multi-symbol radar
+  const radarHoldings = useMemo<RadarHoldingInput[]>(() => {
+    const map = new Map<SymbolId, RadarHoldingInput>();
+    if (showLiveAccount && liveAccountSnapshot?.ok) {
+      for (const bal of liveAccountSnapshot.balances) {
+        const sym = normalizeBalanceAssetToRadarSymbol(bal.asset, Boolean(bal.isEarn));
+        if (!sym) continue;
+        const totalQty = bal.free + bal.locked;
+        if (totalQty <= 0) continue;
+        if (bal.usdValue !== undefined && bal.usdValue < 15) continue;
+        const canonicalBase = sym.split(/[/.]/)[0];
+        const overrideCost =
+          manualCostOverrides[normalizeKey(sym)] ??
+          manualCostOverrides[canonicalBase] ??
+          manualCostOverrides[bal.asset.toUpperCase()];
+        const avgCost =
+          overrideCost && overrideCost > 0
+            ? overrideCost
+            : bal.avgCostUsd && bal.avgCostUsd > 0
+              ? bal.avgCostUsd
+              : null;
+        const existing = map.get(sym);
+        if (existing) {
+          const mergedQty = existing.quantity + totalQty;
+          const mergedMarketValue =
+            existing.marketValueUsd !== undefined || bal.usdValue !== undefined
+              ? (existing.marketValueUsd ?? 0) + (bal.usdValue ?? 0)
+              : undefined;
+          map.set(sym, {
+            ...existing,
+            quantity: mergedQty,
+            avgCostPrice: existing.avgCostPrice ?? avgCost,
+            marketValueUsd: mergedMarketValue,
+          });
+        } else {
+          map.set(sym, {
+            symbol: sym,
+            quantity: totalQty,
+            avgCostPrice: avgCost,
+            marketValueUsd: bal.usdValue,
+            source: 'LIVE',
+          });
+        }
+      }
+      for (const lp of liveAccountSnapshot.positions) {
+        if (lp.quantity <= 0) continue;
+        const sym = lp.symbol.toUpperCase();
+        if (!map.has(sym)) {
+          const overrideCost = manualCostOverrides[normalizeKey(sym)];
+          map.set(sym, {
+            symbol: sym,
+            quantity: lp.quantity,
+            avgCostPrice:
+              overrideCost && overrideCost > 0
+                ? overrideCost
+                : lp.avgEntryPrice > 0
+                  ? lp.avgEntryPrice
+                  : null,
+            marketValueUsd: lp.marketValue,
+            source: 'LIVE',
+          });
+        }
+      }
+    } else {
+      for (const pos of positions) {
+        if (pos.quantity <= 0) continue;
+        const overrideCost = manualCostOverrides[normalizeKey(pos.symbol)];
+        map.set(pos.symbol.toUpperCase(), {
+          symbol: pos.symbol.toUpperCase(),
+          quantity: pos.quantity,
+          avgCostPrice: overrideCost && overrideCost > 0 ? overrideCost : pos.avgEntryPrice,
+          source: 'PAPER',
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [showLiveAccount, liveAccountSnapshot, positions, manualCostOverrides]);
+
+  const effectiveRadarSymbols = useMemo<SymbolId[]>(() => {
+    const set = new Set<SymbolId>(radarMonitoredSymbols);
+    for (const h of radarHoldings) {
+      set.add(h.symbol);
+    }
+    return Array.from(set).slice(0, 12);
+  }, [radarMonitoredSymbols, radarHoldings]);
+
+  const radarAvailableSymbols = useMemo(() => {
+    const heldSet = new Set(radarHoldings.map((h) => h.symbol));
+    const bySym = new Map<SymbolId, { symbol: SymbolId; name: string; isHeld: boolean }>();
+    for (const h of radarHoldings) {
+      const m = getSymbolMeta(h.symbol);
+      bySym.set(h.symbol, { symbol: h.symbol, name: m.name, isHeld: true });
+    }
+    for (const m of catalogSymbols) {
+      if (!bySym.has(m.symbol)) {
+        bySym.set(m.symbol, { symbol: m.symbol, name: m.name, isHeld: heldSet.has(m.symbol) });
+      }
+    }
+    for (const sym of DEFAULT_RADAR_SYMBOLS) {
+      if (!bySym.has(sym)) {
+        const m = getSymbolMeta(sym);
+        bySym.set(sym, { symbol: sym, name: m.name, isHeld: heldSet.has(sym) });
+      }
+    }
+    return Array.from(bySym.values());
+  }, [radarHoldings, catalogSymbols]);
+
+  const runRadarScan = useCallback(async () => {
+    setRadarScanning(true);
+    try {
+      const res = await fetch('/api/radar/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbols: effectiveRadarSymbols,
+          timeframe: radarTimeframe,
+          holdings: radarHoldings,
+          strategyConfig,
+          thresholds: radarThresholds,
+        }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { ok?: boolean; scanResult?: RadarScanResult };
+      if (data.ok && data.scanResult) {
+        setRadarResult(data.scanResult);
+        const topUrgent = data.scanResult.signals.find(
+          (s) => s.severity === 'CRITICAL' || s.severity === 'HIGH'
+        );
+        if (topUrgent && topUrgent.id !== lastTopAlertIdRef.current) {
+          lastTopAlertIdRef.current = topUrgent.id;
+          setDismissedRadarBannerId(null);
+          if (radarSoundEnabled) {
+            playRadarChime();
+          }
+        }
+      }
+    } catch {
+      // Ignore transient network errors on background scan
+    } finally {
+      setRadarScanning(false);
+    }
+  }, [
+    effectiveRadarSymbols,
+    radarTimeframe,
+    radarHoldings,
+    strategyConfig,
+    radarThresholds,
+    radarSoundEnabled,
+  ]);
+
+  // Initial + periodic automated multi-symbol radar scan
+  useEffect(() => {
+    const initialTimer = window.setTimeout(() => {
+      void runRadarScan();
+    }, 900);
+    if (!radarAutoEnabled) {
+      return () => window.clearTimeout(initialTimer);
+    }
+    const interval = window.setInterval(() => {
+      void runRadarScan();
+    }, Math.max(20, radarIntervalSec) * 1000);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
+  }, [radarAutoEnabled, radarIntervalSec, runRadarScan]);
+
+  const handleToggleRadarSymbol = useCallback((sym: SymbolId) => {
+    setRadarMonitoredSymbols((prev) => {
+      if (prev.includes(sym)) {
+        return prev.length > 1 ? prev.filter((s) => s !== sym) : prev;
+      }
+      return [...prev, sym].slice(0, 12);
+    });
+  }, []);
+
+  const handleApplyRadarPrefill = useCallback(
+    (prefill: RadarTicketPrefill) => {
+      if (prefill.symbol !== activeSymbol) {
+        handleSelectSymbolWithDefaultQty(prefill.symbol);
+      }
+      if (prefill.timeframe && prefill.timeframe !== activeTimeframe) {
+        onSelectTimeframe(prefill.timeframe);
+      }
+      if (prefill.marketType === 'FUTURES' || prefill.futuresAction) {
+        setOrderMarketType('FUTURES');
+        setFuturesAction(
+          prefill.futuresAction ?? (prefill.side === 'SELL' ? 'OPEN_SHORT' : 'OPEN_LONG')
+        );
+        if (prefill.leverage && prefill.leverage >= 1) {
+          setFuturesLeverage(Math.max(1, Math.min(20, Math.round(prefill.leverage))));
+        }
+      } else if (prefill.marketType === 'SPOT') {
+        setOrderMarketType('SPOT');
+      }
+      setSide(prefill.side);
+      setOrderType(prefill.orderType);
+      setLimitPriceInput(String(prefill.limitPrice));
+      if (prefill.quantity && Number.isFinite(prefill.quantity) && prefill.quantity > 0) {
+        setQuantityInput(String(prefill.quantity));
+      }
+      if (
+        (prefill.stopLossPrice && Number.isFinite(prefill.stopLossPrice) && prefill.stopLossPrice > 0) ||
+        (prefill.takeProfitPrice && Number.isFinite(prefill.takeProfitPrice) && prefill.takeProfitPrice > 0)
+      ) {
+        setTpSlEnabled(true);
+        if (prefill.stopLossPrice && Number.isFinite(prefill.stopLossPrice) && prefill.stopLossPrice > 0) {
+          setStopLossInput(String(prefill.stopLossPrice));
+        }
+        if (prefill.takeProfitPrice && Number.isFinite(prefill.takeProfitPrice) && prefill.takeProfitPrice > 0) {
+          setTakeProfitInput(String(prefill.takeProfitPrice));
+        }
+      }
+      if (prefill.pinLevel) {
+        setPinnedPriceLevel(prefill.pinLevel);
+      }
+      setRadarPrefill(prefill);
+      setFeedback(null);
+    },
+    [activeSymbol, activeTimeframe, handleSelectSymbolWithDefaultQty, onSelectTimeframe]
+  );
+
+  const handlePinLevelFromRadar = useCallback(
+    (symbol: SymbolId, level: ChartAiPriceLevel) => {
+      if (symbol !== activeSymbol) {
+        handleSelectSymbolWithDefaultQty(symbol);
+      }
+      setPinnedPriceLevel(level);
+    },
+    [activeSymbol, handleSelectSymbolWithDefaultQty]
+  );
+
+  const handleAskAiAboutRadarSignal = useCallback(
+    (symbol: SymbolId, prompt: string) => {
+      if (symbol !== activeSymbol) {
+        handleSelectSymbolWithDefaultQty(symbol);
+      }
+      setAiPluginOpen(true);
+      setExternalAiPrompt({
+        id: `radar-ai-${symbol}-${Date.now()}`,
+        text: prompt,
+      });
+    },
+    [activeSymbol, handleSelectSymbolWithDefaultQty]
+  );
+
+  const topUrgentRadarAlert = useMemo(() => {
+    if (!radarResult) return null;
+    const urgent = radarResult.signals.find(
+      (s) => s.severity === 'CRITICAL' || s.severity === 'HIGH'
+    );
+    if (!urgent || urgent.id === dismissedRadarBannerId) return null;
+    return urgent;
+  }, [radarResult, dismissedRadarBannerId]);
+
+  const handleCycleSymbol = useCallback(
+    (dir: 'prev' | 'next') => {
+      const pool = filteredSymbols.length > 1 ? filteredSymbols : catalogSymbols.length > 0 ? catalogSymbols : SYMBOLS;
+      const next = getAdjacentSymbol(activeSymbol, dir, pool);
+      handleSelectSymbolWithDefaultQty(next);
+    },
+    [activeSymbol, filteredSymbols, catalogSymbols, handleSelectSymbolWithDefaultQty]
+  );
+
+  // Global terminal keyboard shortcuts: Cmd/Ctrl+K or / (Quick Search), F (Immersive), Esc, [/] (Cycle), 1-6 (Timeframe)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setQuickSwitcherOpen((v) => !v);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (indicatorModalOpen) {
+          setIndicatorModalOpen(false);
+          return;
+        }
+        if (brushMode) {
+          setBrushMode(false);
+          return;
+        }
+        if (quickSwitcherOpen) {
+          setQuickSwitcherOpen(false);
+          return;
+        }
+        if (immersiveMode) {
+          setImmersiveMode(false);
+          return;
+        }
+      }
+
+      if (isEditing || quickSwitcherOpen || indicatorModalOpen) return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        setQuickSwitcherOpen(true);
+        return;
+      }
+      if (e.key.toLowerCase() === 'b' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setBrushMode((v) => !v);
+        return;
+      }
+      if (e.key.toLowerCase() === 'f' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setImmersiveMode((v) => !v);
+        return;
+      }
+      if (e.key === '[') {
+        e.preventDefault();
+        handleCycleSymbol('prev');
+        return;
+      }
+      if (e.key === ']') {
+        e.preventDefault();
+        handleCycleSymbol('next');
+        return;
+      }
+      if (e.key >= '1' && e.key <= '8' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const tf = TIMEFRAMES[Number(e.key) - 1];
+        if (tf) {
+          e.preventDefault();
+          onSelectTimeframe(tf);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    quickSwitcherOpen,
+    indicatorModalOpen,
+    brushMode,
+    immersiveMode,
+    handleCycleSymbol,
+    onSelectTimeframe,
+  ]);
+
+  const handleSizeShortcut = (pct: number) => {
+    const isOpeningOrder =
+      effectiveMarketType === 'FUTURES'
+        ? futuresAction === 'OPEN_LONG' || futuresAction === 'OPEN_SHORT'
+        : side === 'BUY';
+
+    if (isOpeningOrder) {
+      const lev = effectiveMarketType === 'FUTURES' ? futuresLeverage : 1;
+      const targetNotional = Math.min(
+        cashUsdt * pct * lev,
+        riskConfig.maxOrderNotionalUsdt * 0.95
+      );
+      const rawQty = effectivePrice > 0 ? targetNotional / effectivePrice : meta.lotSize;
+      const qty =
+        meta.lotSize >= 1
+          ? Math.max(meta.lotSize, Math.floor(rawQty / meta.lotSize) * meta.lotSize)
+          : Number(rawQty.toFixed(Math.max(meta.qtyPrecision, 2)));
+      setQuantityInput(String(qty));
+    } else {
+      const targetPosSide: 'LONG' | 'SHORT' =
+        effectiveMarketType === 'FUTURES' && futuresAction === 'CLOSE_SHORT' ? 'SHORT' : 'LONG';
+      const pos = positions.find((p) => p.symbol === activeSymbol && p.side === targetPosSide);
+      const qty = pos ? pos.quantity * pct : 0;
+      setQuantityInput(
+        meta.lotSize >= 1
+          ? String(Math.floor(qty))
+          : qty.toFixed(Math.max(meta.qtyPrecision, 2))
+      );
+    }
+    setFeedback(null);
+  };
+
+  const handlePlaceOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (tpSlValidation && !tpSlValidation.valid) {
+      setFeedback({ ok: false, text: tpSlValidation.error ?? '止盈/止损价格方向无效，请检查' });
+      return;
+    }
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      const res = await onSubmitOrder({
+        symbol: activeSymbol,
+        exchange: effectiveVenueId,
+        side: effectiveTicketSide,
+        type: orderType,
+        quantity: Number.isFinite(parsedQty) && parsedQty > 0 ? normalizedPreview.normalizedQty : 0,
+        price: effectivePrice,
+        referenceMarketPrice: currentPrice,
+        takeProfitPrice: parsedTakeProfit,
+        stopLossPrice: parsedStopLoss,
+        marketType: effectiveMarketType,
+        futuresAction: effectiveMarketType === 'FUTURES' ? futuresAction : undefined,
+        leverage: effectiveMarketType === 'FUTURES' ? futuresLeverage : 1,
+        reduceOnly: effectiveReduceOnly,
+        marginMode: effectiveMarketType === 'FUTURES' ? futuresMarginMode : undefined,
+        source: 'MANUAL',
+        executionMode,
+      });
+      setFeedback({ ok: res.approved, text: res.message });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCancelClick = async (ord: OrderRecord) => {
+    setCancelingId(ord.id);
+    try {
+      const res = await onCancelOrder(ord);
+      setFeedback({ ok: res.ok, text: res.message });
+    } finally {
+      setCancelingId(null);
+    }
+  };
+
+  const selectedVenueReadiness = executionStatus?.venues[effectiveVenueId];
+  const liveArmed = executionStatus?.liveTradingArmed ?? false;
+
+  const lastFast = backtestPreview.fastMa[backtestPreview.fastMa.length - 1];
+  const lastSlow = backtestPreview.slowMa[backtestPreview.slowMa.length - 1];
+  const trendLabel =
+    lastFast !== null && lastSlow !== null
+      ? lastFast > lastSlow
+        ? '多头趋势'
+        : '空头趋势'
+      : '计算中';
+
+  const fmtPrice = (p: number, prec = meta.precision) =>
+    p.toLocaleString('en-US', { minimumFractionDigits: prec, maximumFractionDigits: prec });
+
+  // Unified active symbol cost basis + anchored historical OPEN/ADD/REDUCE/CLOSE fills
+  const activeCostKey = normalizeKey(activeSymbol);
+  const activeManualCost = manualCostOverrides[activeCostKey] ?? null;
+
+  const paperCostSummary = useMemo(
+    () => convertPaperOrdersToFills(orders, activeSymbol),
+    [orders, activeSymbol]
+  );
+
+  const activePositionSummary = useMemo(() => {
+    if (showLiveAccount && liveAccountSnapshot) {
+      const baseAsset = activeSymbol.includes('/')
+        ? activeSymbol.split('/')[0].toUpperCase()
+        : activeSymbol.split('.')[0].toUpperCase();
+      const matchedBalances = liveAccountSnapshot.balances.filter((b) => {
+        const a = b.asset.toUpperCase();
+        return a === baseAsset || a === `LD${baseAsset}`;
+      });
+      const liveQty = matchedBalances.reduce((sum, b) => sum + b.free + b.locked, 0);
+      const liveUsd = matchedBalances.reduce((sum, b) => sum + (b.usdValue ?? 0), 0);
+      const hasEarn = matchedBalances.some(
+        (b) => b.isEarn || b.asset.toUpperCase().startsWith('LD')
+      );
+      const historyMatches = liveTradeHistory?.symbol === activeSymbol;
+      const exchangeAvgCost =
+        historyMatches && liveTradeHistory?.avgCostPrice
+          ? liveTradeHistory.avgCostPrice
+          : (matchedBalances.find((b) => b.avgCostUsd && b.avgCostUsd > 0)?.avgCostUsd ?? null);
+      const costPrice = activeManualCost ?? exchangeAvgCost;
+      const costSource: 'EXCHANGE_TRADES' | 'MANUAL' | 'PAPER' | 'UNAVAILABLE' = activeManualCost
+        ? 'MANUAL'
+        : exchangeAvgCost
+          ? 'EXCHANGE_TRADES'
+          : 'UNAVAILABLE';
+      const rawFills = historyMatches && liveTradeHistory ? liveTradeHistory.fills : [];
+      const uPnlUsd =
+        costPrice && costPrice > 0 && liveQty > 0 && currentPrice > 0
+          ? (currentPrice - costPrice) * liveQty
+          : null;
+      const uPnlPct =
+        costPrice && costPrice > 0 && currentPrice > 0
+          ? ((currentPrice - costPrice) / costPrice) * 100
+          : null;
+
+      const exchangeBreakevenCost =
+        historyMatches && liveTradeHistory?.breakevenCostPrice
+          ? liveTradeHistory.breakevenCostPrice
+          : (matchedBalances.find((b) => b.breakevenCostUsd && b.breakevenCostUsd > 0)
+              ?.breakevenCostUsd ?? null);
+      const tradeCoveredQty =
+        historyMatches && liveTradeHistory
+          ? liveTradeHistory.netPositionQty
+          : (matchedBalances.find((b) => b.tradeCoveredQty !== undefined)?.tradeCoveredQty ?? null);
+      const hasUntrackedQtyGap =
+        !activeManualCost &&
+        liveQty > 1e-6 &&
+        tradeCoveredQty !== null &&
+        Math.abs(liveQty - tradeCoveredQty) / liveQty > 0.03;
+
+      return {
+        mode: 'LIVE' as const,
+        baseAsset,
+        quantity: liveQty,
+        marketValueUsd: liveUsd,
+        hasEarn,
+        costPrice,
+        breakevenCostPrice: exchangeBreakevenCost,
+        tradeCoveredQty,
+        hasUntrackedQtyGap,
+        costSource,
+        unrealizedPnlUsd: uPnlUsd,
+        unrealizedPnlPct: uPnlPct,
+        realizedPnlUsd: historyMatches && liveTradeHistory ? liveTradeHistory.realizedPnlUsd : null,
+        rawFills,
+        historyMessage: historyMatches ? liveTradeHistory?.message : undefined,
+      };
+    }
+
+    const symPos = positions.find((p) => p.symbol === activeSymbol);
+    const qty = symPos?.quantity ?? 0;
+    const costPrice = activeManualCost ?? symPos?.avgEntryPrice ?? paperCostSummary.avgCostPrice;
+    const costSource: 'EXCHANGE_TRADES' | 'MANUAL' | 'PAPER' | 'UNAVAILABLE' = activeManualCost
+      ? 'MANUAL'
+      : symPos || paperCostSummary.avgCostPrice
+        ? 'PAPER'
+        : 'UNAVAILABLE';
+    const uPnlUsd =
+      costPrice && costPrice > 0 && qty > 0 ? (currentPrice - costPrice) * qty : null;
+    const uPnlPct =
+      costPrice && costPrice > 0 && qty > 0 ? ((currentPrice - costPrice) / costPrice) * 100 : null;
+
+    return {
+      mode: 'PAPER' as const,
+      baseAsset: activeSymbol.split('/')[0],
+      quantity: qty,
+      marketValueUsd: qty * currentPrice,
+      hasEarn: false,
+      costPrice: qty > 0 ? costPrice : null,
+      breakevenCostPrice: paperCostSummary.breakevenCostPrice,
+      tradeCoveredQty: qty,
+      hasUntrackedQtyGap: false,
+      costSource,
+      unrealizedPnlUsd: uPnlUsd,
+      unrealizedPnlPct: uPnlPct,
+      realizedPnlUsd: paperCostSummary.realizedPnlUsd,
+      rawFills: paperCostSummary.fills,
+      historyMessage: undefined,
+    };
+  }, [
+    showLiveAccount,
+    liveAccountSnapshot,
+    activeSymbol,
+    liveTradeHistory,
+    activeManualCost,
+    currentPrice,
+    positions,
+    paperCostSummary,
+  ]);
+
+  const anchoredPositionFills: AnchoredTradeFill[] = useMemo(
+    () => anchorTradeFillsToCandles(activePositionSummary.rawFills, candles),
+    [activePositionSummary.rawFills, candles]
+  );
+
+  const activePaperPosition = useMemo(
+    () => positions.find((p) => p.symbol === activeSymbol) ?? null,
+    [positions, activeSymbol]
+  );
+
+  const hasActiveChartPosition = showLiveAccount
+    ? activePositionSummary.quantity > 0
+    : Boolean(activePaperPosition);
+  const activeChartPositionSide: 'LONG' | 'SHORT' | null = showLiveAccount
+    ? activePositionSummary.quantity > 0
+      ? 'LONG'
+      : null
+    : (activePaperPosition?.side ?? null);
+
+  const activeLiveTpSl = useMemo(() => {
+    const primaryKey = `${activeSymbol}::${activeChartPositionSide ?? 'LONG'}`;
+    return (
+      liveTpSlOverrides[primaryKey] ??
+      liveTpSlOverrides[`${activeSymbol}::LONG`] ??
+      liveTpSlOverrides[`${activeSymbol}::SHORT`] ??
+      null
+    );
+  }, [liveTpSlOverrides, activeSymbol, activeChartPositionSide]);
+
+  const activeChartTpPrice = useMemo(() => {
+    if (showLiveAccount) {
+      const ov = activeLiveTpSl?.takeProfitPrice;
+      if (ov && Number.isFinite(ov) && ov > 0) return ov;
+    } else {
+      const tp = activePaperPosition?.takeProfitPrice;
+      if (tp && Number.isFinite(tp) && tp > 0) return tp;
+    }
+    if (
+      tpSlEnabled &&
+      parsedTakeProfit !== undefined &&
+      Number.isFinite(parsedTakeProfit) &&
+      parsedTakeProfit > 0 &&
+      tpSlValidation?.valid !== false
+    ) {
+      return parsedTakeProfit;
+    }
+    return null;
+  }, [
+    showLiveAccount,
+    activeLiveTpSl,
+    activePaperPosition,
+    tpSlEnabled,
+    parsedTakeProfit,
+    tpSlValidation?.valid,
+  ]);
+
+  const activeChartSlPrice = useMemo(() => {
+    if (showLiveAccount) {
+      const ov = activeLiveTpSl?.stopLossPrice;
+      if (ov && Number.isFinite(ov) && ov > 0) return ov;
+    } else {
+      const sl = activePaperPosition?.stopLossPrice;
+      if (sl && Number.isFinite(sl) && sl > 0) return sl;
+    }
+    if (
+      tpSlEnabled &&
+      parsedStopLoss !== undefined &&
+      Number.isFinite(parsedStopLoss) &&
+      parsedStopLoss > 0 &&
+      tpSlValidation?.valid !== false
+    ) {
+      return parsedStopLoss;
+    }
+    return null;
+  }, [
+    showLiveAccount,
+    activeLiveTpSl,
+    activePaperPosition,
+    tpSlEnabled,
+    parsedStopLoss,
+    tpSlValidation?.valid,
+  ]);
+
+  const activeOpenOrders = useMemo(
+    () => orders.filter((o) => o.symbol === activeSymbol && o.status === 'OPEN'),
+    [orders, activeSymbol]
+  );
+
+  const startEditPositionTpSl = (pos: PositionRecord) => {
+    setEditingTpSlKey(`${pos.symbol}:${pos.side}`);
+    setEditingSlInput(pos.stopLossPrice > 0 ? String(pos.stopLossPrice) : '');
+    setEditingTpInput(pos.takeProfitPrice > 0 ? String(pos.takeProfitPrice) : '');
+  };
+
+  const commitEditPositionTpSl = (pos: PositionRecord) => {
+    const slVal = editingSlInput.trim() === '' ? null : Number(editingSlInput);
+    const tpVal = editingTpInput.trim() === '' ? null : Number(editingTpInput);
+    const refEntry = manualCostOverrides[normalizeKey(pos.symbol)] ?? pos.avgEntryPrice;
+    const check = validateTpSlLevels({
+      positionSide: pos.side,
+      entryPrice: refEntry,
+      takeProfitPrice: tpVal ?? undefined,
+      stopLossPrice: slVal ?? undefined,
+    });
+    if (!check.valid) {
+      setFeedback({ ok: false, text: check.error ?? '止盈/止损价格无效' });
+      return;
+    }
+    onUpdatePositionTpSl?.(pos.symbol, pos.side, {
+      takeProfitPrice: tpVal,
+      stopLossPrice: slVal,
+    });
+    setEditingTpSlKey(null);
+    setFeedback({
+      ok: true,
+      text: `已更新 ${pos.symbol} ${pos.side === 'SHORT' ? '空头' : '多头'} 止盈/止损并同步至 K 线图`,
+    });
+  };
+
+  const handleChartQuickOrder = useCallback(
+    async (intent: ChartQuickOrderIntent) => {
+      const formattedPx = intent.price.toFixed(meta.precision);
+      const displayPx = fmtPrice(intent.price, meta.precision);
+
+      if (intent.action === 'PREFILL_LIMIT') {
+        setOrderType('LIMIT');
+        setLimitPriceInput(formattedPx);
+        setFeedback({
+          ok: true,
+          text: `已将限价 ${displayPx} ${meta.currency} 带入右侧下单面板，可微调数量/止盈止损后下单。`,
+        });
+        return;
+      }
+
+      if (intent.action === 'SET_TAKE_PROFIT' || intent.action === 'SET_STOP_LOSS') {
+        const isTp = intent.action === 'SET_TAKE_PROFIT';
+        if (hasActiveChartPosition && onUpdatePositionTpSl) {
+          const targetSide: 'LONG' | 'SHORT' = activeChartPositionSide ?? 'LONG';
+          const refEntry =
+            activePositionSummary.costPrice ?? activePaperPosition?.avgEntryPrice ?? currentPrice;
+          const check = validateTpSlLevels({
+            positionSide: targetSide,
+            entryPrice: refEntry,
+            takeProfitPrice: isTp ? intent.price : undefined,
+            stopLossPrice: isTp ? undefined : intent.price,
+          });
+          if (!check.valid) {
+            setFeedback({
+              ok: false,
+              text: `${check.error}（当前持仓参考价 ${fmtPrice(refEntry, meta.precision)}）`,
+            });
+            return;
+          }
+          onUpdatePositionTpSl(
+            activeSymbol,
+            targetSide,
+            isTp ? { takeProfitPrice: intent.price } : { stopLossPrice: intent.price }
+          );
+          setFeedback({
+            ok: true,
+            text: `已将 ${activeSymbol} 持仓${isTp ? '止盈价 (TP)' : '止损价 (SL)'}设为 ${displayPx} 并绘于 K 线图。`,
+          });
+        } else {
+          setTpSlEnabled(true);
+          if (isTp) {
+            setTakeProfitInput(formattedPx);
+          } else {
+            setStopLossInput(formattedPx);
+          }
+          setFeedback({
+            ok: true,
+            text: `已将 ${displayPx} 填入右侧下单面板的${isTp ? '止盈 (TP)' : '止损 (SL)'}栏位。`,
+          });
+        }
+        return;
+      }
+
+      const isBuyLong = intent.action === 'LIMIT_BUY_LONG';
+      const hasLongHolding =
+        positions.some((p) => p.symbol === activeSymbol && p.side === 'LONG') ||
+        (showLiveAccount && activePositionSummary.quantity > 0);
+      const useFutures =
+        effectiveMarketType === 'FUTURES' ||
+        (!isBuyLong && !hasLongHolding && supportsFuturesTicket);
+      const chosenFuturesAction: FuturesOrderAction | undefined = useFutures
+        ? isBuyLong
+          ? 'OPEN_LONG'
+          : 'OPEN_SHORT'
+        : undefined;
+      const chosenSide: OrderSide = isBuyLong ? 'BUY' : 'SELL';
+      const isLiveProtected = executionMode === 'LIVE' && effectiveVenueId !== 'paper';
+
+      if (isLiveProtected) {
+        if (useFutures) {
+          setOrderMarketType('FUTURES');
+          setFuturesAction(chosenFuturesAction ?? 'OPEN_LONG');
+        } else {
+          setOrderMarketType('SPOT');
+          setSide(chosenSide);
+        }
+        setOrderType('LIMIT');
+        setLimitPriceInput(formattedPx);
+        setFeedback({
+          ok: true,
+          text: `实盘防误触保护：已将${
+            useFutures
+              ? isBuyLong
+                ? '合约限价开多'
+                : '合约限价开空'
+              : isBuyLong
+                ? '现货限价买入'
+                : '现货限价卖出'
+          } @ ${displayPx} 带入右侧面板，请核对数量后手动点击下单。`,
+        });
+        return;
+      }
+
+      // Paper mode: immediately place resting LIMIT order on chart & blotter
+      const orderQty =
+        Number.isFinite(parsedQty) && parsedQty > 0
+          ? normalizedPreview.normalizedQty
+          : meta.lotSize;
+      setSubmitting(true);
+      setFeedback(null);
+      try {
+        const res = await onSubmitOrder({
+          symbol: activeSymbol,
+          exchange: effectiveVenueId,
+          side: chosenSide,
+          type: 'LIMIT',
+          quantity: orderQty,
+          price: intent.price,
+          referenceMarketPrice: currentPrice,
+          takeProfitPrice:
+            tpSlEnabled && parsedTakeProfit !== undefined && isBuyLong === (openingDirection === 'LONG')
+              ? parsedTakeProfit
+              : undefined,
+          stopLossPrice:
+            tpSlEnabled && parsedStopLoss !== undefined && isBuyLong === (openingDirection === 'LONG')
+              ? parsedStopLoss
+              : undefined,
+          marketType: useFutures ? 'FUTURES' : 'SPOT',
+          futuresAction: chosenFuturesAction,
+          leverage: useFutures ? futuresLeverage : 1,
+          reduceOnly: false,
+          marginMode: useFutures ? futuresMarginMode : undefined,
+          source: 'MANUAL',
+          executionMode: 'PAPER',
+        });
+        setFeedback({ ok: res.approved, text: res.message });
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [
+      meta.precision,
+      meta.currency,
+      meta.lotSize,
+      hasActiveChartPosition,
+      onUpdatePositionTpSl,
+      activeChartPositionSide,
+      activePositionSummary.costPrice,
+      activePositionSummary.quantity,
+      activePaperPosition?.avgEntryPrice,
+      currentPrice,
+      activeSymbol,
+      positions,
+      showLiveAccount,
+      effectiveMarketType,
+      supportsFuturesTicket,
+      executionMode,
+      effectiveVenueId,
+      parsedQty,
+      normalizedPreview.normalizedQty,
+      onSubmitOrder,
+      tpSlEnabled,
+      parsedTakeProfit,
+      parsedStopLoss,
+      openingDirection,
+      futuresLeverage,
+      futuresMarginMode,
+    ]
+  );
+
+  // Aggregate live account unrealized PnL across all holdings with known/calibrated cost basis
+  const livePortfolioCostStats = useMemo(() => {
+    if (!liveAccountSnapshot?.ok) return { totalUnrealizedUsd: 0, totalCostUsd: 0, trackedCount: 0 };
+    let totalUnrealizedUsd = 0;
+    let totalCostUsd = 0;
+    let trackedCount = 0;
+    for (const bal of liveAccountSnapshot.balances) {
+      const upper = bal.asset.toUpperCase();
+      const isEarn = Boolean(bal.isEarn) || (upper.startsWith('LD') && upper.length > 2);
+      const underlying = isEarn && upper.startsWith('LD') ? upper.slice(2) : upper;
+      if (['USDT', 'USDC', 'FDUSD', 'BUSD', 'USD', 'DAI', 'TUSD'].includes(underlying)) continue;
+      const qty = bal.free + bal.locked;
+      const unitPx = bal.unitPriceUsd ?? 0;
+      const effectiveCost = manualCostOverrides[underlying] ?? bal.avgCostUsd ?? null;
+      if (effectiveCost && effectiveCost > 0 && unitPx > 0 && qty > 0) {
+        totalUnrealizedUsd += (unitPx - effectiveCost) * qty;
+        totalCostUsd += effectiveCost * qty;
+        trackedCount += 1;
+      }
+    }
+    return { totalUnrealizedUsd, totalCostUsd, trackedCount };
+  }, [liveAccountSnapshot, manualCostOverrides]);
+
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-[256px_minmax(0,1fr)_324px] flex-1 bg-[#090A0D]">
+      {/* Left Multi-Asset Watchlist Rail */}
+      <aside className="border-b xl:border-b-0 xl:border-r border-[#1F232D] bg-[#0D0F14] flex flex-col">
+        <div className="px-4 pt-3.5 pb-2.5 border-b border-[#1D2029] space-y-2.5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-semibold text-neutral-200 tracking-wide">
+              全市场自选盯盘
+            </h2>
+            <span className="text-[11px] text-neutral-500 font-mono">
+              {dataSource === 'live-multi'
+                ? '全市场实盘行情'
+                : dataSource === 'live-binance'
+                  ? 'Binance 实盘'
+                  : dataSource === 'live-yahoo'
+                    ? '股票实盘 · Yahoo'
+                    : '统一仿真行情'}
+            </span>
+          </div>
+
+          {/* Inline Watchlist + Global API Search Bar */}
+          <div className="relative">
+            {searchingWatchlistRemote ? (
+              <Loader2 className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-sky-400 animate-spin" />
+            ) : (
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-neutral-500" />
+            )}
+            <input
+              type="text"
+              value={watchlistQuery}
+              onChange={(e) => setWatchlistQuery(e.target.value)}
+              placeholder="搜苹果 / 谷歌 / TSLA / BTC / 代码..."
+              aria-label="筛选或全网搜索标的"
+              className="w-full pl-8 pr-7 py-1.5 rounded bg-[#090A0D] border border-[#1E222C] text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-blue-500"
+            />
+            {watchlistQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setWatchlistQuery('');
+                  setWatchlistRemoteHits([]);
+                }}
+                aria-label="清空自选搜索"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-neutral-200"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          {/* Asset Class Filter Tabs */}
+          <div
+            className="grid grid-cols-5 gap-0.5 p-0.5 rounded bg-[#090A0D] border border-[#1E222C]"
+            role="group"
+            aria-label="资产类别筛选"
+          >
+            {(
+              [
+                ['ALL', '全部'],
+                ['FAVORITES', '自选'],
+                ['CRYPTO', '加密'],
+                ['US_HK_EQUITY', '美港'],
+                ['CN_ASHARE_FUTURES', 'A/期'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setAssetFilter(key)}
+                className={`py-1 text-[11px] rounded transition-colors whitespace-nowrap ${
+                  assetFilter === key
+                    ? 'bg-[#212633] text-white font-medium'
+                    : 'text-neutral-500 hover:text-neutral-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-1 divide-y divide-[#171A22] overflow-y-auto">
+          {filteredSymbols.length === 0 && watchlistRemoteHits.length === 0 ? (
+            <div className="col-span-full py-8 px-4 text-center text-xs text-neutral-500">
+              {searchingWatchlistRemote ? `正在全网检索「${watchlistQuery}」...` : '未匹配到标的'}
+            </div>
+          ) : (
+            <>
+              {filteredSymbols.map((sym) => {
+                const t = tickers[sym.symbol];
+                const isSelected = sym.symbol === activeSymbol;
+                const isFav = favorites.includes(sym.symbol);
+                const pos = positions.find((p) => p.symbol === sym.symbol);
+                const change = t?.change24hPct ?? 0;
+                const venueShort = sym.defaultVenue.toUpperCase();
+
+                return (
+                  <div
+                    key={sym.symbol}
+                    className={`flex items-center justify-between gap-1 pr-2 transition-colors ${
+                      isSelected
+                        ? 'bg-[#171B24] text-white'
+                        : 'hover:bg-[#12151C] text-neutral-300'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSelectSymbolWithDefaultQty(sym.symbol)}
+                      className="flex-1 text-left pl-3.5 pr-1.5 py-2.5 flex items-center justify-between gap-2 min-w-0"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[13px] font-semibold font-mono truncate">
+                            {sym.symbol}
+                          </span>
+                          {pos && (
+                            <span className="text-[10px] text-sky-400 font-medium">持仓</span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-neutral-500 truncate mt-0.5">
+                          {sym.name} · {venueShort}
+                        </div>
+                      </div>
+                      <div className="text-right font-mono tabular-nums shrink-0">
+                        <div className="text-[13px] font-medium text-neutral-100">
+                          {fmtPrice(t?.price ?? sym.basePrice, sym.precision)}
+                        </div>
+                        <div
+                          className={`text-[11px] ${change >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}`}
+                        >
+                          {change >= 0 ? '+' : ''}
+                          {change.toFixed(2)}%
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleFavorite(sym.symbol)}
+                      aria-label={isFav ? `取消自选 ${sym.symbol}` : `加入自选 ${sym.symbol}`}
+                      className={`p-1 rounded transition-colors shrink-0 ${
+                        isFav
+                          ? 'text-amber-400 hover:bg-amber-500/10'
+                          : 'text-neutral-700 hover:text-neutral-300'
+                      }`}
+                    >
+                      <Star className={`h-3 w-3 ${isFav ? 'fill-amber-400' : ''}`} />
+                    </button>
+                  </div>
+                );
+              })}
+
+              {watchlistRemoteHits.length > 0 && (
+                <div className="col-span-full bg-[#0A0D14]">
+                  <div className="px-3.5 py-1.5 text-[10px] font-medium text-sky-400 border-b border-[#171A22]">
+                    全网实时检索 · 点击加入盯盘
+                  </div>
+                  <div className="divide-y divide-[#171A22]">
+                    {watchlistRemoteHits.map((hit) => {
+                      const isPerpHit = hit.marketType === 'FUTURES' || isPerpetualSymbol(hit.symbol);
+                      return (
+                        <button
+                          key={`wl-remote-${hit.symbol}`}
+                          type="button"
+                          onClick={() => handlePickRemoteHit(hit)}
+                          data-testid={`wl-remote-hit-${hit.symbol}`}
+                          className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-[#141925] transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1">
+                              <span className="text-[11px] font-mono font-semibold text-white truncate">
+                                {hit.symbol}
+                              </span>
+                              {isPerpHit && (
+                                <span className="px-1 py-0.2 rounded bg-amber-500/20 text-amber-300 text-[9px] font-semibold shrink-0">
+                                  可做空
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-neutral-400 truncate mt-0.5">
+                              {hit.name} · {hit.exchangeLabel}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0 flex flex-col items-end gap-0.5">
+                            {hit.livePrice !== undefined && hit.livePrice > 0 && (
+                              <span className="text-[11px] font-mono tabular-nums text-neutral-200">
+                                {hit.livePrice.toLocaleString('en-US', {
+                                  minimumFractionDigits: hit.precision,
+                                  maximumFractionDigits: hit.precision,
+                                })}
+                              </span>
+                            )}
+                            <span
+                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] ${
+                                isPerpHit
+                                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                                  : 'border-sky-500/40 bg-sky-500/10 text-sky-300'
+                              }`}
+                            >
+                              <Plus className="h-2.5 w-2.5" />
+                              <span>{isPerpHit ? '合约盯盘' : '盯盘'}</span>
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Account Summary Footer */}
+        <div className="mt-auto border-t border-[#1D2029] px-4 py-3.5 bg-[#0A0C10] space-y-2">
+          {showLiveAccount ? (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#0ECB81] shrink-0" />
+                  <span className="text-[11px] font-semibold text-emerald-400 truncate">
+                    {liveAccountSnapshot.venueId.toUpperCase()} 实盘账户
+                  </span>
+                  <span className="text-[10px] font-mono text-neutral-500 shrink-0">
+                    {liveAccountSnapshot.environment === 'MAINNET' ? '主网' : '测试网'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onSyncLiveAccount(liveAccountSnapshot.venueId)}
+                    disabled={syncingLiveAccount}
+                    aria-label="刷新实盘账户余额"
+                    title="刷新实盘账户余额"
+                    className="p-1 rounded text-neutral-400 hover:text-white hover:bg-[#171B24] transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${syncingLiveAccount ? 'animate-spin text-sky-400' : ''}`}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      userToggledAccountModeRef.current = true;
+                      setAccountViewMode('paper');
+                    }}
+                    aria-label="切换至模拟账户"
+                    className="text-[10px] px-1.5 py-0.5 rounded border border-[#242936] text-neutral-400 hover:text-white hover:border-neutral-500 transition-colors"
+                  >
+                    切模拟
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-baseline justify-between font-mono tabular-nums">
+                <span className="text-xs text-neutral-500">实盘总权益</span>
+                <span className="text-sm font-semibold text-white">
+                  $
+                  {(liveAccountSnapshot.totalEquityUsd ?? 0).toLocaleString('en-US', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </span>
+              </div>
+              <div className="flex items-baseline justify-between font-mono tabular-nums">
+                <span className="text-xs text-neutral-500">现货可用</span>
+                <span className="text-xs text-neutral-300">
+                  $
+                  {(liveAccountSnapshot.availableCashUsd ?? 0).toLocaleString('en-US', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </span>
+              </div>
+              {(liveAccountSnapshot.earnUsd ?? 0) > 0 && (
+                <div className="flex items-baseline justify-between font-mono tabular-nums">
+                  <span className="text-xs text-neutral-500">活期理财</span>
+                  <span className="text-xs text-amber-300">
+                    $
+                    {(liveAccountSnapshot.earnUsd ?? 0).toLocaleString('en-US', {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </span>
+                </div>
+              )}
+              {livePortfolioCostStats.trackedCount > 0 && (
+                <div className="flex items-baseline justify-between font-mono tabular-nums">
+                  <span className="text-xs text-neutral-500">持仓浮盈亏</span>
+                  <span
+                    className={`text-xs font-medium ${
+                      livePortfolioCostStats.totalUnrealizedUsd >= 0
+                        ? 'text-[#0ECB81]'
+                        : 'text-[#F6465D]'
+                    }`}
+                  >
+                    {livePortfolioCostStats.totalUnrealizedUsd >= 0 ? '+' : ''}$
+                    {livePortfolioCostStats.totalUnrealizedUsd.toFixed(2)}
+                    {livePortfolioCostStats.totalCostUsd > 0
+                      ? ` (${((livePortfolioCostStats.totalUnrealizedUsd / livePortfolioCostStats.totalCostUsd) * 100) >= 0 ? '+' : ''}${((livePortfolioCostStats.totalUnrealizedUsd / livePortfolioCostStats.totalCostUsd) * 100).toFixed(2)}%)`
+                      : ''}
+                  </span>
+                </div>
+              )}
+              <div className="flex items-center justify-between pt-0.5 text-[10px] text-neutral-500 font-mono">
+                <span>持仓资产 {liveAccountSnapshot.balances.length} 项</span>
+                <span>
+                  同步于{' '}
+                  {new Date(liveAccountSnapshot.timestamp * 1000).toLocaleTimeString('zh-CN', {
+                    hour12: false,
+                  })}
+                </span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-neutral-400">模拟保证金账户</span>
+                <div className="flex items-center gap-1.5">
+                  {hasLiveAccount ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        userToggledAccountModeRef.current = true;
+                        setAccountViewMode('live');
+                      }}
+                      aria-label="切换至实盘账户"
+                      className="text-[10px] px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                    >
+                      切实盘
+                    </button>
+                  ) : firstConfiguredVenue ? (
+                    <button
+                      type="button"
+                      onClick={() => onSyncLiveAccount(firstConfiguredVenue)}
+                      disabled={syncingLiveAccount}
+                      aria-label="同步实盘账户"
+                      className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 transition-colors disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-2.5 w-2.5 ${syncingLiveAccount ? 'animate-spin' : ''}`}
+                      />
+                      <span>{syncingLiveAccount ? '同步中' : '同步实盘'}</span>
+                    </button>
+                  ) : (
+                    <span className="text-[11px] font-mono text-neutral-500">USD 折算</span>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-baseline justify-between font-mono tabular-nums">
+                <span className="text-xs text-neutral-500">总权益</span>
+                <span className="text-sm font-semibold text-white">
+                  ${totalEquityUsdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                </span>
+              </div>
+              <div className="flex items-baseline justify-between font-mono tabular-nums">
+                <span className="text-xs text-neutral-500">可用资金</span>
+                <span className="text-xs text-neutral-300">
+                  ${cashUsdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                </span>
+              </div>
+              <div className="flex items-baseline justify-between font-mono tabular-nums">
+                <span className="text-xs text-neutral-500">当日盈亏</span>
+                <span
+                  className={`text-xs font-medium ${dailyPnlPct >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}`}
+                >
+                  {dailyPnlPct >= 0 ? '+' : ''}
+                  {dailyPnlPct.toFixed(2)}%
+                </span>
+              </div>
+            </>
+          )}
+        </div>
+      </aside>
+
+      {/* Center Main TradingView Chart + Unified Blotter */}
+      <section className="flex flex-col min-w-0 bg-[#090A0D]">
+        {/* Instrument Header Bar with Quick Switcher & Immersive Mode Trigger */}
+        <div className="px-5 py-3 border-b border-[#1D2029] bg-[#0F1117] flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <div className="inline-flex items-center rounded border border-[#242936] bg-[#090A0D]">
+                  <button
+                    type="button"
+                    onClick={() => handleCycleSymbol('prev')}
+                    aria-label="切换上一个标的"
+                    title="上一个标的 ([)"
+                    className="px-1.5 py-1 text-neutral-400 hover:text-white hover:bg-[#171B24] transition-colors"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuickSwitcherOpen(true)}
+                    aria-label="打开标的快速搜索与切换"
+                    title="快速搜索切换标的 (⌘K / /)"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 hover:bg-[#171B24] transition-colors border-x border-[#1D212B]"
+                  >
+                    <Search className="h-3.5 w-3.5 text-sky-400" />
+                    <h1 className="text-base font-bold font-mono text-white">{activeSymbol}</h1>
+                    <span className="text-xs text-neutral-400 hidden sm:inline">{meta.name}</span>
+                    <span className="text-[10px] font-mono text-neutral-500 pl-1">⌘K</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCycleSymbol('next')}
+                    aria-label="切换下一个标的"
+                    title="下一个标的 (])"
+                    className="px-1.5 py-1 text-neutral-400 hover:text-white hover:bg-[#171B24] transition-colors"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-1">
+                {ASSET_CLASS_LABELS[meta.assetClass]} · {meta.settlementRule} · 最小手数{' '}
+                {meta.lotSize} · {meta.tradingHours}
+              </div>
+            </div>
+
+            <div className="font-mono tabular-nums pl-1">
+              <div
+                className={`text-lg font-semibold leading-tight ${
+                  (activeTicker?.change24hPct ?? 0) >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                }`}
+              >
+                {fmtPrice(currentPrice)}{' '}
+                <span className="text-xs font-normal text-neutral-400">{meta.currency}</span>
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-0.5">
+                24H高 {fmtPrice(activeTicker?.high24h ?? currentPrice * 1.02)} · 低{' '}
+                {fmtPrice(activeTicker?.low24h ?? currentPrice * 0.98)}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="flex items-center bg-[#090A0D] border border-[#222631] rounded p-0.5"
+              role="group"
+              aria-label="K线周期切换"
+            >
+              {TIMEFRAMES.map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  onClick={() => onSelectTimeframe(tf)}
+                  className={`px-2.5 py-1 text-xs font-mono rounded transition-colors whitespace-nowrap ${
+                    activeTimeframe === tf
+                      ? 'bg-[#2563EB] text-white font-medium'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIndicatorModalOpen(true)}
+              aria-label="打开技术指标选择器"
+              title="TradingView 风格技术指标选择 (均线 / 布林带 / VWAP / ICT / RSI / MACD)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-[#2A3142] bg-[#141925] text-neutral-100 hover:bg-[#1E2638] transition-colors whitespace-nowrap"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
+              <span>指标 ({activeIndicators.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setBrushMode((v) => !v)}
+              aria-label="开启或关闭画笔框选区域答疑"
+              title="在 K 线图上拖拽框选一段行情区域，自动交由 AI 复盘答疑 (快捷键 B)"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border transition-colors whitespace-nowrap ${
+                brushMode
+                  ? 'border-amber-400 bg-amber-500/20 text-amber-200 font-medium'
+                  : 'border-amber-500/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+              }`}
+            >
+              <Brush className="h-3.5 w-3.5" />
+              <span>{brushMode ? '框选中 (Esc)' : '画笔框选'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAiPluginOpen((v) => !v)}
+              aria-label="打开或收起 AI 图表解盘插件"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border transition-colors whitespace-nowrap ${
+                aiPluginOpen
+                  ? 'border-sky-400 bg-sky-500/20 text-white font-medium'
+                  : 'border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>AI 解盘</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setBlotterTab('radar')}
+              aria-label="打开多标的自动盯盘雷达"
+              title="自动监控主流与持仓标的，急跌/异动/加仓/轮动实时提醒"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border transition-colors whitespace-nowrap ${
+                blotterTab === 'radar'
+                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-100 font-medium'
+                  : (radarResult?.signals.some((s) => s.kind === 'REDUCE_RISK') ?? false)
+                    ? 'border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                    : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+              }`}
+            >
+              <Radar className="h-3.5 w-3.5" />
+              <span>
+                盯盘雷达 ({radarResult?.signals.length ?? 0})
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setImmersiveMode(true)}
+              aria-label="进入沉浸式 K 线全屏模式"
+              title="沉浸式全屏 K 线 (快捷键 F)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-[#2A3142] bg-[#141925] text-neutral-100 hover:bg-[#1E2638] transition-colors whitespace-nowrap"
+            >
+              <Expand className="h-3.5 w-3.5 text-sky-400" />
+              <span>沉浸 K 线</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Non-Intrusive Live Radar Urgent Alert Strip */}
+        {topUrgentRadarAlert && (
+          <div
+            data-testid="live-radar-alert-banner"
+            className={`px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
+              topUrgentRadarAlert.kind === 'REDUCE_RISK'
+                ? 'bg-[#221116] border-rose-500/35 text-rose-100'
+                : 'bg-[#161510] border-amber-500/35 text-amber-100'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Radar className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+              <span className="font-semibold shrink-0">
+                {topUrgentRadarAlert.kind === 'REDUCE_RISK' ? '持仓预警' : '盯盘机会'}
+              </span>
+              <span className="truncate">{topUrgentRadarAlert.headline}</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setBlotterTab('radar')}
+                className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[11px] font-medium text-white transition-colors"
+              >
+                查看方案/换仓
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const firstTier = topUrgentRadarAlert.addPlan?.tiers[0];
+                  if (topUrgentRadarAlert.kind === 'REDUCE_RISK') {
+                    handleApplyRadarPrefill({
+                      id: `banner-${topUrgentRadarAlert.id}-${Date.now()}`,
+                      symbol: topUrgentRadarAlert.symbol,
+                      side: 'SELL',
+                      orderType: 'LIMIT',
+                      limitPrice: topUrgentRadarAlert.currentPrice,
+                      quantity: topUrgentRadarAlert.holdingContext?.suggestedTrimQty,
+                      badge: `雷达减仓 ${topUrgentRadarAlert.holdingContext?.suggestedTrimPct ?? 30}%`,
+                      reason: topUrgentRadarAlert.headline,
+                      pinLevel: firstTier
+                        ? {
+                            label: '第1加仓位',
+                            price: firstTier.price,
+                            kind: 'SUPPORT',
+                            reason: firstTier.basis,
+                          }
+                        : undefined,
+                    });
+                  } else if (topUrgentRadarAlert.tradeSetup) {
+                    handleApplyRadarPrefill({
+                      id: `banner-${topUrgentRadarAlert.id}-${Date.now()}`,
+                      symbol: topUrgentRadarAlert.symbol,
+                      timeframe: topUrgentRadarAlert.timeframe,
+                      side: topUrgentRadarAlert.tradeSetup.direction,
+                      orderType: 'LIMIT',
+                      limitPrice: topUrgentRadarAlert.tradeSetup.entryPrice,
+                      badge: topUrgentRadarAlert.actionLabel,
+                      reason: topUrgentRadarAlert.headline,
+                      pinLevel: {
+                        label: '雷达观察位',
+                        price: topUrgentRadarAlert.tradeSetup.entryPrice,
+                        kind:
+                          topUrgentRadarAlert.tradeSetup.direction === 'SELL'
+                            ? 'RESISTANCE'
+                            : 'SUPPORT',
+                        reason: topUrgentRadarAlert.summary,
+                      },
+                    });
+                  } else {
+                    handleSelectSymbolWithDefaultQty(topUrgentRadarAlert.symbol);
+                  }
+                }}
+                className="px-2 py-0.5 rounded bg-[#2563EB] hover:bg-[#3B82F6] text-[11px] font-medium text-white transition-colors"
+              >
+                {topUrgentRadarAlert.actionLabel}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedRadarBannerId(topUrgentRadarAlert.id)}
+                aria-label="关闭本条盯盘预警条"
+                className="p-0.5 text-neutral-400 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* TradingView Lightweight Charts Canvas + Dockable AI Chart Interpreter */}
+        <div className="border-b border-[#1D2029]">
+          <TradingViewChart
+            candles={candles}
+            fastMa={backtestPreview.fastMa}
+            slowMa={backtestPreview.slowMa}
+            fastPeriod={strategyConfig.fastPeriod}
+            slowPeriod={strategyConfig.slowPeriod}
+            maType={strategyConfig.maType}
+            markers={backtestPreview.markers}
+            sentimentEvents={sentimentEvents}
+            positionCostPrice={activePositionSummary.costPrice}
+            positionQty={activePositionSummary.quantity}
+            positionFills={anchoredPositionFills}
+            positionCostSource={activePositionSummary.costSource}
+            ictAnalysis={backtestPreview.ictAnalysis}
+            activeIndicators={activeIndicators}
+            showMaLines={showMaLines}
+            showMarkers={showMarkers}
+            showIctLayer={showIctLayer}
+            showSentimentLayer={showSentimentLayer}
+            selectedEventId={selectedEventId}
+            aiPinnedLevel={pinnedPriceLevel}
+            brushMode={brushMode}
+            selectedRegion={selectedRegion}
+            inspectedCandleTime={inspectedCandleTime}
+            onSelectSentimentEvent={(eventId) => {
+              setSelectedEventId(eventId);
+              setBlotterTab('sentiment');
+            }}
+            onInspectCandle={(candleTime) => {
+              setInspectedCandleTime(candleTime);
+              if (candleTime !== null) setSelectedRegion(null);
+            }}
+            onAskAboutCandle={handleAskAboutCandle}
+            onClearInspectedCandle={() => setInspectedCandleTime(null)}
+            onSelectRegion={handleSelectRegionFromChart}
+            onExitBrushMode={() => setBrushMode(false)}
+            takeProfitPrice={activeChartTpPrice}
+            stopLossPrice={activeChartSlPrice}
+            openOrders={activeOpenOrders}
+            symbol={activeSymbol}
+            currency={meta.currency}
+            marketType={effectiveMarketType}
+            executionMode={executionMode}
+            defaultOrderQty={
+              Number.isFinite(parsedQty) && parsedQty > 0
+                ? normalizedPreview.normalizedQty
+                : meta.lotSize
+            }
+            hasActivePosition={hasActiveChartPosition}
+            activePositionSide={activeChartPositionSide}
+            onChartQuickOrder={handleChartQuickOrder}
+            precision={meta.precision}
+            height={440}
+            isImmersive={immersiveMode}
+            onToggleImmersive={() => setImmersiveMode((v) => !v)}
+          />
+        </div>
+
+        {/* Bottom Unified Positions, Orders & Seeking Alpha Sentiment Blotter */}
+        <div className="flex-1 flex flex-col bg-[#0D0F14] min-h-[280px]">
+          <div className="px-5 border-b border-[#1D2029] flex items-center justify-between gap-4 overflow-x-auto">
+            <div className="flex items-center gap-6" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={blotterTab === 'radar'}
+                onClick={() => setBlotterTab('radar')}
+                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
+                  blotterTab === 'radar'
+                    ? 'border-emerald-400 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                <span>智能盯盘雷达 ({radarResult?.signals.length ?? 0})</span>
+                {radarAutoEnabled && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={blotterTab === 'alerts'}
+                onClick={() => setBlotterTab('alerts')}
+                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                  blotterTab === 'alerts'
+                    ? 'border-amber-400 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                策略学习提醒 ({studyAlerts.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={blotterTab === 'sentiment'}
+                onClick={() => setBlotterTab('sentiment')}
+                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                  blotterTab === 'sentiment'
+                    ? 'border-purple-500 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                SA 舆情与事件分析 ({sentimentEvents.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={blotterTab === 'positions'}
+                onClick={() => setBlotterTab('positions')}
+                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                  blotterTab === 'positions'
+                    ? 'border-blue-500 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                {showLiveAccount
+                  ? `实盘持仓 (${liveAccountSnapshot.balances.length})`
+                  : `跨市场持仓 (${positions.length})`}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={blotterTab === 'fills'}
+                onClick={() => setBlotterTab('fills')}
+                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                  blotterTab === 'fills'
+                    ? 'border-amber-400 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                历史加减仓 ({anchoredPositionFills.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={blotterTab === 'orders'}
+                onClick={() => setBlotterTab('orders')}
+                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                  blotterTab === 'orders'
+                    ? 'border-blue-500 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                统一委托明细 ({orders.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={blotterTab === 'signals'}
+                onClick={() => setBlotterTab('signals')}
+                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                  blotterTab === 'signals'
+                    ? 'border-blue-500 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                风控与路由审计 ({riskEvents.length})
+              </button>
+            </div>
+            <span className="text-[11px] text-neutral-500 hidden 2xl:inline whitespace-nowrap">
+              TradingView 指标 · 画笔框选答疑 · 策略仅提醒不实盘
+            </span>
+          </div>
+
+          <div className="overflow-x-auto flex-1">
+            {blotterTab === 'radar' && (
+              <StrategyRadarPanel
+                scanResult={radarResult}
+                scanning={radarScanning}
+                autoScanEnabled={radarAutoEnabled}
+                scanTimeframe={radarTimeframe}
+                activeChartTimeframe={activeTimeframe}
+                syncChartTimeframe={radarSyncChartTf}
+                scanIntervalSec={radarIntervalSec}
+                thresholds={radarThresholds}
+                soundEnabled={radarSoundEnabled}
+                monitoredSymbols={effectiveRadarSymbols}
+                availableSymbols={radarAvailableSymbols}
+                tickers={tickers}
+                onToggleAutoScan={() => setRadarAutoEnabled((v) => !v)}
+                onToggleSyncChartTimeframe={() => setRadarSyncChartTf((v) => !v)}
+                onChangeScanTimeframe={(tf) => {
+                  setRadarSyncChartTf(false);
+                  setRadarTimeframe(tf);
+                }}
+                onChangeScanInterval={(sec) => setRadarIntervalSec(sec)}
+                onChangeThresholds={(next) => setRadarThresholds(next)}
+                onToggleSound={() => setRadarSoundEnabled((v) => !v)}
+                onToggleSymbol={handleToggleRadarSymbol}
+                onScanNow={() => void runRadarScan()}
+                onApplyPrefill={handleApplyRadarPrefill}
+                onPinLevelOnChart={handlePinLevelFromRadar}
+                onJumpToSymbol={handleSelectSymbolWithDefaultQty}
+                onAskAiAboutSignal={handleAskAiAboutRadarSignal}
+              />
+            )}
+
+            {blotterTab === 'alerts' && (
+              <div className="p-4 space-y-3" data-testid="study-alerts-panel">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#181B23]">
+                  <div className="flex items-center gap-2 text-xs">
+                    <BookOpen className="h-3.5 w-3.5 text-amber-400" />
+                    <span className="font-semibold text-neutral-200">
+                      均线 + ICT 策略提醒日志
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-medium text-emerald-300">
+                      仅学习辅助 · 绝不自动下实盘单
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleTriggerStudyReminder}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-[11px] text-amber-200 transition-colors"
+                    >
+                      <Bell className="h-3 w-3" />
+                      <span>立即扫描当前盘面</span>
+                    </button>
+                    {studyAlerts.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={onClearStudyAlerts}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#252A36] text-[11px] text-neutral-400 hover:text-white transition-colors"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>清空</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {studyAlerts.length === 0 ? (
+                  <div className="py-10 text-center space-y-2">
+                    <p className="text-xs text-neutral-400">
+                      暂无策略学习提醒记录。点击右上角或右侧「生成当前盘面策略学习提醒」，系统将基于均线与 ICT 结构生成教学拆解，不会对实盘账户发单。
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    {studyAlerts.map((alert) => {
+                      const alertMeta = getSymbolMeta(alert.symbol);
+                      const dirBadge =
+                        alert.direction === 'LONG_BIAS'
+                          ? {
+                              label: '多头学习观察',
+                              cls: 'bg-emerald-500/15 text-[#0ECB81] border-emerald-500/35',
+                            }
+                          : alert.direction === 'SHORT_BIAS'
+                            ? {
+                                label: '空头风控警惕',
+                                cls: 'bg-rose-500/15 text-[#F6465D] border-rose-500/35',
+                              }
+                            : {
+                                label: '结构分歧观望',
+                                cls: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+                              };
+                      return (
+                        <div
+                          key={alert.id}
+                          data-testid="study-alert-card"
+                          className="rounded border border-[#222736] bg-[#10131B] p-3.5 space-y-2.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${dirBadge.cls}`}
+                                >
+                                  {dirBadge.label}
+                                </span>
+                                <span className="font-mono text-xs font-semibold text-white">
+                                  {alert.symbol}
+                                </span>
+                                <span className="font-mono text-[10px] text-neutral-400">
+                                  {alert.timeframe} · 共振 {alert.confluenceScore}%
+                                </span>
+                              </div>
+                              <div className="text-xs font-medium text-neutral-100">
+                                {alert.title}
+                              </div>
+                            </div>
+                            <span className="font-mono text-[10px] text-neutral-500 shrink-0 tabular-nums">
+                              {new Date(alert.timestamp * 1000).toLocaleTimeString('zh-CN', {
+                                hour12: false,
+                              })}
+                            </span>
+                          </div>
+
+                          <ul className="space-y-1 text-[11px] text-neutral-300 leading-relaxed">
+                            {alert.reasons.map((r, idx) => (
+                              <li key={idx}>{r}</li>
+                            ))}
+                          </ul>
+
+                          <div className="grid grid-cols-4 gap-1.5 rounded bg-[#0A0C12] border border-[#1C212E] p-2 font-mono tabular-nums text-[10px]">
+                            <div>
+                              <div className="text-neutral-500 font-sans">参考观察位</div>
+                              <div className="text-white mt-0.5">
+                                {fmtPrice(alert.studySetup.referenceEntry, alertMeta.precision)}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-neutral-500 font-sans">失效止损位</div>
+                              <div className="text-[#F6465D] mt-0.5">
+                                {fmtPrice(alert.studySetup.invalidationStop, alertMeta.precision)}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-neutral-500 font-sans">参考目标位</div>
+                              <div className="text-[#0ECB81] mt-0.5">
+                                {fmtPrice(alert.studySetup.targetLevel, alertMeta.precision)}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-neutral-500 font-sans">理论盈亏比</div>
+                              <div className="text-sky-300 mt-0.5">
+                                1 : {alert.studySetup.riskRewardRatio}
+                              </div>
+                            </div>
+                          </div>
+
+                          <p className="text-[11px] text-amber-200/90 bg-amber-500/8 border border-amber-500/20 rounded px-2.5 py-1.5 leading-relaxed">
+                            {alert.lessonTip}
+                          </p>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <span className="text-[10px] text-neutral-500">
+                              以上点位仅供复盘学习，未发送任何实盘指令
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleAskAiAboutStudyAlert(alert)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-[11px] font-medium text-sky-200 transition-colors"
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                <span>问 AI 详细讲解</span>
+                              </button>
+                              {alert.direction !== 'WAIT' && (
+                                <button
+                                  type="button"
+                                  onClick={() => onPracticePaperSignal(alert)}
+                                  className="px-2 py-1 rounded border border-[#282E3D] bg-[#151924] hover:bg-[#1E2434] text-[11px] text-neutral-300 transition-colors"
+                                >
+                                  仅模拟盘演练
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {blotterTab === 'sentiment' && (
+              <SentimentLayerPanel
+                symbol={activeSymbol}
+                saTicker={sentimentMeta.saTicker}
+                saLabel={sentimentMeta.saLabel}
+                isProxy={sentimentMeta.isProxy}
+                sourceMode={sentimentMeta.sourceMode}
+                activeProviders={sentimentMeta.activeProviders}
+                loadingFeed={loadingSentiment}
+                feedNotice={sentimentMeta.message}
+                events={sentimentEvents}
+                selectedEventId={selectedEventId}
+                analyzingEventId={analyzingEventId}
+                analysisError={analysisError}
+                precision={meta.precision}
+                onSelectEvent={(id) => {
+                  setSelectedEventId(id);
+                  if (!activeIndicators.includes('sentiment_layer')) {
+                    onToggleIndicator('sentiment_layer');
+                  }
+                }}
+                onRefreshFeed={onRefreshSentiment}
+                onAnalyzeEvent={onAnalyzeSentimentEvent}
+                onAddSubscriberNote={(note) => {
+                  onAddSubscriberNote(note);
+                  if (!activeIndicators.includes('sentiment_layer')) {
+                    onToggleIndicator('sentiment_layer');
+                  }
+                }}
+                onOpenSentimentGateway={onOpenSentimentGateway}
+              />
+            )}
+            {blotterTab === 'positions' && (
+              <>
+                {showLiveAccount ? (
+                  <>
+                    <div className="px-5 py-2.5 bg-[#0C0E14] border-b border-[#181B23] flex flex-wrap items-center justify-between gap-3 text-xs">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
+                        <span className="font-sans font-semibold text-emerald-400">
+                          {liveAccountSnapshot.venueId.toUpperCase()}{' '}
+                          {liveAccountSnapshot.environment === 'MAINNET' ? '实盘主网' : '官方测试网'}
+                        </span>
+                        <span className="text-neutral-300">
+                          总权益 $
+                          {(liveAccountSnapshot.totalEquityUsd ?? 0).toLocaleString('en-US', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </span>
+                        <span className="text-neutral-400">
+                          现货可用 $
+                          {(liveAccountSnapshot.availableCashUsd ?? 0).toLocaleString('en-US', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </span>
+                        {(liveAccountSnapshot.earnUsd ?? 0) > 0 && (
+                          <span className="text-amber-300">
+                            活期理财 $
+                            {(liveAccountSnapshot.earnUsd ?? 0).toLocaleString('en-US', {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onSyncLiveAccount(liveAccountSnapshot.venueId)}
+                          disabled={syncingLiveAccount}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#252A36] bg-[#12151E] text-[11px] text-neutral-200 hover:border-sky-500/50 transition-colors disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${syncingLiveAccount ? 'animate-spin text-sky-400' : ''}`}
+                          />
+                          <span>{syncingLiveAccount ? '同步中...' : '刷新实盘'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            userToggledAccountModeRef.current = true;
+                            setAccountViewMode('paper');
+                          }}
+                          className="px-2.5 py-1 rounded border border-[#252A36] text-[11px] text-neutral-400 hover:text-white transition-colors"
+                        >
+                          查看模拟持仓 ({positions.length})
+                        </button>
+                      </div>
+                    </div>
+                    {liveAccountSnapshot.positions.some((p) => p.marketType === 'FUTURES') && (
+                      <div className="border-b border-[#1D2029] bg-[#0B0E16]">
+                        <div className="px-5 py-2 text-[11px] font-semibold text-amber-300 flex items-center justify-between">
+                          <span>Binance U本位合约实盘持仓（支持做多/做空）</span>
+                          <span className="text-neutral-500 font-normal">来自 /fapi/v2/positionRisk</span>
+                        </div>
+                        <table className="w-full text-xs text-left">
+                          <thead className="text-neutral-500 border-b border-[#181B23] bg-[#090B10]">
+                            <tr>
+                              <th className="py-2 px-5 font-medium">合约标的 / 方向</th>
+                              <th className="py-2 px-3 font-medium text-right">持仓量</th>
+                              <th className="py-2 px-3 font-medium text-right">开仓均价</th>
+                              <th className="py-2 px-3 font-medium text-right">强平参考价</th>
+                              <th className="py-2 px-3 font-medium text-right">未实现盈亏</th>
+                              <th className="py-2 px-5 font-medium text-right">操作</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#161922] font-mono tabular-nums">
+                            {liveAccountSnapshot.positions
+                              .filter((p) => p.marketType === 'FUTURES')
+                              .map((fp) => (
+                                <tr key={`live-fut-${fp.symbol}-${fp.side}`} className="hover:bg-[#13161E]">
+                                  <td className="py-2.5 px-5 font-sans">
+                                    <span className="font-mono font-semibold text-white">
+                                      {fp.symbol}
+                                    </span>
+                                    <span
+                                      className={`ml-2 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                        fp.side === 'SHORT'
+                                          ? 'bg-rose-500/20 text-rose-300'
+                                          : 'bg-emerald-500/20 text-[#0ECB81]'
+                                      }`}
+                                    >
+                                      {fp.side === 'SHORT' ? '做空' : '做多'} {fp.leverage ?? 1}x
+                                    </span>
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right text-neutral-200">{fp.quantity}</td>
+                                  <td className="py-2.5 px-3 text-right text-neutral-200">
+                                    ${fp.avgEntryPrice.toFixed(2)}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right text-amber-300">
+                                    {fp.liquidationPrice ? `$${fp.liquidationPrice.toFixed(2)}` : '—'}
+                                  </td>
+                                  <td
+                                    className={`py-2.5 px-3 text-right font-medium ${
+                                      (fp.unrealizedPnl ?? 0) >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                                    }`}
+                                  >
+                                    {(fp.unrealizedPnl ?? 0) >= 0 ? '+' : ''}$
+                                    {(fp.unrealizedPnl ?? 0).toFixed(2)}
+                                  </td>
+                                  <td className="py-2.5 px-5 text-right font-sans">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSelectSymbolWithDefaultQty(fp.symbol)}
+                                      className="px-2 py-1 text-[11px] rounded border border-amber-500/40 text-amber-300 hover:bg-amber-500/15"
+                                    >
+                                      看图 / 平仓
+                                    </button>
+                                  </td>
+                                </tr>
+                              ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                    {liveAccountSnapshot.balances.length === 0 ? (
+                      <div className="py-12 text-center text-sm text-neutral-500">
+                        当前实盘账户暂无正余额资产。
+                      </div>
+                    ) : (
+                      <table className="w-full text-xs text-left">
+                        <thead className="text-neutral-500 border-b border-[#181B23] bg-[#0B0D11]">
+                          <tr>
+                            <th className="py-2.5 px-5 font-medium">资产代码 / 类型</th>
+                            <th className="py-2.5 px-3 font-medium text-right">持有数量</th>
+                            <th className="py-2.5 px-3 font-medium text-right">持仓成本价 (USD)</th>
+                            <th className="py-2.5 px-3 font-medium text-right">最新市价 (USD)</th>
+                            <th className="py-2.5 px-3 font-medium text-right">实时估值 (USD)</th>
+                            <th className="py-2.5 px-3 font-medium text-right">浮动盈亏</th>
+                            <th className="py-2.5 px-5 font-medium text-right">操作</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#161922] font-mono tabular-nums">
+                          {liveAccountSnapshot.balances.map((bal: VenueBalanceItem) => {
+                            const upper = bal.asset.toUpperCase();
+                            const isEarn = Boolean(bal.isEarn) || (upper.startsWith('LD') && upper.length > 2);
+                            const underlying = isEarn && upper.startsWith('LD') ? upper.slice(2) : upper;
+                            const isStable = ['USDT', 'USDC', 'FDUSD', 'BUSD', 'USD', 'DAI', 'TUSD'].includes(
+                              underlying
+                            );
+                            const totalQty = bal.free + bal.locked;
+                            const unitPx = bal.unitPriceUsd ?? 0;
+                            const usdVal = bal.usdValue ?? 0;
+                            const manualPx = manualCostOverrides[underlying] ?? null;
+                            const effectiveCost = isStable ? 1 : (manualPx ?? bal.avgCostUsd ?? null);
+                            const costPnlUsd =
+                              !isStable && effectiveCost && effectiveCost > 0 && unitPx > 0 && totalQty > 0
+                                ? (unitPx - effectiveCost) * totalQty
+                                : null;
+                            const costPnlPct =
+                              !isStable && effectiveCost && effectiveCost > 0 && unitPx > 0
+                                ? ((unitPx - effectiveCost) / effectiveCost) * 100
+                                : null;
+                            const isEditingThis = editingCostKey === underlying;
+
+                            const openLiveChart = (openFillsTab = false) => {
+                              const sym = `${underlying}/USDT` as SymbolId;
+                              if (catalogSymbols.some((s) => s.symbol === sym)) {
+                                handleSelectSymbolWithDefaultQty(sym);
+                              } else {
+                                const inferred = inferSymbolMeta(sym);
+                                handlePickRemoteHit({
+                                  symbol: sym,
+                                  name: `${underlying} / USDT`,
+                                  assetClass: inferred.assetClass,
+                                  currency: 'USDT',
+                                  defaultVenue: liveAccountSnapshot.venueId,
+                                  exchangeLabel: `${liveAccountSnapshot.venueId.toUpperCase()} 实盘`,
+                                  lotSize: inferred.lotSize,
+                                  precision: unitPx > 0 && unitPx < 0.01 ? 6 : inferred.precision,
+                                  qtyPrecision: inferred.qtyPrecision,
+                                  contractMultiplier: inferred.contractMultiplier,
+                                  settlementRule: inferred.settlementRule,
+                                  tradingHours: inferred.tradingHours,
+                                  binancePair: `${underlying}USDT`,
+                                  livePrice: unitPx > 0 ? unitPx : undefined,
+                                  provider: 'binance',
+                                });
+                              }
+                              if (openFillsTab) {
+                                setBlotterTab('fills');
+                              }
+                            };
+                            return (
+                              <tr key={bal.asset} className="hover:bg-[#13161E]">
+                                <td className="py-3 px-5 font-sans">
+                                  <span className="font-mono font-semibold text-white">
+                                    {bal.asset}
+                                  </span>
+                                  <span
+                                    className={`ml-2 text-[11px] ${
+                                      isEarn ? 'text-amber-300' : 'text-neutral-500'
+                                    }`}
+                                  >
+                                    {isEarn ? `${underlying} · 活期理财` : isStable ? '现货稳定币' : '现货持仓'}
+                                  </span>
+                                  {bal.locked > 0 && (
+                                    <span className="ml-2 text-[10px] font-mono text-neutral-500">
+                                      (冻结 {bal.locked < 0.0001 ? bal.locked.toFixed(6) : bal.locked.toFixed(4)})
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 text-right text-neutral-200">
+                                  {totalQty >= 100
+                                    ? totalQty.toLocaleString('en-US', { maximumFractionDigits: 4 })
+                                    : totalQty > 0 && totalQty < 0.0001
+                                      ? totalQty.toFixed(8).replace(/0+$/, '').replace(/\.$/, '')
+                                      : totalQty.toFixed(totalQty < 0.01 ? 6 : 4)}
+                                </td>
+                                <td className="py-3 px-3 text-right">
+                                  {isStable ? (
+                                    <span className="text-neutral-500">$1.00</span>
+                                  ) : isEditingThis ? (
+                                    <div className="inline-flex items-center justify-end gap-1">
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        min="0"
+                                        value={editingCostInput}
+                                        onChange={(e) => setEditingCostInput(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            commitEditCost(underlying);
+                                          } else if (e.key === 'Escape') {
+                                            setEditingCostKey(null);
+                                          }
+                                        }}
+                                        placeholder="成本价"
+                                        aria-label={`输入 ${underlying} 成本价`}
+                                        autoFocus
+                                        className="w-24 px-1.5 py-0.5 rounded bg-[#090A0D] border border-amber-500/60 text-xs text-white text-right focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => commitEditCost(underlying)}
+                                        aria-label={`保存 ${underlying} 成本价`}
+                                        className="p-1 rounded bg-emerald-500/20 text-[#0ECB81] hover:bg-emerald-500/30"
+                                      >
+                                        <Check className="h-3 w-3" />
+                                      </button>
+                                      {manualPx !== null && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            onSetManualCost(underlying, null);
+                                            setEditingCostKey(null);
+                                          }}
+                                          aria-label={`清除 ${underlying} 手动成本价`}
+                                          title="清除手动校准，恢复交易所成交均价"
+                                          className="p-1 rounded bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+                                        >
+                                          <Trash2 className="h-3 w-3" />
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingCostKey(null)}
+                                        aria-label="取消编辑成本价"
+                                        className="p-1 rounded text-neutral-400 hover:text-white"
+                                      >
+                                        <X className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  ) : effectiveCost && effectiveCost > 0 ? (
+                                    <div className="inline-flex flex-col items-end">
+                                      <div className="inline-flex items-center justify-end gap-1.5">
+                                        <span className={manualPx ? 'text-amber-300' : 'text-neutral-200'}>
+                                          $
+                                          {effectiveCost < 0.01
+                                            ? effectiveCost.toFixed(6)
+                                            : effectiveCost.toLocaleString('en-US', {
+                                                minimumFractionDigits: 2,
+                                                maximumFractionDigits: 4,
+                                              })}
+                                        </span>
+                                        {manualPx && (
+                                          <span className="font-sans text-[10px] text-amber-400/90">
+                                            已校准
+                                          </span>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => startEditCost(underlying, effectiveCost)}
+                                          aria-label={`校准 ${underlying} 成本价`}
+                                          title="修改或校准成本均价（与币安 App 保持一致）"
+                                          className="p-0.5 text-neutral-500 hover:text-amber-300 transition-colors"
+                                        >
+                                          <Pencil className="h-3 w-3" />
+                                        </button>
+                                      </div>
+                                      {!manualPx && bal.hasUntrackedQtyGap && bal.tradeCoveredQty !== undefined && bal.tradeCoveredQty !== null && (
+                                        <button
+                                          type="button"
+                                          onClick={() => startEditCost(underlying, effectiveCost)}
+                                          title={`币安现货撮合成交仅覆盖 ${Number(bal.tradeCoveredQty.toFixed(4))} / ${Number(totalQty.toFixed(4))}，差额可能来自闪兑/划转/理财，点击手动校准实际持仓成本价`}
+                                          className="font-sans text-[10px] text-amber-400/90 hover:text-amber-300 underline decoration-dotted mt-0.5"
+                                        >
+                                          仅含撮合 {Number(bal.tradeCoveredQty.toFixed(2))}/{Number(totalQty.toFixed(2))} · 点校准
+                                        </button>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => startEditCost(underlying, unitPx > 0 ? unitPx : null)}
+                                      aria-label={`校准 ${underlying} 成本价`}
+                                      className="font-sans inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-300 hover:bg-amber-500/20 transition-colors"
+                                    >
+                                      <Pencil className="h-2.5 w-2.5" />
+                                      <span>校准成本价</span>
+                                    </button>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 text-right text-neutral-300">
+                                  {unitPx > 0
+                                    ? `$${unitPx < 0.01 ? unitPx.toFixed(6) : unitPx.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`
+                                    : '—'}
+                                </td>
+                                <td className="py-3 px-3 text-right font-semibold text-white">
+                                  {usdVal > 0 || isStable
+                                    ? usdVal > 0 && usdVal < 0.01
+                                      ? '< $0.01'
+                                      : `$${usdVal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                                    : '—'}
+                                </td>
+                                <td className="py-3 px-3 text-right font-medium">
+                                  {costPnlUsd !== null && costPnlPct !== null ? (
+                                    <span
+                                      className={
+                                        costPnlUsd >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                                      }
+                                    >
+                                      {costPnlUsd >= 0 ? '+' : ''}${costPnlUsd.toFixed(2)} (
+                                      {costPnlPct >= 0 ? '+' : ''}
+                                      {costPnlPct.toFixed(2)}%)
+                                    </span>
+                                  ) : (
+                                    <span className="text-neutral-500">—</span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-5 text-right font-sans">
+                                  {!isStable ? (
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => openLiveChart(false)}
+                                        aria-label={`查看 ${underlying} 行情图表`}
+                                        className="px-2 py-1 text-[11px] font-medium rounded border border-sky-500/40 text-sky-300 hover:bg-sky-500/15 transition-colors"
+                                      >
+                                        看图
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => openLiveChart(true)}
+                                        aria-label={`查看 ${underlying} 历史加减仓记录`}
+                                        className="px-2 py-1 text-[11px] font-medium rounded border border-amber-500/40 text-amber-300 hover:bg-amber-500/15 transition-colors"
+                                      >
+                                        加减仓{bal.tradeCount ? `(${bal.tradeCount})` : ''}
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <span className="text-[11px] text-neutral-500">计价资产</span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {hasLiveAccount && liveAccountSnapshot && (
+                      <div className="px-5 py-2 bg-[#0C0E14] border-b border-[#181B23] flex items-center justify-between text-xs">
+                        <span className="text-neutral-400">当前正在查看本地模拟持仓视图</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            userToggledAccountModeRef.current = true;
+                            setAccountViewMode('live');
+                          }}
+                          className="px-2.5 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                        >
+                          切回 {liveAccountSnapshot.venueId.toUpperCase()} 实盘持仓 (
+                          {liveAccountSnapshot.balances.length})
+                        </button>
+                      </div>
+                    )}
+                    {positions.length === 0 ? (
+                      <div className="py-12 text-center text-sm text-neutral-500">
+                        当前无模拟持仓头寸，可在右侧统一委托面板下单或启动自动策略引擎。
+                      </div>
+                    ) : (
+                      <table className="w-full text-xs text-left">
+                        <thead className="text-neutral-500 border-b border-[#181B23] bg-[#0B0D11]">
+                          <tr>
+                            <th className="py-2.5 px-5 font-medium">标的 / 执行通道</th>
+                            <th className="py-2.5 px-3 font-medium text-right">持仓数量</th>
+                            <th className="py-2.5 px-3 font-medium text-right">持仓成本均价</th>
+                            <th className="py-2.5 px-3 font-medium text-right">最新市价</th>
+                            <th className="py-2.5 px-3 font-medium text-right">止损 / 止盈</th>
+                            <th className="py-2.5 px-3 font-medium text-right">未实现盈亏</th>
+                            <th className="py-2.5 px-5 font-medium text-right">操作</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#161922] font-mono tabular-nums">
+                          {positions.map((pos) => {
+                            const posMeta = getSymbolMeta(pos.symbol);
+                            const costKey = normalizeKey(pos.symbol);
+                            const manualPx = manualCostOverrides[costKey] ?? null;
+                            const effectiveEntry = manualPx ?? pos.avgEntryPrice;
+                            const markPrice = tickers[pos.symbol]?.price ?? effectiveEntry;
+                            const isShortPos = pos.side === 'SHORT';
+                            const isFuturesPos = pos.marketType === 'FUTURES' || isShortPos;
+                            const lev = Math.max(1, pos.leverage ?? 1);
+                            const pnl = isShortPos
+                              ? (effectiveEntry - markPrice) * pos.quantity
+                              : (markPrice - effectiveEntry) * pos.quantity;
+                            const pnlPct =
+                              effectiveEntry > 0
+                                ? ((isShortPos
+                                    ? effectiveEntry - markPrice
+                                    : markPrice - effectiveEntry) /
+                                    effectiveEntry) *
+                                  100 *
+                                  (isFuturesPos ? lev : 1)
+                                : 0;
+                            const isEditingThis = editingCostKey === costKey;
+                            const posFillCount = orders.filter(
+                              (o) => o.symbol === pos.symbol && o.status === 'FILLED'
+                            ).length;
+                            return (
+                              <tr
+                                key={`${pos.symbol}-${pos.side}`}
+                                data-testid={`paper-position-row-${pos.symbol}-${pos.side}`}
+                                className="hover:bg-[#13161E]"
+                              >
+                                <td className="py-3 px-5 font-sans">
+                                  <div className="inline-flex items-center gap-1.5 flex-wrap">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSelectSymbolWithDefaultQty(pos.symbol)}
+                                      className="font-mono font-semibold text-white hover:text-sky-300 transition-colors"
+                                    >
+                                      {pos.symbol}
+                                    </button>
+                                    {isFuturesPos ? (
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                          isShortPos
+                                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/35'
+                                            : 'bg-emerald-500/20 text-[#0ECB81] border border-emerald-500/35'
+                                        }`}
+                                      >
+                                        {isShortPos ? '做空' : '做多'} {lev}x
+                                      </span>
+                                    ) : (
+                                      <span className="text-neutral-500 text-[11px]">
+                                        {pos.exchange.toUpperCase()} · {posMeta.settlementRule}
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="py-3 px-3 text-right text-neutral-200">
+                                  {posMeta.lotSize >= 1
+                                    ? pos.quantity.toFixed(0)
+                                    : pos.quantity.toFixed(Math.max(posMeta.qtyPrecision, 2))}
+                                </td>
+                                <td className="py-3 px-3 text-right">
+                                  {isEditingThis ? (
+                                    <div className="inline-flex items-center justify-end gap-1">
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        min="0"
+                                        value={editingCostInput}
+                                        onChange={(e) => setEditingCostInput(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            commitEditCost(pos.symbol);
+                                          } else if (e.key === 'Escape') {
+                                            setEditingCostKey(null);
+                                          }
+                                        }}
+                                        placeholder="成本价"
+                                        aria-label={`输入 ${pos.symbol} 成本价`}
+                                        autoFocus
+                                        className="w-24 px-1.5 py-0.5 rounded bg-[#090A0D] border border-amber-500/60 text-xs text-white text-right focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => commitEditCost(pos.symbol)}
+                                        aria-label={`保存 ${pos.symbol} 成本价`}
+                                        className="p-1 rounded bg-emerald-500/20 text-[#0ECB81] hover:bg-emerald-500/30"
+                                      >
+                                        <Check className="h-3 w-3" />
+                                      </button>
+                                      {manualPx !== null && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            onSetManualCost(pos.symbol, null);
+                                            setEditingCostKey(null);
+                                          }}
+                                          aria-label={`恢复 ${pos.symbol} 默认成本价`}
+                                          title="恢复系统计算均价"
+                                          className="p-1 rounded bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+                                        >
+                                          <Trash2 className="h-3 w-3" />
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingCostKey(null)}
+                                        aria-label="取消编辑成本价"
+                                        className="p-1 rounded text-neutral-400 hover:text-white"
+                                      >
+                                        <X className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="inline-flex items-center justify-end gap-1.5">
+                                      <span className={manualPx ? 'text-amber-300' : 'text-neutral-200'}>
+                                        {fmtPrice(effectiveEntry, posMeta.precision)}
+                                      </span>
+                                      {manualPx && (
+                                        <span className="font-sans text-[10px] text-amber-400/90">
+                                          已校准
+                                        </span>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => startEditCost(pos.symbol, effectiveEntry)}
+                                        aria-label={`校准 ${pos.symbol} 成本价`}
+                                        title="校准持仓成本价并联动 K 线成本均线"
+                                        className="p-0.5 text-neutral-500 hover:text-amber-300 transition-colors"
+                                      >
+                                        <Pencil className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 text-right text-white">
+                                  {fmtPrice(markPrice, posMeta.precision)}
+                                </td>
+                                <td className="py-3 px-3 text-right">
+                                  {editingTpSlKey === `${pos.symbol}:${pos.side}` ? (
+                                    <div className="inline-flex items-center justify-end gap-1">
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        min="0"
+                                        value={editingSlInput}
+                                        onChange={(e) => setEditingSlInput(e.target.value)}
+                                        placeholder="止损 SL"
+                                        aria-label={`编辑 ${pos.symbol} 止损价`}
+                                        className="w-20 px-1.5 py-0.5 rounded bg-[#090A0D] border border-rose-500/60 text-[11px] text-rose-200 text-right focus:outline-none"
+                                      />
+                                      <span className="text-neutral-600">/</span>
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        min="0"
+                                        value={editingTpInput}
+                                        onChange={(e) => setEditingTpInput(e.target.value)}
+                                        placeholder="止盈 TP"
+                                        aria-label={`编辑 ${pos.symbol} 止盈价`}
+                                        className="w-20 px-1.5 py-0.5 rounded bg-[#090A0D] border border-emerald-500/60 text-[11px] text-emerald-200 text-right focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => commitEditPositionTpSl(pos)}
+                                        aria-label={`保存 ${pos.symbol} 止盈止损`}
+                                        className="p-1 rounded bg-emerald-500/20 text-[#0ECB81] hover:bg-emerald-500/30"
+                                      >
+                                        <Check className="h-3 w-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingTpSlKey(null)}
+                                        aria-label="取消编辑止盈止损"
+                                        className="p-1 rounded text-neutral-400 hover:text-white"
+                                      >
+                                        <X className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="inline-flex items-center justify-end gap-1.5">
+                                      <span className="text-rose-300/90">
+                                        {pos.stopLossPrice > 0
+                                          ? fmtPrice(pos.stopLossPrice, posMeta.precision)
+                                          : '—'}
+                                      </span>
+                                      <span className="text-neutral-600">/</span>
+                                      <span className="text-[#0ECB81]">
+                                        {pos.takeProfitPrice > 0
+                                          ? fmtPrice(pos.takeProfitPrice, posMeta.precision)
+                                          : '—'}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        data-testid={`edit-tpsl-${pos.symbol}-${pos.side}`}
+                                        onClick={() => startEditPositionTpSl(pos)}
+                                        aria-label={`修改 ${pos.symbol} 止盈止损`}
+                                        title="修改止盈止损并同步至 K 线图"
+                                        className="p-0.5 text-neutral-500 hover:text-sky-300 transition-colors"
+                                      >
+                                        <Pencil className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  )}
+                                </td>
+                                <td
+                                  className={`py-3 px-3 text-right font-medium ${
+                                    pnl >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                                  }`}
+                                >
+                                  {pnl >= 0 ? '+' : ''}
+                                  {pnl.toFixed(2)} ({pnlPct >= 0 ? '+' : ''}
+                                  {pnlPct.toFixed(2)}%)
+                                </td>
+                                <td className="py-3 px-5 text-right font-sans">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        handleSelectSymbolWithDefaultQty(pos.symbol);
+                                        setBlotterTab('fills');
+                                      }}
+                                      aria-label={`查看 ${pos.symbol} 历史加减仓`}
+                                      className="px-2 py-1 text-[11px] font-medium rounded border border-amber-500/40 text-amber-300 hover:bg-amber-500/15 transition-colors"
+                                    >
+                                      加减仓 ({posFillCount})
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onClosePosition(pos.symbol, pos.side)}
+                                      className="px-2.5 py-1 text-[11px] font-medium rounded border border-rose-500/40 text-rose-300 hover:bg-rose-500/15 transition-colors"
+                                    >
+                                      {pos.side === 'SHORT'
+                                        ? '市价平空'
+                                        : pos.marketType === 'FUTURES'
+                                          ? '市价平多'
+                                          : '市价平仓'}
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+
+            {blotterTab === 'fills' && (
+              <div className="flex flex-col" data-testid="position-fills-panel">
+                <div className="px-5 py-2.5 bg-[#0C0E14] border-b border-[#181B23] flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-amber-300">
+                      <History className="h-3.5 w-3.5" />
+                      <span>{activeSymbol} 历史加减仓与成本联动</span>
+                    </span>
+                    <span className="font-mono text-neutral-300">
+                      {activeManualCost ? '校准成本价' : '移动成本均价'}{' '}
+                      <strong className={activeManualCost ? 'text-amber-300' : 'text-white'}>
+                        {activePositionSummary.costPrice
+                          ? fmtPrice(activePositionSummary.costPrice)
+                          : '未同步'}
+                      </strong>
+                    </span>
+                    {activePositionSummary.breakevenCostPrice &&
+                      activePositionSummary.breakevenCostPrice > 0 &&
+                      !activeManualCost && (
+                        <span
+                          className="font-mono text-neutral-400"
+                          title="将历史已实现波段盈亏摊入当前持仓后的保本价"
+                        >
+                          摊薄保本价{' '}
+                          <strong className="text-neutral-200">
+                            {fmtPrice(activePositionSummary.breakevenCostPrice)}
+                          </strong>
+                        </span>
+                      )}
+                    {activePositionSummary.unrealizedPnlUsd !== null &&
+                      activePositionSummary.unrealizedPnlPct !== null && (
+                        <span
+                          className={`font-mono font-medium ${
+                            activePositionSummary.unrealizedPnlUsd >= 0
+                              ? 'text-[#0ECB81]'
+                              : 'text-[#F6465D]'
+                          }`}
+                        >
+                          浮盈亏 {activePositionSummary.unrealizedPnlUsd >= 0 ? '+' : ''}$
+                          {activePositionSummary.unrealizedPnlUsd.toFixed(2)} (
+                          {activePositionSummary.unrealizedPnlPct >= 0 ? '+' : ''}
+                          {activePositionSummary.unrealizedPnlPct.toFixed(2)}%)
+                        </span>
+                      )}
+                    <span className="text-[11px] text-neutral-400">
+                      K线窗口已标注{' '}
+                      <strong className="font-mono text-amber-300">
+                        {anchoredPositionFills.filter((f) => f.inChartWindow).length}
+                      </strong>{' '}
+                      / {anchoredPositionFills.length} 笔
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        startEditCost(activeSymbol, activePositionSummary.costPrice ?? currentPrice)
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-200 hover:bg-amber-500/20 transition-colors"
+                    >
+                      <Pencil className="h-3 w-3" />
+                      <span>校准成本价</span>
+                    </button>
+                    {showLiveAccount && (
+                      <button
+                        type="button"
+                        onClick={onRefreshLiveTrades}
+                        disabled={loadingLiveTrades}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#252A36] bg-[#12151E] text-[11px] text-neutral-200 hover:border-sky-500/50 transition-colors disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${loadingLiveTrades ? 'animate-spin text-sky-400' : ''}`}
+                        />
+                        <span>{loadingLiveTrades ? '拉取成交中...' : '同步实盘成交'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {activePositionSummary.hasUntrackedQtyGap &&
+                  !activeManualCost &&
+                  activePositionSummary.tradeCoveredQty !== null && (
+                    <div
+                      data-testid="cost-coverage-gap-banner"
+                      className="px-5 py-2 bg-amber-500/10 border-b border-amber-500/25 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200"
+                    >
+                      <span>
+                        币安现货撮合记录仅覆盖{' '}
+                        <strong className="font-mono text-white">
+                          {Number(activePositionSummary.tradeCoveredQty.toFixed(4))}
+                        </strong>{' '}
+                        / 实际持仓{' '}
+                        <strong className="font-mono text-white">
+                          {Number(activePositionSummary.quantity.toFixed(4))}
+                        </strong>{' '}
+                        {activePositionSummary.baseAsset}（缺口可能来自闪兑/划转/历史转入），若与币安 App 持仓价不同，可一键校准并同步 K 线均线。
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          startEditCost(activeSymbol, activePositionSummary.costPrice ?? currentPrice)
+                        }
+                        className="px-2 py-0.5 rounded border border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30 font-medium shrink-0"
+                      >
+                        立即校准成本价
+                      </button>
+                    </div>
+                  )}
+
+                {editingCostKey === activeCostKey && (
+                  <div className="px-5 py-2.5 bg-[#121621] border-b border-amber-500/30 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-amber-200">
+                      校准 {activeSymbol} 成本均价 ({meta.currency})：
+                    </span>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={editingCostInput}
+                      onChange={(e) => setEditingCostInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitEditCost(activeSymbol);
+                        } else if (e.key === 'Escape') {
+                          setEditingCostKey(null);
+                        }
+                      }}
+                      aria-label={`校准 ${activeSymbol} 成本均价输入框`}
+                      className="w-32 px-2 py-1 rounded bg-[#090A0D] border border-amber-500/60 font-mono text-xs text-white focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => commitEditCost(activeSymbol)}
+                      className="px-2.5 py-1 rounded bg-emerald-500/20 border border-emerald-500/40 text-[#0ECB81] text-[11px] font-medium hover:bg-emerald-500/30"
+                    >
+                      保存并联动K线
+                    </button>
+                    {activeManualCost !== null && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSetManualCost(activeSymbol, null);
+                          setEditingCostKey(null);
+                        }}
+                        className="px-2 py-1 rounded border border-rose-500/35 text-rose-300 text-[11px] hover:bg-rose-500/15"
+                      >
+                        恢复自动均价
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setEditingCostKey(null)}
+                      className="px-2 py-1 text-neutral-400 hover:text-white text-[11px]"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+
+                {anchoredPositionFills.length === 0 ? (
+                  <div className="py-10 px-6 text-center space-y-2">
+                    <p className="text-xs text-neutral-400">
+                      {loadingLiveTrades
+                        ? `正在从实盘通道同步 ${activeSymbol} 历史成交记录...`
+                        : activePositionSummary.historyMessage ||
+                          `当前 ${activeSymbol} 暂无历史加仓/减仓成交记录。在右侧下单成交（或点击上方「同步实盘成交」/「校准成本价」）后，K线图将自动绘制成本均价线与加减仓箭头。`}
+                    </p>
+                  </div>
+                ) : (
+                  <table className="w-full text-xs text-left">
+                    <thead className="text-neutral-500 border-b border-[#181B23] bg-[#0B0D11]">
+                      <tr>
+                        <th className="py-2.5 px-5 font-medium">成交时间</th>
+                        <th className="py-2.5 px-3 font-medium">操作类型</th>
+                        <th className="py-2.5 px-3 font-medium text-right">成交价</th>
+                        <th className="py-2.5 px-3 font-medium text-right">成交数量</th>
+                        <th className="py-2.5 px-3 font-medium text-right">成交后均价</th>
+                        <th className="py-2.5 px-3 font-medium text-right">已实现盈亏</th>
+                        <th className="py-2.5 px-3 font-medium">来源</th>
+                        <th className="py-2.5 px-5 font-medium text-right">K线联动</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#161922] font-mono tabular-nums">
+                      {[...anchoredPositionFills].reverse().map((fill) => {
+                        const actMeta = POSITION_ACTION_META[fill.action];
+                        return (
+                          <tr
+                            key={fill.id}
+                            data-testid="position-fill-row"
+                            className="hover:bg-[#13161E]"
+                          >
+                            <td className="py-2.5 px-5 text-neutral-400">
+                              {new Date(fill.timestamp * 1000).toLocaleString('zh-CN', {
+                                month: '2-digit',
+                                day: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                hour12: false,
+                              })}
+                            </td>
+                            <td className="py-2.5 px-3 font-sans">
+                              <span
+                                className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[11px] font-medium ${
+                                  fill.side === 'BUY'
+                                    ? 'border-emerald-500/35 bg-emerald-500/12 text-[#0ECB81]'
+                                    : fill.action === 'CLOSE'
+                                      ? 'border-rose-500/35 bg-rose-500/12 text-[#F6465D]'
+                                      : 'border-amber-500/35 bg-amber-500/12 text-amber-300'
+                                }`}
+                              >
+                                {actMeta.label}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-white">
+                              {fmtPrice(fill.price)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-neutral-200">
+                              {Number(fill.quantity.toFixed(Math.max(meta.qtyPrecision, 4)))}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-amber-200">
+                              {fill.avgCostAfter ? fmtPrice(fill.avgCostAfter) : '已清仓'}
+                            </td>
+                            <td className="py-2.5 px-3 text-right">
+                              {fill.side === 'SELL' && fill.realizedPnlUsd !== undefined ? (
+                                <span
+                                  className={
+                                    fill.realizedPnlUsd >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                                  }
+                                >
+                                  {fill.realizedPnlUsd >= 0 ? '+' : ''}
+                                  {fill.realizedPnlUsd.toFixed(2)}
+                                </span>
+                              ) : (
+                                <span className="text-neutral-600">—</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 font-sans text-[11px] text-neutral-400">
+                              {fill.source === 'LIVE_EXCHANGE'
+                                ? `${fill.venueId.toUpperCase()} 实盘`
+                                : '模拟撮合'}
+                            </td>
+                            <td className="py-2.5 px-5 text-right font-sans">
+                              {fill.inChartWindow && fill.anchoredCandleTime ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!activeIndicators.includes('position_trades')) {
+                                      onToggleIndicator('position_trades');
+                                    }
+                                    setInspectedCandleTime(fill.anchoredCandleTime);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-[11px] text-sky-300 hover:bg-sky-500/20 transition-colors"
+                                >
+                                  <Crosshair className="h-3 w-3" />
+                                  <span>定位K线</span>
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-neutral-500">
+                                  切大周期可见(4h/1d)
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
+
+            {blotterTab === 'orders' && (
+              <table className="w-full text-xs text-left">
+                <thead className="text-neutral-500 border-b border-[#181B23] bg-[#0B0D11]">
+                  <tr>
+                    <th className="py-2.5 px-5 font-medium">时间</th>
+                    <th className="py-2.5 px-3 font-medium">标准标的 → 通道代码</th>
+                    <th className="py-2.5 px-3 font-medium">方向 / 类型</th>
+                    <th className="py-2.5 px-3 font-medium text-right">对齐数量</th>
+                    <th className="py-2.5 px-3 font-medium text-right">成交价</th>
+                    <th className="py-2.5 px-3 font-medium">执行通道</th>
+                    <th className="py-2.5 px-5 font-medium text-right">状态</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#161922] font-mono tabular-nums">
+                  {orders.map((ord) => {
+                    const ordMeta = getSymbolMeta(ord.symbol);
+                    return (
+                      <tr key={ord.id} className="hover:bg-[#13161E]">
+                        <td className="py-2.5 px-5 text-neutral-400">
+                          {new Date(ord.timestamp * 1000).toLocaleTimeString('zh-CN', {
+                            hour12: false,
+                          })}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span className="text-white font-semibold">{ord.symbol}</span>
+                          {ord.nativeSymbol && ord.nativeSymbol !== ord.symbol && (
+                            <span className="text-neutral-500 ml-1.5">→ {ord.nativeSymbol}</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 font-sans">
+                          <span
+                            className={
+                              ord.futuresAction === 'OPEN_SHORT' || ord.futuresAction === 'CLOSE_LONG' || (!ord.futuresAction && ord.side === 'SELL')
+                                ? 'text-[#F6465D]'
+                                : 'text-[#0ECB81]'
+                            }
+                          >
+                            {ord.marketType === 'FUTURES' && ord.futuresAction
+                              ? `${
+                                  ord.futuresAction === 'OPEN_LONG'
+                                    ? '开多'
+                                    : ord.futuresAction === 'OPEN_SHORT'
+                                      ? '开空'
+                                      : ord.futuresAction === 'CLOSE_LONG'
+                                        ? '平多'
+                                        : '平空'
+                                }${ord.leverage ? ` ${ord.leverage}x` : ''}`
+                              : ord.side === 'BUY'
+                                ? '买入'
+                                : '卖出'}
+                          </span>
+                          <span className="text-neutral-500 ml-1">
+                            · {ord.type === 'MARKET' ? '市价' : '限价'}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-neutral-200">
+                          {ordMeta.lotSize >= 1
+                            ? ord.quantity.toFixed(0)
+                            : ord.quantity.toFixed(Math.max(ordMeta.qtyPrecision, 2))}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-neutral-200">
+                          <div>{fmtPrice(ord.price, ordMeta.precision)}</div>
+                          {(ord.takeProfitPrice || ord.stopLossPrice) && (
+                            <div className="text-[10px] text-neutral-400">
+                              {ord.takeProfitPrice ? (
+                                <span className="text-[#0ECB81]">
+                                  TP {fmtPrice(ord.takeProfitPrice, ordMeta.precision)}
+                                </span>
+                              ) : null}
+                              {ord.takeProfitPrice && ord.stopLossPrice ? ' · ' : ''}
+                              {ord.stopLossPrice ? (
+                                <span className="text-[#F6465D]">
+                                  SL {fmtPrice(ord.stopLossPrice, ordMeta.precision)}
+                                </span>
+                              ) : null}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 font-sans text-neutral-400">
+                          <div>
+                            {ord.exchange.toUpperCase()} ·{' '}
+                            {ord.executionChannel === 'LIVE_API' ? (
+                              <span className="text-amber-300 font-medium">实盘API</span>
+                            ) : ord.executionChannel === 'TESTNET_API' ? (
+                              <span className="text-sky-300 font-medium">测试网API</span>
+                            ) : (
+                              <span>模拟撮合</span>
+                            )}
+                          </div>
+                          {ord.exchangeOrderId && (
+                            <div className="text-[11px] font-mono text-neutral-500">
+                              #{ord.exchangeOrderId.slice(0, 14)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-5 text-right font-sans">
+                          <div className="inline-flex items-center gap-2">
+                            <span
+                              className={
+                                ord.status === 'FILLED'
+                                  ? 'text-[#0ECB81]'
+                                  : ord.status === 'REJECTED'
+                                    ? 'text-[#F6465D]'
+                                    : ord.status === 'CANCELED'
+                                      ? 'text-neutral-500'
+                                      : 'text-amber-400'
+                              }
+                              title={ord.rejectReason ?? ord.venueMessage}
+                            >
+                              {ord.status === 'FILLED'
+                                ? '已成交'
+                                : ord.status === 'REJECTED'
+                                  ? '已拦截'
+                                  : ord.status === 'CANCELED'
+                                    ? '已撤单'
+                                    : '挂单中'}
+                            </span>
+                            {ord.status === 'OPEN' && (
+                              <button
+                                type="button"
+                                data-testid={`cancel-order-${ord.id}`}
+                                disabled={cancelingId === ord.id}
+                                onClick={() => handleCancelClick(ord)}
+                                className="px-2 py-0.5 text-[11px] rounded border border-amber-500/40 text-amber-300 hover:bg-amber-500/15 disabled:opacity-50"
+                              >
+                                {cancelingId === ord.id ? '撤单中' : '撤单'}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+
+            {blotterTab === 'signals' && (
+              <div className="divide-y divide-[#161922]">
+                {riskEvents.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="px-5 py-2.5 flex items-start justify-between gap-4 text-xs hover:bg-[#13161E]"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={
+                            ev.severity === 'BLOCK'
+                              ? 'text-[#F6465D] font-semibold'
+                              : ev.severity === 'WARN'
+                                ? 'text-amber-400 font-semibold'
+                                : 'text-[#0ECB81] font-medium'
+                          }
+                        >
+                          {ev.severity === 'BLOCK'
+                            ? '风控拦截'
+                            : ev.severity === 'WARN'
+                              ? '预警事件'
+                              : '校验放行'}
+                        </span>
+                        <span className="text-neutral-600">·</span>
+                        <span className="font-mono text-neutral-300">{ev.symbol}</span>
+                        <span className="text-neutral-600">·</span>
+                        <span className="font-mono text-neutral-500">{ev.rule}</span>
+                      </div>
+                      <p className="text-neutral-300">{ev.detail}</p>
+                    </div>
+                    <span className="font-mono text-neutral-500 shrink-0 tabular-nums">
+                      {new Date(ev.timestamp * 1000).toLocaleTimeString('zh-CN', {
+                        hour12: false,
+                      })}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Right Unified Execution Ticket */}
+      <aside className="border-t xl:border-t-0 xl:border-l border-[#1F232D] bg-[#0F1117] flex flex-col">
+        {/* Advisory Strategy Study Reminder Strip (NEVER auto-executes live orders) */}
+        <div className="p-4 border-b border-[#1D2029] space-y-2.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="space-y-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <h2 className="text-xs font-semibold text-white">
+                  {STRATEGY_MODE_LABELS[strategyConfig.strategyMode ?? 'MA_ICT_CONFLUENCE']}
+                </h2>
+                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-medium text-emerald-300">
+                  仅提醒 · 不自动实盘
+                </span>
+              </div>
+              <p className="text-[11px] text-neutral-400 font-mono">
+                {strategyConfig.maType}({strategyConfig.fastPeriod}/{strategyConfig.slowPeriod}) ·{' '}
+                {trendLabel}
+                {backtestPreview.ictAnalysis
+                  ? ` · ICT:${
+                      backtestPreview.ictAnalysis.bias === 'BULLISH'
+                        ? '看涨'
+                        : backtestPreview.ictAnalysis.bias === 'BEARISH'
+                          ? '看跌'
+                          : '震荡'
+                    }`
+                  : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleAutoTrading}
+              aria-label={autoTradingEnabled ? '静音策略学习提醒' : '开启策略学习提醒'}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                autoTradingEnabled
+                  ? 'bg-emerald-500/15 text-[#0ECB81] border border-emerald-500/35 hover:bg-emerald-500/25'
+                  : 'bg-[#181B24] text-neutral-300 border border-[#282D3B] hover:bg-[#222735]'
+              }`}
+            >
+              {autoTradingEnabled ? (
+                <>
+                  <Bell className="h-3.5 w-3.5" />
+                  <span>提醒开启</span>
+                </>
+              ) : (
+                <>
+                  <BellOff className="h-3.5 w-3.5" />
+                  <span>已静音</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleTriggerStudyReminder}
+            className="w-full py-1.5 px-3 rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-xs font-medium text-amber-200 flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <BookOpen className="h-3.5 w-3.5 text-amber-400" />
+            <span>生成当前盘面策略学习提醒</span>
+          </button>
+        </div>
+
+        {/* Unified Order Entry Form */}
+        <form onSubmit={handlePlaceOrder} className="p-4 space-y-3.5 flex-1 flex flex-col">
+          {/* Advisory Radar Prefill Banner (never auto-executes) */}
+          {radarPrefill && (
+            <div
+              data-testid="order-ticket-radar-prefill"
+              className="rounded border border-sky-500/45 bg-sky-500/10 p-2.5 text-[11px] space-y-1"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-sky-300 inline-flex items-center gap-1">
+                  <Radar className="h-3 w-3" />
+                  <span>{radarPrefill.badge}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRadarPrefill(null)}
+                  aria-label="清除雷达预填提示"
+                  className="text-neutral-400 hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+              <p className="text-neutral-300 leading-relaxed">{radarPrefill.reason}</p>
+              <div className="text-[10px] text-amber-300">
+                仅辅助填单 · 请核对方向/价格/模式后手动点击下方按钮确认
+              </div>
+            </div>
+          )}
+
+          {/* Execution Mode Switch: Paper vs Real Signed API */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-neutral-400 font-medium">路由执行模式</span>
+              <span className="text-[11px] font-mono text-neutral-500">
+                {executionMode === 'LIVE'
+                  ? selectedVenueReadiness?.environment === 'MAINNET'
+                    ? '实盘主网'
+                    : selectedVenueReadiness?.environment === 'LOCAL_BRIDGE'
+                      ? '本地桥接'
+                      : '测试网/模拟盘'
+                  : '本地仿真'}
+              </span>
+            </div>
+            <div
+              className="grid grid-cols-2 gap-1 p-0.5 bg-[#090A0D] border border-[#20242E] rounded"
+              role="group"
+              aria-label="执行模式切换"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  onChangeExecutionMode('PAPER');
+                  setFeedback(null);
+                }}
+                className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                  executionMode === 'PAPER'
+                    ? 'bg-[#212633] text-white'
+                    : 'text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                模拟撮合 (Paper)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onChangeExecutionMode('LIVE');
+                  setFeedback(null);
+                }}
+                className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                  executionMode === 'LIVE'
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                    : 'text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                真实 API 下单
+              </button>
+            </div>
+          </div>
+
+          {/* Venue Selector right inside the ticket */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <label htmlFor="ticket-venue-select" className="text-neutral-400 font-medium">
+                执行通道 (交易所 / 券商)
+              </label>
+              <button
+                type="button"
+                onClick={onOpenGateway}
+                className="inline-flex items-center gap-0.5 text-[11px] text-sky-400 hover:text-sky-300"
+              >
+                <span>配置与测试</span>
+                <ArrowUpRight className="h-3 w-3" />
+              </button>
+            </div>
+            <select
+              id="ticket-venue-select"
+              value={effectiveVenueId}
+              onChange={(e) => onSelectExchange(e.target.value as ExchangeId)}
+              className="w-full px-3 py-2 rounded bg-[#090A0D] border border-[#252A36] text-xs text-white focus:outline-none focus:border-blue-500"
+            >
+              {compatibleAdapters.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+
+            {executionMode === 'LIVE' && effectiveVenueId !== 'paper' && (
+              <div className="rounded px-2.5 py-2 bg-[#0A0C11] border border-[#232836] text-[11px] leading-relaxed">
+                {!liveArmed ? (
+                  <span className="text-amber-300">
+                    服务端总开关锁定：请在 Secrets 配置{' '}
+                    <code className="font-mono text-white">LIVE_TRADING_ENABLED=true</code> 解锁真实发单。
+                  </span>
+                ) : selectedVenueReadiness && !selectedVenueReadiness.configured ? (
+                  <span className="text-amber-300">
+                    缺少凭据：请配置{' '}
+                    <code className="font-mono text-white">
+                      {selectedVenueReadiness.missingEnvVars.join(', ')}
+                    </code>
+                    。
+                  </span>
+                ) : (
+                  <span className="text-[#0ECB81]">
+                    真实签名路由就绪 → {selectedVenueReadiness?.endpointHost}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Spot vs USDT-M Perpetual Futures Switch */}
+          {supportsFuturesTicket && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-neutral-400 font-medium">交易类型</span>
+                <span className="text-[11px] font-mono text-neutral-500">
+                  {effectiveMarketType === 'FUTURES' ? 'U本位永续 · 双向持仓' : '现货全额'}
+                </span>
+              </div>
+              <div
+                className="grid grid-cols-2 gap-1 p-0.5 bg-[#090A0D] border border-[#20242E] rounded"
+                role="group"
+                aria-label="现货与合约切换"
+              >
+                <button
+                  type="button"
+                  data-testid="market-type-spot"
+                  onClick={() => {
+                    setOrderMarketType('SPOT');
+                    setFeedback(null);
+                  }}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                    effectiveMarketType === 'SPOT'
+                      ? 'bg-[#212633] text-white'
+                      : 'text-neutral-400 hover:text-neutral-200'
+                  }`}
+                >
+                  现货 (Spot)
+                </button>
+                <button
+                  type="button"
+                  data-testid="market-type-futures"
+                  onClick={() => {
+                    setOrderMarketType('FUTURES');
+                    setFeedback(null);
+                  }}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                    effectiveMarketType === 'FUTURES'
+                      ? 'bg-sky-500/20 text-sky-200 border border-sky-500/45'
+                      : 'text-neutral-400 hover:text-neutral-200'
+                  }`}
+                >
+                  永续合约 · 做多/做空
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Direction Controls: 4-Way Futures (开多/开空/平多/平空) OR 2-Way Spot */}
+          {effectiveMarketType === 'FUTURES' ? (
+            <div className="space-y-2">
+              <div
+                className="grid grid-cols-4 gap-1 p-1 bg-[#090A0D] border border-[#20242E] rounded"
+                role="group"
+                aria-label="合约做多做空方向"
+              >
+                {(
+                  [
+                    ['OPEN_LONG', '开多', 'bg-[#0ECB81] text-[#051810]'],
+                    ['OPEN_SHORT', '开空', 'bg-[#F6465D] text-white'],
+                    ['CLOSE_LONG', '平多', 'bg-amber-500/25 text-amber-200 border border-amber-500/45'],
+                    ['CLOSE_SHORT', '平空', 'bg-sky-500/25 text-sky-200 border border-sky-500/45'],
+                  ] as const
+                ).map(([act, label, activeCls]) => (
+                  <button
+                    key={act}
+                    type="button"
+                    data-testid={`futures-action-${act.toLowerCase()}`}
+                    onClick={() => {
+                      setFuturesAction(act);
+                      setFeedback(null);
+                    }}
+                    className={`py-1.5 text-xs font-semibold rounded transition-colors ${
+                      futuresAction === act ? activeCls : 'text-neutral-400 hover:text-neutral-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Leverage & Margin Mode Bar */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1" role="group" aria-label="合约杠杆倍数">
+                  {[1, 2, 3, 5, 10, 20].map((lev) => (
+                    <button
+                      key={lev}
+                      type="button"
+                      onClick={() => setFuturesLeverage(lev)}
+                      className={`px-1.5 py-0.5 text-[11px] font-mono rounded border transition-colors ${
+                        futuresLeverage === lev
+                          ? 'border-sky-500/60 bg-sky-500/20 text-sky-200 font-semibold'
+                          : 'border-[#242936] bg-[#0B0D13] text-neutral-400 hover:text-white'
+                      }`}
+                    >
+                      {lev}x
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFuturesMarginMode((m) => (m === 'CROSS' ? 'ISOLATED' : 'CROSS'))
+                  }
+                  className="px-2 py-0.5 rounded border border-[#262B38] bg-[#12151E] text-[11px] text-neutral-300 hover:text-white shrink-0"
+                >
+                  {futuresMarginMode === 'CROSS' ? '全仓' : '逐仓'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#090A0D] border border-[#20242E] rounded">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSide('BUY');
+                    setFeedback(null);
+                  }}
+                  className={`py-2 text-xs font-semibold rounded transition-colors ${
+                    side === 'BUY'
+                      ? 'bg-[#0ECB81] text-[#051810]'
+                      : 'text-neutral-400 hover:text-neutral-200'
+                  }`}
+                >
+                  买入做多
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSide('SELL');
+                    setFeedback(null);
+                  }}
+                  className={`py-2 text-xs font-semibold rounded transition-colors ${
+                    side === 'SELL'
+                      ? 'bg-[#F6465D] text-white'
+                      : 'text-neutral-400 hover:text-neutral-200'
+                  }`}
+                >
+                  卖出平仓
+                </button>
+              </div>
+              {supportsFuturesTicket && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrderMarketType('FUTURES');
+                    setFuturesAction('OPEN_SHORT');
+                    setFeedback(null);
+                  }}
+                  className="w-full text-right text-[11px] text-sky-400 hover:text-sky-300 transition-colors"
+                >
+                  想做空？一键切换至「永续合约 · 开空」→
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Order Type */}
+          <div className="flex items-center gap-4 text-xs">
+            <button
+              type="button"
+              onClick={() => setOrderType('MARKET')}
+              className={`pb-1 border-b-2 transition-colors ${
+                orderType === 'MARKET'
+                  ? 'border-blue-500 text-white font-medium'
+                  : 'border-transparent text-neutral-400 hover:text-neutral-200'
+              }`}
+            >
+              市价委托 (Market)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setOrderType('LIMIT');
+                if (!limitPriceInput) setLimitPriceInput(currentPrice.toFixed(meta.precision));
+              }}
+              className={`pb-1 border-b-2 transition-colors ${
+                orderType === 'LIMIT'
+                  ? 'border-blue-500 text-white font-medium'
+                  : 'border-transparent text-neutral-400 hover:text-neutral-200'
+              }`}
+            >
+              限价委托 (Limit)
+            </button>
+          </div>
+
+          {/* Price */}
+          <div className="space-y-1">
+            <label htmlFor="order-price-input" className="block text-xs text-neutral-400">
+              委托价格 ({meta.currency})
+            </label>
+            <input
+              id="order-price-input"
+              type="number"
+              step="any"
+              disabled={orderType === 'MARKET'}
+              value={orderType === 'MARKET' ? currentPrice.toFixed(meta.precision) : limitPriceInput}
+              onChange={(e) => setLimitPriceInput(e.target.value)}
+              className="w-full px-3 py-2 rounded bg-[#090A0D] border border-[#252A36] text-sm font-mono tabular-nums text-white disabled:text-neutral-400 focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          {/* Quantity */}
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <label htmlFor="order-qty-input" className="text-xs text-neutral-400">
+                委托数量 ({meta.lotSize >= 1 ? (meta.contractMultiplier > 1 ? '手' : '股') : activeSymbol.split('/')[0]})
+              </label>
+              <span className="text-[11px] text-neutral-500 font-mono tabular-nums">
+                名义价值 {orderNotional.toLocaleString('en-US', { maximumFractionDigits: 2 })} {meta.currency}
+              </span>
+            </div>
+            <input
+              id="order-qty-input"
+              type="number"
+              step="any"
+              min="0"
+              value={quantityInput}
+              onChange={(e) => {
+                setQuantityInput(e.target.value);
+                setFeedback(null);
+              }}
+              className="w-full px-3 py-2 rounded bg-[#090A0D] border border-[#252A36] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-blue-500"
+            />
+            <div className="grid grid-cols-4 gap-1.5 pt-1">
+              {[0.1, 0.25, 0.5, 1].map((pct) => (
+                <button
+                  key={pct}
+                  type="button"
+                  onClick={() => handleSizeShortcut(pct)}
+                  className="py-1 text-[11px] font-mono rounded bg-[#161922] hover:bg-[#202533] text-neutral-300 border border-[#242936] transition-colors"
+                >
+                  {Math.round(pct * 100)}%
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Take-Profit / Stop-Loss (TP/SL) Controls */}
+          {openingDirection !== null && (
+            <div className="rounded border border-[#20242E] bg-[#0B0D13] p-2.5 space-y-2.5">
+              <button
+                type="button"
+                data-testid="toggle-tpsl-btn"
+                aria-expanded={tpSlEnabled}
+                onClick={() => {
+                  setTpSlEnabled((prev) => !prev);
+                  setFeedback(null);
+                }}
+                className="w-full flex items-center justify-between text-xs"
+              >
+                <span className="font-medium text-neutral-200 inline-flex items-center gap-1.5">
+                  <span
+                    className={`h-3.5 w-3.5 rounded border inline-flex items-center justify-center transition-colors ${
+                      tpSlEnabled
+                        ? 'border-emerald-500 bg-emerald-500/20 text-[#0ECB81]'
+                        : 'border-[#333A4D] bg-[#090A0D] text-transparent'
+                    }`}
+                  >
+                    <Check className="h-2.5 w-2.5" />
+                  </span>
+                  <span>止盈 / 止损 (TP/SL)</span>
+                </span>
+                <span
+                  className={`text-[11px] font-mono ${
+                    tpSlEnabled ? 'text-emerald-300' : 'text-neutral-500'
+                  }`}
+                >
+                  {tpSlEnabled
+                    ? openingDirection === 'SHORT'
+                      ? '做空保护已启'
+                      : '做多保护已启'
+                    : '点击设置'}
+                </span>
+              </button>
+
+              {tpSlEnabled && (
+                <div className="space-y-2.5 pt-1 border-t border-[#181C26]">
+                  {/* Take Profit */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <label htmlFor="order-tp-input" className="text-[#0ECB81] font-medium">
+                        止盈触发价 (TP)
+                      </label>
+                      <div className="flex items-center gap-1">
+                        {[3, 5, 10].map((pct) => (
+                          <button
+                            key={`tp-${pct}`}
+                            type="button"
+                            data-testid={`tp-preset-${pct}`}
+                            onClick={() => {
+                              const px = computePresetTpSlPrice({
+                                positionSide: openingDirection,
+                                entryPrice: effectivePrice,
+                                kind: 'TP',
+                                pct,
+                                precision: meta.precision,
+                              });
+                              setTakeProfitInput(px.toFixed(meta.precision));
+                              setFeedback(null);
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 font-mono text-[10px] text-emerald-300 transition-colors"
+                          >
+                            {openingDirection === 'SHORT' ? `-${pct}%` : `+${pct}%`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <input
+                      id="order-tp-input"
+                      data-testid="order-tp-input"
+                      type="number"
+                      step="any"
+                      min="0"
+                      placeholder={
+                        openingDirection === 'SHORT'
+                          ? `低于 ${effectivePrice.toFixed(meta.precision)}`
+                          : `高于 ${effectivePrice.toFixed(meta.precision)}`
+                      }
+                      value={takeProfitInput}
+                      onChange={(e) => {
+                        setTakeProfitInput(e.target.value);
+                        setFeedback(null);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded bg-[#090A0D] border border-emerald-500/35 text-xs font-mono tabular-nums text-white focus:outline-none focus:border-emerald-400"
+                    />
+                  </div>
+
+                  {/* Stop Loss */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <label htmlFor="order-sl-input" className="text-[#F6465D] font-medium">
+                        止损触发价 (SL)
+                      </label>
+                      <div className="flex items-center gap-1">
+                        {[2, 3, 5].map((pct) => (
+                          <button
+                            key={`sl-${pct}`}
+                            type="button"
+                            data-testid={`sl-preset-${pct}`}
+                            onClick={() => {
+                              const px = computePresetTpSlPrice({
+                                positionSide: openingDirection,
+                                entryPrice: effectivePrice,
+                                kind: 'SL',
+                                pct,
+                                precision: meta.precision,
+                              });
+                              setStopLossInput(px.toFixed(meta.precision));
+                              setFeedback(null);
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 font-mono text-[10px] text-rose-300 transition-colors"
+                          >
+                            {openingDirection === 'SHORT' ? `+${pct}%` : `-${pct}%`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <input
+                      id="order-sl-input"
+                      data-testid="order-sl-input"
+                      type="number"
+                      step="any"
+                      min="0"
+                      placeholder={
+                        openingDirection === 'SHORT'
+                          ? `高于 ${effectivePrice.toFixed(meta.precision)}`
+                          : `低于 ${effectivePrice.toFixed(meta.precision)}`
+                      }
+                      value={stopLossInput}
+                      onChange={(e) => {
+                        setStopLossInput(e.target.value);
+                        setFeedback(null);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded bg-[#090A0D] border border-rose-500/35 text-xs font-mono tabular-nums text-white focus:outline-none focus:border-rose-400"
+                    />
+                  </div>
+
+                  {/* Live R:R & Validation Telemetry */}
+                  {tpSlValidation && (
+                    <div
+                      data-testid="tpsl-rr-summary"
+                      className={`rounded px-2 py-1.5 text-[11px] font-mono tabular-nums border ${
+                        tpSlValidation.valid
+                          ? 'bg-[#090A0D] border-[#202636] text-neutral-300'
+                          : 'bg-rose-500/10 border-rose-500/35 text-rose-300 font-sans'
+                      }`}
+                    >
+                      {!tpSlValidation.valid ? (
+                        <span>{tpSlValidation.error}</span>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                          <div className="flex items-center gap-2">
+                            {tpSlValidation.estimatedProfitUsd !== null && (
+                              <span className="text-[#0ECB81]">
+                                预计盈 +${tpSlValidation.estimatedProfitUsd.toFixed(2)}
+                              </span>
+                            )}
+                            {tpSlValidation.estimatedLossUsd !== null && (
+                              <span className="text-[#F6465D]">
+                                预计亏 -${tpSlValidation.estimatedLossUsd.toFixed(2)}
+                              </span>
+                            )}
+                          </div>
+                          {tpSlValidation.riskRewardRatio !== null && (
+                            <span className="text-sky-300 font-semibold">
+                              盈亏比 1 : {tpSlValidation.riskRewardRatio}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Unified Normalization & Pre-Trade Risk Summary */}
+          <div className="rounded border border-[#20242E] bg-[#0A0C10] p-3 space-y-2 text-xs">
+            <div className="flex justify-between font-mono tabular-nums text-[11px]">
+              <span className="text-neutral-500 font-sans">协议映射 / 接口</span>
+              <span className="text-sky-400" data-testid="ticket-native-symbol">
+                {normalizedPreview.nativeSymbol} ·{' '}
+                {effectiveMarketType === 'FUTURES'
+                  ? effectiveVenueId === 'okx'
+                    ? 'SWAP'
+                    : effectiveVenueId === 'bybit'
+                      ? 'linear'
+                      : 'fapi'
+                  : 'spot'}
+              </span>
+            </div>
+            {effectiveMarketType === 'FUTURES' && (
+              <div className="flex justify-between font-mono tabular-nums text-[11px]">
+                <span className="text-neutral-500 font-sans">
+                  预估占用保证金 ({futuresLeverage}x · {futuresMarginMode === 'CROSS' ? '全仓' : '逐仓'})
+                </span>
+                <span className="text-amber-300">
+                  {normalizedPreview.estimatedMargin.toLocaleString('en-US', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}{' '}
+                  {meta.currency}
+                </span>
+              </div>
+            )}
+            <div className="flex justify-between font-mono tabular-nums text-[11px]">
+              <span className="text-neutral-500 font-sans">对齐数量 / 制度</span>
+              <span className="text-neutral-200">
+                {normalizedPreview.normalizedQty} · {normalizedPreview.settlementRule}
+              </span>
+            </div>
+            <div className="flex justify-between font-mono tabular-nums text-[11px]">
+              <span className="text-neutral-500 font-sans">预估佣金+税费</span>
+              <span className="text-neutral-200">
+                {normalizedPreview.totalEstimatedCost.toFixed(2)} {meta.currency}
+              </span>
+            </div>
+
+            <div className="pt-2 border-t border-[#1A1D26] flex items-start gap-2">
+              {preTradePreview.approved ? (
+                <ShieldCheck className="h-4 w-4 text-[#0ECB81] shrink-0 mt-0.5" />
+              ) : (
+                <ShieldAlert className="h-4 w-4 text-[#F6465D] shrink-0 mt-0.5" />
+              )}
+              <span
+                className={
+                  preTradePreview.approved
+                    ? 'text-emerald-300 leading-relaxed'
+                    : 'text-rose-300 leading-relaxed'
+                }
+              >
+                {preTradePreview.approved
+                  ? `事前风控通过（敞口 ${preTradePreview.projectedExposurePct.toFixed(1)}% / 上限 ${riskConfig.maxPositionPct}%）`
+                  : preTradePreview.reason}
+              </span>
+            </div>
+          </div>
+
+          {feedback && (
+            <div
+              role="status"
+              data-testid="order-ticket-feedback"
+              className={`rounded px-3 py-2 text-xs border ${
+                feedback.ok
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              }`}
+            >
+              {feedback.text}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting}
+            data-testid="submit-order-btn"
+            className={`w-full py-2.5 px-4 rounded text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-60 ${
+              effectiveMarketType === 'FUTURES'
+                ? futuresAction === 'OPEN_LONG' || futuresAction === 'CLOSE_SHORT'
+                  ? 'bg-[#0ECB81] hover:bg-[#10dc8c] text-[#051810]'
+                  : 'bg-[#F6465D] hover:bg-[#ff546b] text-white'
+                : side === 'BUY'
+                  ? 'bg-[#0ECB81] hover:bg-[#10dc8c] text-[#051810]'
+                  : 'bg-[#F6465D] hover:bg-[#ff546b] text-white'
+            }`}
+          >
+            {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
+            <span>
+              {(() => {
+                if (submitting) return '正在提交委托...';
+                const isLive = executionMode === 'LIVE' && effectiveVenueId !== 'paper';
+                if (effectiveMarketType === 'FUTURES') {
+                  const actText =
+                    futuresAction === 'OPEN_LONG'
+                      ? `开多 ${futuresLeverage}x`
+                      : futuresAction === 'OPEN_SHORT'
+                        ? `开空 ${futuresLeverage}x`
+                        : futuresAction === 'CLOSE_LONG'
+                          ? '平多'
+                          : '平空';
+                  return isLive
+                    ? `发送真实 API 合约${actText} ${activeSymbol}`
+                    : `确认合约${actText} ${activeSymbol}`;
+                }
+                return isLive
+                  ? side === 'BUY'
+                    ? `发送真实 API 买入 ${activeSymbol}`
+                    : `发送真实 API 卖出 ${activeSymbol}`
+                  : side === 'BUY'
+                    ? `确认买入 ${activeSymbol}`
+                    : `确认卖出 ${activeSymbol}`;
+              })()}
+            </span>
+          </button>
+
+          {/* Active Symbol Position Summary */}
+          {(() => {
+            if (showLiveAccount) {
+              const totalQty = activePositionSummary.quantity;
+              const totalUsd = activePositionSummary.marketValueUsd;
+              const hasEarn = activePositionSummary.hasEarn;
+              const costPx = activePositionSummary.costPrice;
+              const uPnlUsd = activePositionSummary.unrealizedPnlUsd;
+              const uPnlPct = activePositionSummary.unrealizedPnlPct;
+
+              return (
+                <div className="pt-3 border-t border-[#1D2029] space-y-2 text-xs" data-testid="active-position-card">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-neutral-300">
+                      {activeSymbol} 实盘头寸
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          startEditCost(activeSymbol, costPx ?? currentPrice);
+                          setBlotterTab('fills');
+                        }}
+                        className="text-[10px] text-amber-300 hover:text-amber-200 underline"
+                      >
+                        校准成本
+                      </button>
+                      <span className="text-[10px] font-mono text-emerald-400">
+                        {liveAccountSnapshot.venueId.toUpperCase()}
+                      </span>
+                    </div>
+                  </div>
+                  {totalQty > 0 ? (
+                    <div className="space-y-1.5 font-mono tabular-nums text-[11px]">
+                      <div className="flex justify-between">
+                        <span className="text-neutral-500 font-sans">实盘持有数量</span>
+                        <span className="text-neutral-200">
+                          {totalQty >= 100
+                            ? totalQty.toLocaleString('en-US', { maximumFractionDigits: 4 })
+                            : totalQty > 0 && totalQty < 0.0001
+                              ? totalQty.toFixed(8).replace(/0+$/, '').replace(/\.$/, '')
+                              : totalQty.toFixed(totalQty < 0.01 ? 6 : 4)}{' '}
+                          {activePositionSummary.baseAsset}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-neutral-500 font-sans">持仓成本均价</span>
+                        <span className={costPx ? 'text-amber-300 font-medium' : 'text-neutral-500'}>
+                          {costPx ? fmtPrice(costPx) : '未查到成交(点校准)'}
+                        </span>
+                      </div>
+                      {uPnlUsd !== null && uPnlPct !== null && (
+                        <div className="flex justify-between">
+                          <span className="text-neutral-500 font-sans">浮动盈亏</span>
+                          <span className={uPnlUsd >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>
+                            {uPnlUsd >= 0 ? '+' : ''}${uPnlUsd.toFixed(2)} (
+                            {uPnlPct >= 0 ? '+' : ''}
+                            {uPnlPct.toFixed(2)}%)
+                          </span>
+                        </div>
+                      )}
+                      <div className="flex justify-between">
+                        <span className="text-neutral-500 font-sans">折合估值</span>
+                        <span className="text-white font-semibold">
+                          {totalUsd > 0 && totalUsd < 0.01
+                            ? '< $0.01'
+                            : `$${totalUsd.toLocaleString('en-US', {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}`}
+                        </span>
+                      </div>
+                      <div className="flex justify-between items-center pt-0.5">
+                        <span className="text-neutral-500 font-sans">历史加减仓记录</span>
+                        <button
+                          type="button"
+                          onClick={() => setBlotterTab('fills')}
+                          className="font-sans text-sky-400 hover:text-sky-300 underline"
+                        >
+                          {anchoredPositionFills.length} 笔 · 查看明细
+                        </button>
+                      </div>
+                      {activePositionSummary.hasUntrackedQtyGap &&
+                        !activeManualCost &&
+                        activePositionSummary.tradeCoveredQty !== null && (
+                          <p className="text-[10px] text-amber-300/90 font-sans">
+                            撮合仅覆盖 {Number(activePositionSummary.tradeCoveredQty.toFixed(2))}/
+                            {Number(totalQty.toFixed(2))}，其余可能来自闪兑/划转，可点「校准成本」对齐币安 App 价格。
+                          </p>
+                        )}
+                      {hasEarn && (
+                        <p className="text-[10px] text-amber-300/90 font-sans">
+                          含活期理财 ({`LD${activePositionSummary.baseAsset}`}) 余额，现货卖出前需先在币安赎回至现货钱包。
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] text-neutral-500">
+                        当前 {liveAccountSnapshot.venueId.toUpperCase()} 实盘账户未持有{' '}
+                        {activePositionSummary.baseAsset}。
+                      </p>
+                      {anchoredPositionFills.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setBlotterTab('fills')}
+                          className="text-[11px] text-amber-300 hover:text-amber-200 underline"
+                        >
+                          查看历史 {anchoredPositionFills.length} 笔买卖记录
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            const symPos = positions.find((p) => p.symbol === activeSymbol);
+            const effectiveCost = activePositionSummary.costPrice;
+            const unrealized = activePositionSummary.unrealizedPnlUsd ?? 0;
+            const unrealizedPct = activePositionSummary.unrealizedPnlPct ?? 0;
+            return (
+              <div className="pt-3 border-t border-[#1D2029] space-y-2 text-xs" data-testid="active-position-card">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-neutral-300">
+                    {activeSymbol} 当前头寸
+                  </span>
+                  {symPos && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          startEditCost(activeSymbol, effectiveCost ?? currentPrice);
+                          setBlotterTab('fills');
+                        }}
+                        className="text-[11px] text-amber-300 hover:text-amber-200 underline"
+                      >
+                        校准成本
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onClosePosition(activeSymbol)}
+                        className="text-[11px] text-rose-400 hover:text-rose-300 underline"
+                      >
+                        一键全平
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {symPos ? (
+                  <div className="space-y-1.5 font-mono tabular-nums text-[11px]">
+                    <div className="flex justify-between">
+                      <span className="text-neutral-500 font-sans">持仓数量</span>
+                      <span className="text-neutral-200">
+                        {meta.lotSize >= 1
+                          ? symPos.quantity.toFixed(0)
+                          : symPos.quantity.toFixed(Math.max(meta.qtyPrecision, 3))}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-neutral-500 font-sans">持仓成本均价</span>
+                      <span className="text-amber-300 font-medium">
+                        {effectiveCost ? fmtPrice(effectiveCost) : fmtPrice(symPos.avgEntryPrice)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-neutral-500 font-sans">浮动盈亏</span>
+                      <span
+                        className={unrealized >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}
+                      >
+                        {unrealized >= 0 ? '+' : ''}
+                        {unrealized.toFixed(2)} {meta.currency} ({unrealizedPct >= 0 ? '+' : ''}
+                        {unrealizedPct.toFixed(2)}%)
+                      </span>
+                    </div>
+                    <div className="flex justify-between items-center pt-0.5">
+                      <span className="text-neutral-500 font-sans">历史加减仓记录</span>
+                      <button
+                        type="button"
+                        onClick={() => setBlotterTab('fills')}
+                        className="font-sans text-sky-400 hover:text-sky-300 underline"
+                      >
+                        {anchoredPositionFills.length} 笔 · 查看明细
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-neutral-500">
+                    当前未持有 {activeSymbol}，通过统一适配层可直接路由至 {normalizedPreview.venueName}。
+                  </p>
+                )}
+              </div>
+            );
+          })()}
+        </form>
+      </aside>
+
+      {immersiveMode && (
+        <ImmersiveChartOverlay
+          activeSymbol={activeSymbol}
+          activeTimeframe={activeTimeframe}
+          tickers={tickers}
+          candles={candles}
+          backtestPreview={backtestPreview}
+          strategyConfig={strategyConfig}
+          sentimentEvents={sentimentEvents}
+          positionCostPrice={activePositionSummary.costPrice}
+          positionQty={activePositionSummary.quantity}
+          positionFills={anchoredPositionFills}
+          positionCostSource={activePositionSummary.costSource}
+          favorites={favorites}
+          activeIndicators={activeIndicators}
+          showMaLines={showMaLines}
+          showMarkers={showMarkers}
+          showIctLayer={showIctLayer}
+          showSentimentLayer={showSentimentLayer}
+          brushMode={brushMode}
+          selectedRegion={selectedRegion}
+          aiPluginOpen={aiPluginOpen}
+          modelPreset={aiModelPreset}
+          externalPrompt={externalAiPrompt}
+          selectedEventId={selectedEventId}
+          inspectedCandleTime={inspectedCandleTime}
+          pinnedPriceLevel={pinnedPriceLevel}
+          onSelectSymbol={handleSelectSymbolWithDefaultQty}
+          onCycleSymbol={handleCycleSymbol}
+          onSelectTimeframe={onSelectTimeframe}
+          onOpenIndicators={() => setIndicatorModalOpen(true)}
+          onToggleBrushMode={() => setBrushMode((v) => !v)}
+          onSelectRegion={handleSelectRegionFromChart}
+          onExitBrushMode={() => setBrushMode(false)}
+          onChangeModelPreset={onChangeAiModelPreset}
+          onToggleAiPlugin={() => setAiPluginOpen((v) => !v)}
+          onSelectEvent={setSelectedEventId}
+          onInspectCandle={setInspectedCandleTime}
+          onAskAboutCandle={handleAskAboutCandle}
+          onPinPriceLevel={setPinnedPriceLevel}
+          onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
+          onAnalyzeEventAndExit={(ev) => {
+            setSelectedEventId(ev.id);
+            setBlotterTab('sentiment');
+            setImmersiveMode(false);
+            onAnalyzeSentimentEvent(ev);
+          }}
+          takeProfitPrice={activeChartTpPrice}
+          stopLossPrice={activeChartSlPrice}
+          openOrders={activeOpenOrders}
+          marketType={effectiveMarketType}
+          executionMode={executionMode}
+          defaultOrderQty={
+            Number.isFinite(parsedQty) && parsedQty > 0
+              ? normalizedPreview.normalizedQty
+              : meta.lotSize
+          }
+          hasActivePosition={hasActiveChartPosition}
+          activePositionSide={activeChartPositionSide}
+          onChartQuickOrder={handleChartQuickOrder}
+          onExit={() => setImmersiveMode(false)}
+        />
+      )}
+
+      <ChartAiCopilotPlugin
+        open={aiPluginOpen}
+        symbol={activeSymbol}
+        symbolName={meta.name}
+        timeframe={activeTimeframe}
+        precision={meta.precision}
+        currency={meta.currency}
+        candles={candles}
+        strategyConfig={strategyConfig}
+        ictAnalysis={backtestPreview.ictAnalysis}
+        sentimentEvents={sentimentEvents}
+        positionCostPrice={activePositionSummary.costPrice}
+        positionQty={activePositionSummary.quantity}
+        positionFills={anchoredPositionFills}
+        activeIndicators={activeIndicators}
+        inspectedCandleTime={inspectedCandleTime}
+        selectedRegion={selectedRegion}
+        brushMode={brushMode}
+        pinnedPriceLevel={pinnedPriceLevel}
+        modelPreset={aiModelPreset}
+        externalPrompt={externalAiPrompt}
+        onChangeModelPreset={onChangeAiModelPreset}
+        onToggleBrushMode={() => setBrushMode((v) => !v)}
+        onClearInspectedCandle={() => setInspectedCandleTime(null)}
+        onClearSelectedRegion={() => setSelectedRegion(null)}
+        onPinPriceLevel={setPinnedPriceLevel}
+        onClose={() => setAiPluginOpen(false)}
+      />
+
+      <IndicatorSelectorModal
+        open={indicatorModalOpen}
+        activeIndicators={activeIndicators}
+        onToggleIndicator={onToggleIndicator}
+        onResetDefaults={onResetIndicators}
+        onClose={() => setIndicatorModalOpen(false)}
+      />
+
+      <SymbolQuickSwitcher
+        open={quickSwitcherOpen}
+        activeSymbol={activeSymbol}
+        catalogSymbols={catalogSymbols}
+        tickers={tickers}
+        positions={positions}
+        favorites={favorites}
+        recentSymbols={recentSymbols}
+        onSelectSymbol={handleSelectSymbolWithDefaultQty}
+        onSelectRemoteHit={handlePickRemoteHit}
+        onToggleFavorite={handleToggleFavorite}
+        onClose={() => setQuickSwitcherOpen(false)}
+      />
+    </div>
+  );
+}

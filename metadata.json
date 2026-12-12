@@ -1,0 +1,6 @@
+{
+  "name": "QuantDesk 盯盘量化交易系统",
+  "description": "分层架构量化交易终端，集成 TradingView 开源交互图表、实时行情监控、均线趋势回测、多因子分析实验室、多交易所接入路由与实时风控熔断。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

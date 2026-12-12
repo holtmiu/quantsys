@@ -1,0 +1,2150 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertOctagon,
+  FlaskConical,
+  Layers,
+  Plug,
+  RotateCcw,
+  ShieldAlert,
+} from 'lucide-react';
+import { MarketTerminalView } from './components/MarketTerminalView';
+import { StrategyBacktestView } from './components/StrategyBacktestView';
+import { ExchangeGatewayView } from './components/ExchangeGatewayView';
+import { RiskControlView } from './components/RiskControlView';
+import { ArchitectureView } from './components/ArchitectureView';
+import { runMaTrendBacktest } from './quant/backtest';
+import {
+  DEFAULT_CHART_INDICATORS,
+  evaluateStrategyStudyAlert,
+} from './quant/chartRegion';
+import {
+  computePositionCostBasis,
+} from './quant/positionCost';
+import {
+  DEFAULT_KLINE_LIMIT_BY_TIMEFRAME,
+  SYMBOLS,
+  TIMEFRAME_BARS_PER_YEAR,
+  generateDeterministicCandles,
+  getSymbolMeta,
+  isPerpetualSymbol,
+  registerSymbolMeta,
+  registerSymbolMetas,
+  type SymbolMeta,
+} from './quant/marketGenerator';
+import { validateOrderRisk } from './quant/risk';
+import { shouldPaperLimitOrderFill } from './quant/tpSl';
+import { buildVenueCatalog, mapToNativeSymbol, normalizeVenueOrder } from './quant/venues';
+import {
+  anchorEventsToCandles,
+  mapSymbolToSeekingAlphaTicker,
+  scoreBaselineSentiment,
+} from './quant/sentiment';
+import {
+  loadTradingState,
+  saveTradingState,
+  type PersistedTradingState,
+} from './state/tradingStore';
+import type {
+  AnchoredSentimentEvent,
+  Candle,
+  ChartAiModelPreset,
+  ChartIndicatorId,
+  ExchangeAdapterInfo,
+  ExchangeId,
+  ExecutionMode,
+  ExecutionStatusPayload,
+  LiveAccountSnapshot,
+  MarketDataSource,
+  MarketSearchHit,
+  MarketTicker,
+  MaStrategyConfig,
+  OrderExecuteResponse,
+  OrderRecord,
+  OrderRequest,
+  RiskAuditEvent,
+  RiskConfig,
+  SentimentAiAnalysis,
+  SentimentEvent,
+  SentimentProviderId,
+  SentimentProviderInfo,
+  StrategyStudyAlert,
+  SymbolId,
+  SymbolTradeHistoryPayload,
+  UnifiedSentimentFeedPayload,
+} from './quant/types';
+
+const SA_CUSTOM_NOTES_STORAGE_KEY = 'quantdesk_sa_custom_events_v1';
+const SENTIMENT_PROVIDERS_STORAGE_KEY = 'quantdesk_enabled_sentiment_providers_v1';
+const CUSTOM_SYMBOLS_STORAGE_KEY = 'quantdesk_custom_symbols_v1';
+const CHART_INDICATORS_STORAGE_KEY = 'quantdesk_chart_indicators_v2';
+const AI_MODEL_PRESET_STORAGE_KEY = 'quantdesk_ai_model_preset_v1';
+const STUDY_ALERTS_STORAGE_KEY = 'quantdesk_study_alerts_v1';
+const MANUAL_COST_STORAGE_KEY = 'quantdesk_manual_cost_basis_v1';
+
+export function normalizeCostBasisKey(symbolOrAsset: string): string {
+  const upper = symbolOrAsset.trim().toUpperCase();
+  if (upper.includes('/')) {
+    const base = upper.split('/')[0] ?? upper;
+    return base.startsWith('LD') && base.length > 2 ? base.slice(2) : base;
+  }
+  if (!upper.includes('.') && upper.startsWith('LD') && upper.length > 2) {
+    return upper.slice(2);
+  }
+  return upper;
+}
+
+function loadManualCostOverrides(): Record<string, number> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(MANUAL_COST_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const clean: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) {
+        clean[normalizeCostBasisKey(k)] = n;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+const DEFAULT_ENABLED_SENTIMENT_PROVIDERS: SentimentProviderId[] = [
+  'seeking_alpha_rss',
+  'finnhub',
+  'alpha_vantage',
+  'cryptopanic',
+  'newsapi',
+  'benzinga',
+  'custom_rss',
+];
+
+function loadCustomSaEvents(): SentimentEvent[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(SA_CUSTOM_NOTES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SentimentEvent[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadEnabledSentimentProviders(): SentimentProviderId[] {
+  if (typeof window === 'undefined') return DEFAULT_ENABLED_SENTIMENT_PROVIDERS;
+  try {
+    const raw = window.localStorage.getItem(SENTIMENT_PROVIDERS_STORAGE_KEY);
+    if (!raw) return DEFAULT_ENABLED_SENTIMENT_PROVIDERS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0
+      ? (parsed as SentimentProviderId[])
+      : DEFAULT_ENABLED_SENTIMENT_PROVIDERS;
+  } catch {
+    return DEFAULT_ENABLED_SENTIMENT_PROVIDERS;
+  }
+}
+
+function loadCustomSymbols(): SymbolMeta[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_SYMBOLS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const valid = parsed.filter(
+      (item): item is SymbolMeta =>
+        Boolean(item) && typeof item.symbol === 'string' && typeof item.name === 'string'
+    );
+    registerSymbolMetas(valid);
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+function loadActiveIndicators(): ChartIndicatorId[] {
+  if (typeof window === 'undefined') return DEFAULT_CHART_INDICATORS;
+  try {
+    const raw = window.localStorage.getItem(CHART_INDICATORS_STORAGE_KEY);
+    if (!raw) return DEFAULT_CHART_INDICATORS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ChartIndicatorId[]) : DEFAULT_CHART_INDICATORS;
+  } catch {
+    return DEFAULT_CHART_INDICATORS;
+  }
+}
+
+function loadAiModelPreset(): ChartAiModelPreset {
+  if (typeof window === 'undefined') return 'gemini-4-hydrogen-fast';
+  try {
+    const raw = window.localStorage.getItem(AI_MODEL_PRESET_STORAGE_KEY);
+    if (
+      raw === 'gemini-3.5-flash-lite' ||
+      raw === 'gemini-4-hydrogen-fast' ||
+      raw === 'gemini-4-hydrogen-deep'
+    ) {
+      return raw;
+    }
+    return 'gemini-4-hydrogen-fast';
+  } catch {
+    return 'gemini-4-hydrogen-fast';
+  }
+}
+
+function loadStudyAlerts(): StrategyStudyAlert[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(STUDY_ALERTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StrategyStudyAlert[]).slice(0, 30) : [];
+  } catch {
+    return [];
+  }
+}
+
+type WorkspaceTab = 'terminal' | 'strategy' | 'exchanges' | 'risk' | 'architecture';
+
+const FALLBACK_ADAPTERS: ExchangeAdapterInfo[] = buildVenueCatalog();
+
+function buildInitialTickers(catalog: SymbolMeta[]): Record<SymbolId, MarketTicker> {
+  const result = {} as Record<SymbolId, MarketTicker>;
+  for (const s of catalog) {
+    const sample = generateDeterministicCandles(s.symbol, '1h', 48);
+    const last = sample[sample.length - 1];
+    const prev24 = sample[Math.max(0, sample.length - 24)];
+    const high24 = Math.max(...sample.slice(-24).map((c) => c.high));
+    const low24 = Math.min(...sample.slice(-24).map((c) => c.low));
+    const changePct = prev24.close > 0 ? ((last.close - prev24.close) / prev24.close) * 100 : 0;
+    result[s.symbol] = {
+      symbol: s.symbol,
+      name: s.name,
+      assetClass: s.assetClass,
+      currency: s.currency,
+      price: last.close,
+      change24hPct: changePct,
+      high24h: high24,
+      low24h: low24,
+      volume24hQuote: last.volume * last.close * 24,
+      exchangeSource: 'simulated-feed',
+    };
+  }
+  return result;
+}
+
+const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof Activity }[] = [
+  { id: 'terminal', label: '实时盯盘', icon: Activity },
+  { id: 'strategy', label: '策略与回测', icon: FlaskConical },
+  { id: 'exchanges', label: '接入网关', icon: Plug },
+  { id: 'risk', label: '风控中心', icon: ShieldAlert },
+  { id: 'architecture', label: '分层架构', icon: Layers },
+];
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('terminal');
+  const [customSymbols, setCustomSymbols] = useState<SymbolMeta[]>(() => loadCustomSymbols());
+  const catalogSymbols = useMemo(() => {
+    const seen = new Set<SymbolId>();
+    const merged: SymbolMeta[] = [];
+    for (const s of [...SYMBOLS, ...customSymbols]) {
+      if (!seen.has(s.symbol)) {
+        seen.add(s.symbol);
+        merged.push(s);
+      }
+    }
+    return merged;
+  }, [customSymbols]);
+
+  const [state, setState] = useState<PersistedTradingState>(() => loadTradingState());
+  const [adapters, setAdapters] = useState<ExchangeAdapterInfo[]>(FALLBACK_ADAPTERS);
+  const [executionStatus, setExecutionStatus] = useState<ExecutionStatusPayload | null>(null);
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>('PAPER');
+  const [liveAccountSnapshot, setLiveAccountSnapshot] = useState<LiveAccountSnapshot | null>(null);
+  const [syncingLiveAccount, setSyncingLiveAccount] = useState(false);
+  const [liveTradeHistory, setLiveTradeHistory] = useState<SymbolTradeHistoryPayload | null>(null);
+  const [loadingLiveTrades, setLoadingLiveTrades] = useState(false);
+  const [manualCostOverrides, setManualCostOverrides] = useState<Record<string, number>>(() =>
+    loadManualCostOverrides()
+  );
+  const [liveTpSlOverrides, setLiveTpSlOverrides] = useState<
+    Record<string, { takeProfitPrice?: number; stopLossPrice?: number }>
+  >(() => {
+    try {
+      const raw = localStorage.getItem('quantdesk_live_tpsl_v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<
+        string,
+        { takeProfitPrice?: number; stopLossPrice?: number }
+      >;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
+  const autoSyncedVenueRef = useRef<string | null>(null);
+  const [tickers, setTickers] = useState<Record<SymbolId, MarketTicker>>(() =>
+    buildInitialTickers([...SYMBOLS, ...loadCustomSymbols()])
+  );
+  const [candles, setCandles] = useState<Candle[]>(() =>
+    generateDeterministicCandles(state.activeSymbol, state.activeTimeframe, 240)
+  );
+  const [dataSource, setDataSource] = useState<MarketDataSource>('simulated-feed');
+  const [activeIndicators, setActiveIndicators] = useState<ChartIndicatorId[]>(() =>
+    loadActiveIndicators()
+  );
+  const [aiModelPreset, setAiModelPreset] = useState<ChartAiModelPreset>(() =>
+    loadAiModelPreset()
+  );
+  const [studyAlerts, setStudyAlerts] = useState<StrategyStudyAlert[]>(() => loadStudyAlerts());
+
+  // Unified Multi-Source Sentiment & News Gateway state
+  const [gatewaySubTab, setGatewaySubTab] = useState<'venues' | 'sentiment'>('venues');
+  const [sentimentProviders, setSentimentProviders] = useState<SentimentProviderInfo[]>([]);
+  const [enabledSentimentProviders, setEnabledSentimentProviders] = useState<SentimentProviderId[]>(
+    () => loadEnabledSentimentProviders()
+  );
+  const [rawSaEvents, setRawSaEvents] = useState<SentimentEvent[]>([]);
+  const [customSaEvents, setCustomSaEvents] = useState<SentimentEvent[]>(() => loadCustomSaEvents());
+  const [saMeta, setSaMeta] = useState<{
+    saTicker: string;
+    saLabel: string;
+    isProxy: boolean;
+    sourceMode: 'live-multi-source' | 'live-seeking-alpha' | 'unavailable';
+    activeProviders: {
+      id: string;
+      name: string;
+      shortLabel: string;
+      count: number;
+      ok: boolean;
+    }[];
+    message: string | null;
+  }>(() => {
+    const m = mapSymbolToSeekingAlphaTicker(state.activeSymbol);
+    return {
+      saTicker: m.saTicker,
+      saLabel: m.label,
+      isProxy: m.isProxy,
+      sourceMode: 'unavailable',
+      activeProviders: [],
+      message: null,
+    };
+  });
+  const [loadingSentiment, setLoadingSentiment] = useState(false);
+  const [analysisCache, setAnalysisCache] = useState<Record<string, SentimentAiAnalysis>>({});
+  const [analyzingEventId, setAnalyzingEventId] = useState<string | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+
+  useEffect(() => {
+    saveTradingState(state);
+  }, [state]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SA_CUSTOM_NOTES_STORAGE_KEY, JSON.stringify(customSaEvents));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [customSaEvents]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        SENTIMENT_PROVIDERS_STORAGE_KEY,
+        JSON.stringify(enabledSentimentProviders)
+      );
+    } catch {
+      // Ignore quota errors
+    }
+  }, [enabledSentimentProviders]);
+
+  useEffect(() => {
+    registerSymbolMetas(customSymbols);
+    try {
+      window.localStorage.setItem(CUSTOM_SYMBOLS_STORAGE_KEY, JSON.stringify(customSymbols));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [customSymbols]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(CHART_INDICATORS_STORAGE_KEY, JSON.stringify(activeIndicators));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [activeIndicators]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(AI_MODEL_PRESET_STORAGE_KEY, aiModelPreset);
+    } catch {
+      // Ignore quota errors
+    }
+  }, [aiModelPreset]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STUDY_ALERTS_STORAGE_KEY, JSON.stringify(studyAlerts));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [studyAlerts]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(MANUAL_COST_STORAGE_KEY, JSON.stringify(manualCostOverrides));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [manualCostOverrides]);
+
+  const handleSetManualCost = useCallback((symbolOrAsset: string, price: number | null) => {
+    const key = normalizeCostBasisKey(symbolOrAsset);
+    setManualCostOverrides((prev) => {
+      const next = { ...prev };
+      if (price === null || !Number.isFinite(price) || price <= 0) {
+        delete next[key];
+      } else {
+        next[key] = price;
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleIndicator = useCallback((id: ChartIndicatorId) => {
+    setActiveIndicators((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }, []);
+
+  const handleResetIndicators = useCallback(() => {
+    setActiveIndicators(DEFAULT_CHART_INDICATORS);
+  }, []);
+
+  const handleSelectRemoteHit = useCallback((hit: MarketSearchHit) => {
+    const registered = registerSymbolMeta({
+      symbol: hit.symbol,
+      name: hit.name,
+      assetClass: hit.assetClass,
+      currency: hit.currency,
+      defaultVenue: hit.defaultVenue,
+      binancePair: hit.binancePair,
+      basePrice: hit.livePrice ?? 25,
+      precision: hit.precision,
+      qtyPrecision: hit.qtyPrecision,
+      lotSize: hit.lotSize,
+      contractMultiplier: hit.contractMultiplier,
+      settlementRule: hit.settlementRule,
+      tradingHours: hit.tradingHours,
+    });
+
+    setCustomSymbols((prev) => {
+      if (SYMBOLS.some((s) => s.symbol === registered.symbol)) return prev;
+      if (prev.some((s) => s.symbol === registered.symbol)) return prev;
+      return [registered, ...prev].slice(0, 24);
+    });
+
+    setTickers((prev) => {
+      if (prev[registered.symbol]) return prev;
+      const initPrice = hit.livePrice ?? registered.basePrice;
+      return {
+        ...prev,
+        [registered.symbol]: {
+          symbol: registered.symbol,
+          name: registered.name,
+          assetClass: registered.assetClass,
+          currency: registered.currency,
+          price: initPrice,
+          change24hPct: hit.changePct ?? 0,
+          high24h: initPrice * 1.02,
+          low24h: initPrice * 0.98,
+          volume24hQuote: 0,
+          exchangeSource: hit.provider === 'binance' ? 'live-binance' : 'live-yahoo',
+        },
+      };
+    });
+
+    setState((prev) => ({ ...prev, activeSymbol: registered.symbol }));
+  }, []);
+
+  const syncLiveAccount = useCallback(
+    async (explicitVenueId?: ExchangeId) => {
+      const configuredVenues = executionStatus?.venues;
+      let targetVenue: ExchangeId | null = explicitVenueId ?? null;
+      if (!targetVenue && configuredVenues) {
+        if (state.activeExchange !== 'paper' && configuredVenues[state.activeExchange]?.configured) {
+          targetVenue = state.activeExchange;
+        } else {
+          const priority: ExchangeId[] = ['binance', 'okx', 'bybit', 'alpaca', 'ibkr', 'futu', 'qmt', 'ctp'];
+          targetVenue = priority.find((id) => configuredVenues[id]?.configured) ?? null;
+        }
+      }
+      if (!targetVenue || targetVenue === 'paper') return;
+
+      setSyncingLiveAccount(true);
+      try {
+        const res = await fetch(`/api/venues/${encodeURIComponent(targetVenue)}/account`);
+        if (!res.ok) return;
+        const data = (await res.json()) as LiveAccountSnapshot;
+        setLiveAccountSnapshot(data);
+      } catch {
+        // Keep previous snapshot on transient network errors
+      } finally {
+        setSyncingLiveAccount(false);
+      }
+    },
+    [executionStatus, state.activeExchange]
+  );
+
+  const fetchLiveTradesForSymbol = useCallback(
+    async (venueId: ExchangeId, symbol: SymbolId) => {
+      if (!venueId || venueId === 'paper') {
+        setLiveTradeHistory(null);
+        return;
+      }
+      setLoadingLiveTrades(true);
+      try {
+        const res = await fetch(
+          `/api/venues/${encodeURIComponent(venueId)}/trades?symbol=${encodeURIComponent(symbol)}&limit=250`
+        );
+        if (!res.ok) return;
+        const payload = (await res.json()) as SymbolTradeHistoryPayload;
+        setLiveTradeHistory(payload);
+      } catch {
+        // Preserve previous state on transient network failure
+      } finally {
+        setLoadingLiveTrades(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!executionStatus?.venues) return;
+    const priority: ExchangeId[] = ['binance', 'okx', 'bybit', 'alpaca', 'ibkr', 'futu', 'qmt', 'ctp'];
+    const preferred: ExchangeId | undefined =
+      state.activeExchange !== 'paper' && executionStatus.venues[state.activeExchange]?.configured
+        ? state.activeExchange
+        : priority.find((id) => executionStatus.venues[id]?.configured);
+    if (!preferred) return;
+    if (autoSyncedVenueRef.current === preferred) return;
+    autoSyncedVenueRef.current = preferred;
+    void syncLiveAccount(preferred);
+  }, [executionStatus, state.activeExchange, syncLiveAccount]);
+
+  useEffect(() => {
+    if (!liveAccountSnapshot?.ok) {
+      setLiveTradeHistory(null);
+      return;
+    }
+    void fetchLiveTradesForSymbol(liveAccountSnapshot.venueId, state.activeSymbol);
+  }, [liveAccountSnapshot?.ok, liveAccountSnapshot?.venueId, liveAccountSnapshot?.timestamp, state.activeSymbol, fetchLiveTradesForSymbol]);
+
+  const refreshExecutionStatus = useCallback(() => {
+    fetch('/api/venues/execution-status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: ExecutionStatusPayload | null) => {
+        if (data && data.venues) {
+          setExecutionStatus(data);
+        }
+      })
+      .catch(() => {});
+
+    fetch('/api/sentiment/providers')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { providers?: SentimentProviderInfo[] } | null) => {
+        if (data && Array.isArray(data.providers)) {
+          setSentimentProviders(data.providers);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Fetch unified exchange/broker adapters, live readiness & multi-asset tickers
+  useEffect(() => {
+    let mounted = true;
+    fetch('/api/exchanges/adapters')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (mounted && data && Array.isArray(data.adapters)) {
+          setAdapters(data.adapters);
+        }
+      })
+      .catch(() => {});
+
+    refreshExecutionStatus();
+
+    const symbolParam = catalogSymbols.map((s) => s.symbol).join(',');
+    fetch(`/api/market/tickers?symbols=${encodeURIComponent(symbolParam)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!mounted || !data || !data.tickers) return;
+        const src: MarketDataSource =
+          data.source === 'live-multi' ||
+          data.source === 'live-binance' ||
+          data.source === 'live-yahoo'
+            ? data.source
+            : 'simulated-feed';
+        setDataSource(src);
+        setTickers((prev) => {
+          const next = { ...prev };
+          for (const s of catalogSymbols) {
+            const live = data.tickers[s.symbol];
+            if (live && Number.isFinite(live.price) && live.price > 0) {
+              const prevEntry = prev[s.symbol];
+              next[s.symbol] = {
+                symbol: s.symbol,
+                name: s.name,
+                assetClass: s.assetClass,
+                currency: s.currency,
+                price: live.price,
+                change24hPct: live.change24hPct,
+                high24h: live.high24h,
+                low24h: live.low24h,
+                volume24hQuote: live.volume24hQuote ?? prevEntry?.volume24hQuote ?? 0,
+                exchangeSource:
+                  live.source === 'live-binance' || live.source === 'live-yahoo'
+                    ? live.source
+                    : 'simulated-feed',
+              };
+            }
+          }
+          return next;
+        });
+
+        setState((prev) => {
+          if (prev.seedAnchored) return prev;
+          let allocatedNotional = 0;
+          const nowSec = Math.floor(Date.now() / 1000);
+          const anchoredOrders = [...prev.orders];
+          const anchoredPositions = prev.positions.map((pos) => {
+            const live = data.tickers[pos.symbol];
+            if (!live || !Number.isFinite(live.price) || live.price <= 0) {
+              allocatedNotional += pos.quantity * pos.avgEntryPrice;
+              return pos;
+            }
+            const meta = getSymbolMeta(pos.symbol);
+            const targetNotional = pos.symbol === 'BTC/USDT' ? 14000 : 10500;
+            const pOpen = Number((live.price * 0.985).toFixed(meta.precision));
+            const pAdd = Number((live.price * 0.996).toFixed(meta.precision));
+            const pReduce = Number((live.price * 1.008).toFixed(meta.precision));
+            const rawQty = targetNotional / pOpen;
+            const qty =
+              meta.lotSize >= 1
+                ? Math.max(meta.lotSize, Math.floor(rawQty / meta.lotSize) * meta.lotSize)
+                : Number(rawQty.toFixed(Math.max(meta.qtyPrecision, 3)));
+
+            if (pos.symbol === 'BTC/USDT') {
+              const q1 = Number((qty * 0.75).toFixed(Math.max(meta.qtyPrecision, 3)));
+              const q2 = Number((qty * 0.5).toFixed(Math.max(meta.qtyPrecision, 3)));
+              const q3 = Number(Math.max(meta.lotSize, qty * 0.25).toFixed(Math.max(meta.qtyPrecision, 3)));
+              const netQty = Number(Math.max(meta.lotSize, q1 + q2 - q3).toFixed(Math.max(meta.qtyPrecision, 3)));
+              const costRes = computePositionCostBasis([
+                {
+                  id: 'ORD-24091',
+                  symbol: pos.symbol,
+                  venueId: pos.exchange,
+                  side: 'BUY',
+                  price: pOpen,
+                  quantity: q1,
+                  quoteQty: q1 * pOpen,
+                  fee: Number((q1 * pOpen * 0.0005).toFixed(2)),
+                  feeAsset: 'USDT',
+                  timestamp: nowSec - 32400,
+                  source: 'PAPER_SIM',
+                },
+                {
+                  id: 'ORD-24093',
+                  symbol: pos.symbol,
+                  venueId: pos.exchange,
+                  side: 'BUY',
+                  price: pAdd,
+                  quantity: q2,
+                  quoteQty: q2 * pAdd,
+                  fee: Number((q2 * pAdd * 0.0005).toFixed(2)),
+                  feeAsset: 'USDT',
+                  timestamp: nowSec - 18000,
+                  source: 'PAPER_SIM',
+                },
+                {
+                  id: 'ORD-24095',
+                  symbol: pos.symbol,
+                  venueId: pos.exchange,
+                  side: 'SELL',
+                  price: pReduce,
+                  quantity: q3,
+                  quoteQty: q3 * pReduce,
+                  fee: Number((q3 * pReduce * 0.0005).toFixed(2)),
+                  feeAsset: 'USDT',
+                  timestamp: nowSec - 7200,
+                  source: 'PAPER_SIM',
+                },
+              ]);
+              for (let i = 0; i < anchoredOrders.length; i++) {
+                const o = anchoredOrders[i];
+                if (o.id === 'ORD-24091') {
+                  anchoredOrders[i] = { ...o, price: pOpen, quantity: q1, notionalUsdt: Number((q1 * pOpen).toFixed(2)), timestamp: nowSec - 32400 };
+                } else if (o.id === 'ORD-24093') {
+                  anchoredOrders[i] = { ...o, price: pAdd, quantity: q2, notionalUsdt: Number((q2 * pAdd).toFixed(2)), timestamp: nowSec - 18000 };
+                } else if (o.id === 'ORD-24095') {
+                  anchoredOrders[i] = { ...o, price: pReduce, quantity: q3, notionalUsdt: Number((q3 * pReduce).toFixed(2)), timestamp: nowSec - 7200 };
+                }
+              }
+              const avgEntry = Number((costRes.avgCostPrice ?? pOpen).toFixed(meta.precision));
+              allocatedNotional += netQty * live.price;
+              return {
+                ...pos,
+                quantity: netQty,
+                avgEntryPrice: avgEntry,
+                stopLossPrice: Number((avgEntry * 0.965).toFixed(meta.precision)),
+                takeProfitPrice: Number((avgEntry * 1.08).toFixed(meta.precision)),
+              };
+            }
+
+            if (pos.symbol === 'NVDA.US') {
+              const q1 = Math.max(meta.lotSize, Math.floor((qty * 0.75) / meta.lotSize) * meta.lotSize);
+              const q2 = Math.max(meta.lotSize, Math.floor((qty * 0.25) / meta.lotSize) * meta.lotSize);
+              const netQty = q1 + q2;
+              const avgEntry = Number(((q1 * pOpen + q2 * pAdd) / netQty).toFixed(meta.precision));
+              for (let i = 0; i < anchoredOrders.length; i++) {
+                const o = anchoredOrders[i];
+                if (o.id === 'ORD-24092') {
+                  anchoredOrders[i] = { ...o, price: pOpen, quantity: q1, notionalUsdt: Number((q1 * pOpen).toFixed(2)), timestamp: nowSec - 21600 };
+                } else if (o.id === 'ORD-24094') {
+                  anchoredOrders[i] = { ...o, price: pAdd, quantity: q2, notionalUsdt: Number((q2 * pAdd).toFixed(2)), timestamp: nowSec - 10800 };
+                }
+              }
+              allocatedNotional += netQty * live.price;
+              return {
+                ...pos,
+                quantity: netQty,
+                avgEntryPrice: avgEntry,
+                stopLossPrice: Number((avgEntry * 0.965).toFixed(meta.precision)),
+                takeProfitPrice: Number((avgEntry * 1.08).toFixed(meta.precision)),
+              };
+            }
+
+            const entryPrice = Number((live.price * 0.992).toFixed(meta.precision));
+            allocatedNotional += qty * live.price;
+            return {
+              ...pos,
+              quantity: qty,
+              avgEntryPrice: entryPrice,
+              stopLossPrice: Number((entryPrice * 0.965).toFixed(meta.precision)),
+              takeProfitPrice: Number((entryPrice * 1.08).toFixed(meta.precision)),
+            };
+          });
+          const anchoredCash = Math.max(10000, Number((100180 - allocatedNotional).toFixed(2)));
+          return {
+            ...prev,
+            cashUsdt: anchoredCash,
+            dailyStartEquityUsdt: 100000,
+            positions: anchoredPositions,
+            orders: anchoredOrders,
+            seedAnchored: true,
+          };
+        });
+      })
+      .catch(() => {});
+
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Fetch klines on symbol or timeframe change + silently refresh live bars periodically
+  useEffect(() => {
+    let cancelled = false;
+    const sym = state.activeSymbol;
+    const tf = state.activeTimeframe;
+    const targetLimit = DEFAULT_KLINE_LIMIT_BY_TIMEFRAME[tf] ?? 1000;
+
+    const loadKlines = (forceRefresh: boolean) => {
+      fetch(
+        `/api/market/klines?symbol=${encodeURIComponent(sym)}&timeframe=${encodeURIComponent(tf)}&limit=${targetLimit}${forceRefresh ? '&refresh=1' : ''}`
+      )
+        .then((res) => (res.ok ? res.json() : null))
+        .then((payload) => {
+          if (cancelled) return;
+          if (payload && Array.isArray(payload.candles) && payload.candles.length > 0) {
+            const loaded: Candle[] = payload.candles;
+            const meta = getSymbolMeta(sym);
+            setCandles(loaded);
+            const last = loaded[loaded.length - 1];
+            const isMacroTf = tf === '1d' || tf === '1w' || tf === '1M';
+            const prev = loaded[Math.max(0, loaded.length - (isMacroTf ? 2 : 24))];
+            const recentSlice = loaded.slice(isMacroTf ? -2 : -24);
+            const high24 = payload.quote?.high24h ?? Math.max(...recentSlice.map((c) => c.high));
+            const low24 = payload.quote?.low24h ?? Math.min(...recentSlice.map((c) => c.low));
+            const livePrice = payload.quote?.price ?? last.close;
+            const changePct =
+              payload.quote?.change24hPct ??
+              (prev.close > 0 ? ((last.close - prev.close) / prev.close) * 100 : 0);
+            const klineSource: MarketDataSource =
+              payload.source === 'live-binance' || payload.source === 'live-yahoo'
+                ? payload.source
+                : 'simulated-feed';
+            if (klineSource !== 'simulated-feed') {
+              setDataSource((cur) => (cur === 'simulated-feed' ? klineSource : cur));
+            }
+            setTickers((prevTickers) => {
+              const existing = prevTickers[sym];
+              const preserveOfficial24h =
+                Boolean(existing) &&
+                existing.exchangeSource !== 'simulated-feed' &&
+                klineSource !== 'simulated-feed';
+              return {
+                ...prevTickers,
+                [sym]: {
+                  symbol: sym,
+                  name: meta.name,
+                  assetClass: meta.assetClass,
+                  currency: meta.currency,
+                  price: livePrice,
+                  high24h: preserveOfficial24h ? Math.max(existing.high24h, high24) : high24,
+                  low24h: preserveOfficial24h ? Math.min(existing.low24h, low24) : low24,
+                  change24hPct: preserveOfficial24h ? existing.change24hPct : changePct,
+                  volume24hQuote: preserveOfficial24h
+                    ? existing.volume24hQuote
+                    : (payload.quote?.volume24hQuote ?? existing?.volume24hQuote ?? 0),
+                  exchangeSource: klineSource,
+                },
+              };
+            });
+          }
+        })
+        .catch(() => {
+          if (!cancelled && !forceRefresh) {
+            setCandles(generateDeterministicCandles(sym, tf, Math.min(targetLimit, 500)));
+          }
+        });
+    };
+
+    loadKlines(false);
+    const refreshMs =
+      tf === '1m' || tf === '5m' || tf === '15m'
+        ? 15_000
+        : tf === '1h' || tf === '4h'
+          ? 30_000
+          : 60_000;
+    const refreshTimer = window.setInterval(() => {
+      loadKlines(true);
+    }, refreshMs);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(refreshTimer);
+    };
+  }, [state.activeSymbol, state.activeTimeframe]);
+
+  // Fetch unified multi-source sentiment feed when activeSymbol or enabled providers change
+  const fetchSentimentForSymbol = useCallback(
+    async (sym: SymbolId, providers: SentimentProviderId[], forceRefresh = false) => {
+      const fallbackMap = mapSymbolToSeekingAlphaTicker(sym);
+      setLoadingSentiment(true);
+      setAnalysisError(null);
+      try {
+        const providerParam = encodeURIComponent(providers.join(','));
+        const res = await fetch(
+          `/api/sentiment/feed?symbol=${encodeURIComponent(sym)}&providers=${providerParam}${forceRefresh ? '&refresh=1' : ''}`
+        );
+        if (!res.ok) throw new Error('feed request failed');
+        const payload = (await res.json()) as UnifiedSentimentFeedPayload;
+        setRawSaEvents(Array.isArray(payload.events) ? payload.events : []);
+        setSaMeta({
+          saTicker: payload.saTicker || fallbackMap.saTicker,
+          saLabel: payload.saLabel || fallbackMap.label,
+          isProxy: Boolean(payload.isProxy),
+          sourceMode: payload.sourceMode ?? 'unavailable',
+          activeProviders: Array.isArray(payload.activeProviders) ? payload.activeProviders : [],
+          message: payload.message ?? null,
+        });
+      } catch {
+        setRawSaEvents([]);
+        setSaMeta({
+          saTicker: fallbackMap.saTicker,
+          saLabel: fallbackMap.label,
+          isProxy: fallbackMap.isProxy,
+          sourceMode: 'unavailable',
+          activeProviders: [],
+          message: '舆情与新闻 API 拉取暂时不可用，可点击「同步舆情」重试或前往接入网关检查源状态。',
+        });
+      } finally {
+        setLoadingSentiment(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void fetchSentimentForSymbol(state.activeSymbol, enabledSentimentProviders, false);
+  }, [state.activeSymbol, enabledSentimentProviders, fetchSentimentForSymbol]);
+
+  const handleToggleSentimentProvider = useCallback((id: SentimentProviderId) => {
+    setEnabledSentimentProviders((prev) => {
+      if (prev.includes(id)) {
+        return prev.length > 1 ? prev.filter((p) => p !== id) : prev;
+      }
+      return [...prev, id];
+    });
+  }, []);
+
+  // Live micro-tick market stream across all catalog symbols
+  // Poll REAL live exchange tickers every 4s (never apply fake Math.random() drift to real feeds)
+  useEffect(() => {
+    let mounted = true;
+    let inFlight = false;
+    const symbolParam = catalogSymbols.map((s) => s.symbol).join(',');
+    if (!symbolParam) return;
+
+    const pollLiveTickers = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const res = await fetch(`/api/market/tickers?symbols=${encodeURIComponent(symbolParam)}`);
+        if (!mounted || !res.ok) return;
+        const data = await res.json();
+        if (!mounted || !data || !data.tickers) return;
+
+        setTickers((prev) => {
+          const next = { ...prev };
+          for (const meta of catalogSymbols) {
+            const live = data.tickers[meta.symbol];
+            const prevEntry = prev[meta.symbol];
+            if (live && Number.isFinite(live.price) && live.price > 0) {
+              next[meta.symbol] = {
+                symbol: meta.symbol,
+                name: meta.name,
+                assetClass: meta.assetClass,
+                currency: meta.currency,
+                price: live.price,
+                change24hPct: Number(Number(live.change24hPct).toFixed(2)),
+                high24h: live.high24h,
+                low24h: live.low24h,
+                volume24hQuote: live.volume24hQuote ?? prevEntry?.volume24hQuote ?? 0,
+                exchangeSource:
+                  live.source === 'live-binance' || live.source === 'live-yahoo'
+                    ? live.source
+                    : 'simulated-feed',
+              };
+            } else if (prevEntry && prevEntry.exchangeSource === 'simulated-feed') {
+              // Offline-only fallback symbols still receive gentle synthetic movement
+              const jitter = (Math.random() - 0.5) * meta.volatility * 0.08;
+              const nextPrice = Number(
+                Math.max(prevEntry.price * (1 + jitter), meta.basePrice * 0.25).toFixed(meta.precision)
+              );
+              next[meta.symbol] = {
+                ...prevEntry,
+                price: nextPrice,
+                high24h: Math.max(prevEntry.high24h, nextPrice),
+                low24h: Math.min(prevEntry.low24h, nextPrice),
+                change24hPct: Number((prevEntry.change24hPct + jitter * 100).toFixed(2)),
+              };
+            }
+          }
+          return next;
+        });
+      } catch {
+        // Ignore transient polling errors; keep last accurate exchange quote
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollLiveTickers();
+    }, 4000);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+    };
+  }, [catalogSymbols]);
+
+  const activeLivePrice = tickers[state.activeSymbol]?.price;
+  useEffect(() => {
+    if (!activeLivePrice) return;
+    setCandles((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      if (last.close === activeLivePrice) return prev;
+      return [
+        ...prev.slice(0, -1),
+        {
+          ...last,
+          close: activeLivePrice,
+          high: Math.max(last.high, activeLivePrice),
+          low: Math.min(last.low, activeLivePrice),
+        },
+      ];
+    });
+  }, [activeLivePrice]);
+
+  const priceMap = useMemo(() => {
+    const map = {} as Record<SymbolId, number>;
+    for (const s of catalogSymbols) {
+      map[s.symbol] = tickers[s.symbol]?.price ?? s.basePrice;
+    }
+    return map;
+  }, [tickers, catalogSymbols]);
+
+  const priceMapRef = useRef(priceMap);
+  priceMapRef.current = priceMap;
+
+  const positionsMarketValue = useMemo(() => {
+    return state.positions.reduce((acc, pos) => {
+      const mark = priceMap[pos.symbol] ?? pos.avgEntryPrice;
+      if (pos.marketType === 'FUTURES' || pos.side === 'SHORT') {
+        const lev = Math.max(1, pos.leverage ?? 1);
+        const margin = (pos.quantity * pos.avgEntryPrice) / lev;
+        const uPnl =
+          pos.side === 'SHORT'
+            ? (pos.avgEntryPrice - mark) * pos.quantity
+            : (mark - pos.avgEntryPrice) * pos.quantity;
+        return acc + margin + uPnl;
+      }
+      return acc + pos.quantity * mark;
+    }, 0);
+  }, [state.positions, priceMap]);
+
+  const totalEquityUsdt = state.cashUsdt + positionsMarketValue;
+  const dailyPnlPct =
+    state.dailyStartEquityUsdt > 0
+      ? ((totalEquityUsdt - state.dailyStartEquityUsdt) / state.dailyStartEquityUsdt) * 100
+      : 0;
+
+  const structuralCandlesRef = useRef<{ key: string; list: Candle[] }>({ key: '', list: candles });
+  const structuralCandlesKey =
+    candles.length > 0
+      ? `${candles.length}:${candles[0].time}:${candles[candles.length - 1].time}:${candles[0].close}`
+      : 'empty';
+  if (structuralCandlesRef.current.key !== structuralCandlesKey) {
+    structuralCandlesRef.current = { key: structuralCandlesKey, list: candles };
+  }
+  const structuralCandles = structuralCandlesRef.current.list;
+
+  const backtestPreview = useMemo(() => {
+    return runMaTrendBacktest(
+      structuralCandles,
+      state.strategyConfig,
+      TIMEFRAME_BARS_PER_YEAR[state.activeTimeframe]
+    );
+  }, [structuralCandles, state.strategyConfig, state.activeTimeframe]);
+
+  const anchoredSentimentEvents = useMemo(() => {
+    const symbolCustom = customSaEvents.filter((e) => e.symbol === state.activeSymbol);
+    const merged: SentimentEvent[] = [...symbolCustom, ...rawSaEvents]
+      .map((ev) => (analysisCache[ev.id] ? { ...ev, aiAnalysis: analysisCache[ev.id] } : ev))
+      .sort((a, b) => b.publishedAt - a.publishedAt);
+    return anchorEventsToCandles(merged, candles);
+  }, [customSaEvents, rawSaEvents, state.activeSymbol, analysisCache, candles]);
+
+  const handleAnalyzeSentimentEvent = useCallback(
+    async (ev: AnchoredSentimentEvent) => {
+      setAnalyzingEventId(ev.id);
+      setAnalysisError(null);
+      const lastFast = backtestPreview.fastMa[backtestPreview.fastMa.length - 1];
+      const lastSlow = backtestPreview.slowMa[backtestPreview.slowMa.length - 1];
+      const maTrendLabel =
+        lastFast !== null && lastSlow !== null
+          ? `${state.strategyConfig.maType}(${state.strategyConfig.fastPeriod}/${state.strategyConfig.slowPeriod}) ${lastFast > lastSlow ? '多头排列' : '空头排列'}`
+          : '趋势计算中';
+
+      try {
+        const res = await fetch('/api/sentiment/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol: ev.symbol,
+            saTicker: ev.saTicker,
+            eventTitle: ev.title,
+            eventSummary: ev.summary,
+            eventType: ev.eventType,
+            author: ev.author,
+            quantRating: ev.quantRating,
+            publishedAtIso: new Date(ev.publishedAt * 1000).toISOString(),
+            marketContext: {
+              currentPrice: priceMap[ev.symbol] ?? getSymbolMeta(ev.symbol).basePrice,
+              eventBarPrice: ev.eventBarPrice,
+              post1BarReturnPct: ev.post1BarReturnPct,
+              post4BarReturnPct: ev.post4BarReturnPct,
+              postToNowReturnPct: ev.postToNowReturnPct,
+              volumeSpikeRatio: ev.volumeSpikeRatio,
+              maTrendLabel,
+            },
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          analysis?: SentimentAiAnalysis;
+          error?: string;
+        };
+        if (!res.ok || !data.ok || !data.analysis) {
+          setAnalysisError(data.error || 'AI 事件研判失败，请稍后重试。');
+          return;
+        }
+        setAnalysisCache((prev) => ({ ...prev, [ev.id]: data.analysis! }));
+      } catch {
+        setAnalysisError('AI 事件研判请求失败，请检查网络连接。');
+      } finally {
+        setAnalyzingEventId(null);
+      }
+    },
+    [backtestPreview.fastMa, backtestPreview.slowMa, priceMap, state.strategyConfig]
+  );
+
+  const handleAddSubscriberNote = useCallback(
+    (note: {
+      title: string;
+      summary: string;
+      publishedAt: number;
+      author: string;
+      quantRating: string;
+    }) => {
+      const mapping = mapSymbolToSeekingAlphaTicker(state.activeSymbol);
+      const baseline = scoreBaselineSentiment(`${note.title} ${note.summary} ${note.quantRating}`);
+      const newEvent: SentimentEvent = {
+        id: `sa_sub_${Date.now().toString(36)}`,
+        symbol: state.activeSymbol,
+        saTicker: mapping.saTicker,
+        source: 'SEEKING_ALPHA_SUBSCRIBER',
+        eventType: 'SUBSCRIBER_NOTE',
+        title: note.title,
+        summary: note.summary || undefined,
+        author: note.author,
+        publishedAt: note.publishedAt,
+        relatedTickers: [mapping.saTicker],
+        baselinePolarity: baseline.polarity,
+        baselineScore: baseline.score,
+        baselineImpact: baseline.impact,
+        quantRating: note.quantRating,
+      };
+      setCustomSaEvents((prev) => [newEvent, ...prev].slice(0, 40));
+    },
+    [state.activeSymbol]
+  );
+
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const equityRef = useRef(totalEquityUsdt);
+  equityRef.current = totalEquityUsdt;
+  const dailyPnlRef = useRef(dailyPnlPct);
+  dailyPnlRef.current = dailyPnlPct;
+
+  const executeOrder = useCallback(
+    async (
+      req: OrderRequest
+    ): Promise<{ approved: boolean; message: string; missingEnvVars?: string[] }> => {
+      const cur = stateRef.current;
+      const mode: ExecutionMode = req.executionMode ?? executionMode;
+      const effectiveMarketType =
+        req.marketType ?? (isPerpetualSymbol(req.symbol) ? 'FUTURES' : 'SPOT');
+      const effectiveFuturesAction =
+        effectiveMarketType === 'FUTURES'
+          ? req.futuresAction ?? (req.side === 'BUY' ? 'OPEN_LONG' : 'OPEN_SHORT')
+          : undefined;
+      const effectiveSide =
+        effectiveMarketType === 'FUTURES' && effectiveFuturesAction
+          ? effectiveFuturesAction === 'OPEN_LONG' || effectiveFuturesAction === 'CLOSE_SHORT'
+            ? 'BUY'
+            : 'SELL'
+          : req.side;
+      const effectiveLeverage =
+        effectiveMarketType === 'FUTURES'
+          ? Math.max(1, Math.min(20, Math.round(req.leverage ?? 3)))
+          : 1;
+      const effectiveReduceOnly =
+        effectiveMarketType === 'FUTURES'
+          ? Boolean(
+              req.reduceOnly ||
+                effectiveFuturesAction === 'CLOSE_LONG' ||
+                effectiveFuturesAction === 'CLOSE_SHORT'
+            )
+          : false;
+      const effectiveMarginMode = req.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS';
+
+      const normalized = normalizeVenueOrder({
+        symbol: req.symbol,
+        venueId: req.exchange,
+        side: effectiveSide,
+        type: req.type,
+        quantity: req.quantity,
+        price: req.price,
+        marketType: effectiveMarketType,
+        futuresAction: effectiveFuturesAction,
+        leverage: effectiveLeverage,
+        reduceOnly: effectiveReduceOnly,
+        marginMode: effectiveMarginMode,
+        adapters,
+      });
+
+      const referenceMarketPrice =
+        req.referenceMarketPrice ?? priceMapRef.current[req.symbol] ?? req.price;
+
+      const finalReq: OrderRequest = {
+        ...req,
+        side: effectiveSide,
+        marketType: effectiveMarketType,
+        futuresAction: effectiveFuturesAction,
+        leverage: effectiveLeverage,
+        reduceOnly: effectiveReduceOnly,
+        marginMode: effectiveMarginMode,
+        takeProfitPrice:
+          req.takeProfitPrice !== undefined && Number.isFinite(req.takeProfitPrice) && req.takeProfitPrice > 0
+            ? req.takeProfitPrice
+            : undefined,
+        stopLossPrice:
+          req.stopLossPrice !== undefined && Number.isFinite(req.stopLossPrice) && req.stopLossPrice > 0
+            ? req.stopLossPrice
+            : undefined,
+        referenceMarketPrice,
+        executionMode: mode,
+        quantity: req.quantity > 0 ? normalized.normalizedQty : 0,
+      };
+
+      const now = Math.floor(Date.now() / 1000);
+      const notional = Number.isFinite(finalReq.quantity * finalReq.price)
+        ? finalReq.quantity * finalReq.price
+        : 0;
+      const orderId = `ORD-${Math.floor(10000 + Math.random() * 89999)}`;
+
+      if (mode === 'PAPER') {
+        const isOpeningFutures =
+          effectiveMarketType === 'FUTURES' &&
+          (effectiveFuturesAction === 'OPEN_LONG' || effectiveFuturesAction === 'OPEN_SHORT');
+        const requiredCash = isOpeningFutures
+          ? normalized.estimatedMargin + normalized.totalEstimatedCost
+          : effectiveMarketType === 'SPOT' && finalReq.side === 'BUY'
+            ? notional + normalized.totalEstimatedCost
+            : 0;
+        if (requiredCash > 0 && requiredCash > cur.cashUsdt) {
+          const msg = `可用资金不足：所需${isOpeningFutures ? '保证金+费用' : ''} $${requiredCash.toFixed(2)}，当前可用 $${cur.cashUsdt.toFixed(2)}。`;
+          return { approved: false, message: msg };
+        }
+      }
+
+      let serverResult: OrderExecuteResponse | null = null;
+      try {
+        const res = await fetch('/api/orders/execute', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol: finalReq.symbol,
+            venueId: finalReq.exchange,
+            side: finalReq.side,
+            type: finalReq.type,
+            quantity: finalReq.quantity,
+            price: finalReq.price,
+            marketType: finalReq.marketType,
+            futuresAction: finalReq.futuresAction,
+            leverage: finalReq.leverage,
+            reduceOnly: finalReq.reduceOnly,
+            marginMode: finalReq.marginMode,
+            takeProfitPrice: finalReq.takeProfitPrice,
+            stopLossPrice: finalReq.stopLossPrice,
+            referenceMarketPrice: finalReq.referenceMarketPrice,
+            executionMode: mode,
+            source: finalReq.source,
+            riskContext: {
+              accountEquityUsdt: equityRef.current,
+              dailyPnlPct: dailyPnlRef.current,
+              positions: cur.positions,
+              riskConfig: cur.riskConfig,
+              circuitBreakerTripped: cur.circuitBreakerTripped,
+            },
+          }),
+        });
+        serverResult = (await res.json()) as OrderExecuteResponse;
+      } catch {
+        if (mode === 'LIVE') {
+          return {
+            approved: false,
+            message: '无法连接服务端实盘路由接口，委托已中止（不会回退到模拟成交）。',
+          };
+        }
+      }
+
+      // Offline fallback for PAPER mode only
+      if (!serverResult) {
+        const riskCheck = validateOrderRisk({
+          order: finalReq,
+          accountEquityUsdt: equityRef.current,
+          positions: cur.positions,
+          dailyPnlPct: dailyPnlRef.current,
+          riskConfig: cur.riskConfig,
+          circuitBreakerTripped: cur.circuitBreakerTripped,
+        });
+        const label =
+          effectiveMarketType === 'FUTURES'
+            ? effectiveFuturesAction === 'OPEN_LONG'
+              ? `开多 ${effectiveLeverage}x`
+              : effectiveFuturesAction === 'OPEN_SHORT'
+                ? `开空 ${effectiveLeverage}x`
+                : effectiveFuturesAction === 'CLOSE_LONG'
+                  ? '平多'
+                  : '平空'
+            : finalReq.side === 'BUY'
+              ? '买入'
+              : '卖出';
+        const isPendingLimit =
+          finalReq.type === 'LIMIT' &&
+          !shouldPaperLimitOrderFill({
+            side: finalReq.side,
+            limitPrice: finalReq.price,
+            marketPrice: finalReq.referenceMarketPrice,
+          });
+        serverResult = {
+          approved: riskCheck.approved,
+          executed: riskCheck.approved,
+          executionChannel: 'PAPER_SIM',
+          clientOrderId: orderId,
+          nativeSymbol: normalized.nativeSymbol,
+          normalizedQty: finalReq.quantity,
+          filledPrice: finalReq.price,
+          fee: isPendingLimit ? 0 : normalized.totalEstimatedCost,
+          status: !riskCheck.approved ? 'REJECTED' : isPendingLimit ? 'OPEN' : 'FILLED',
+          rejectCode: riskCheck.approved ? undefined : riskCheck.code,
+          marketType: effectiveMarketType,
+          futuresAction: effectiveFuturesAction,
+          leverage: effectiveLeverage,
+          takeProfitPrice: finalReq.takeProfitPrice,
+          stopLossPrice: finalReq.stopLossPrice,
+          message: riskCheck.approved
+            ? `[${isPendingLimit ? '模拟限价挂单' : '模拟撮合'}] ${label} ${finalReq.quantity} ${finalReq.symbol} @ ${finalReq.price.toFixed(getSymbolMeta(finalReq.symbol).precision)}`
+            : riskCheck.reason,
+        };
+      }
+
+      if (!serverResult.approved || !serverResult.executed) {
+        const rejectedOrder: OrderRecord = {
+          ...finalReq,
+          id: orderId,
+          clientOrderId: serverResult.clientOrderId,
+          nativeSymbol: serverResult.nativeSymbol || normalized.nativeSymbol,
+          executionChannel: serverResult.executionChannel,
+          timestamp: now,
+          notionalUsdt: notional,
+          feeUsdt: 0,
+          status: 'REJECTED',
+          rejectReason: serverResult.message,
+          venueMessage: serverResult.message,
+        };
+        const auditEvent: RiskAuditEvent = {
+          id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+          timestamp: now,
+          severity: 'BLOCK',
+          rule: serverResult.rejectCode ?? 'EXECUTION_REJECTED',
+          symbol: finalReq.symbol,
+          detail: serverResult.message,
+        };
+        setState((prev) => ({
+          ...prev,
+          orders: [rejectedOrder, ...prev.orders].slice(0, 60),
+          riskEvents: [auditEvent, ...prev.riskEvents].slice(0, 80),
+        }));
+        return {
+          approved: false,
+          message: serverResult.message,
+          missingEnvVars: serverResult.missingEnvVars,
+        };
+      }
+
+      const execPrice = serverResult.filledPrice > 0 ? serverResult.filledPrice : finalReq.price;
+      const execQty = serverResult.normalizedQty > 0 ? serverResult.normalizedQty : finalReq.quantity;
+      const execNotional = execQty * execPrice;
+      const feeUsdt = serverResult.fee;
+
+      const recordedOrder: OrderRecord = {
+        ...finalReq,
+        id: orderId,
+        quantity: execQty,
+        price: execPrice,
+        nativeSymbol: serverResult.nativeSymbol || normalized.nativeSymbol,
+        exchangeOrderId: serverResult.exchangeOrderId,
+        clientOrderId: serverResult.clientOrderId,
+        executionChannel: serverResult.executionChannel,
+        venueMessage: serverResult.message,
+        takeProfitPrice: serverResult.takeProfitPrice ?? finalReq.takeProfitPrice,
+        stopLossPrice: serverResult.stopLossPrice ?? finalReq.stopLossPrice,
+        takeProfitOrderId: serverResult.takeProfitOrderId,
+        stopLossOrderId: serverResult.stopLossOrderId,
+        timestamp: now,
+        notionalUsdt: execNotional,
+        feeUsdt,
+        status: serverResult.status,
+      };
+
+      const auditEvent: RiskAuditEvent = {
+        id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+        timestamp: now,
+        severity: 'INFO',
+        rule:
+          serverResult.executionChannel === 'PAPER_SIM'
+            ? serverResult.status === 'OPEN'
+              ? 'PAPER_LIMIT_OPEN'
+              : 'PAPER_OMS_FILL'
+            : `${serverResult.executionChannel}_ROUTED`,
+        symbol: finalReq.symbol,
+        detail: serverResult.message,
+      };
+
+      setState((prev) => {
+        let nextCash = prev.cashUsdt;
+        const nextPositions = [...prev.positions];
+
+        // Update local position ledger when filled
+        if (serverResult.status === 'FILLED') {
+          if (effectiveMarketType === 'FUTURES' && effectiveFuturesAction) {
+            const targetSide: 'LONG' | 'SHORT' =
+              effectiveFuturesAction === 'OPEN_SHORT' || effectiveFuturesAction === 'CLOSE_SHORT'
+                ? 'SHORT'
+                : 'LONG';
+            const isOpening =
+              effectiveFuturesAction === 'OPEN_LONG' || effectiveFuturesAction === 'OPEN_SHORT';
+            const idx = nextPositions.findIndex(
+              (p) => p.symbol === finalReq.symbol && p.side === targetSide
+            );
+
+            if (isOpening) {
+              const marginUsed = execNotional / effectiveLeverage;
+              if (serverResult.executionChannel === 'PAPER_SIM') {
+                nextCash -= marginUsed + feeUsdt;
+              }
+              if (idx >= 0) {
+                const existing = nextPositions[idx];
+                const totalQty = existing.quantity + execQty;
+                const avgEntry =
+                  (existing.avgEntryPrice * existing.quantity + execPrice * execQty) / totalQty;
+                const resolvedSl =
+                  finalReq.stopLossPrice ??
+                  (existing.stopLossPrice > 0
+                    ? existing.stopLossPrice
+                    : targetSide === 'SHORT'
+                      ? avgEntry * (1 + prev.riskConfig.defaultStopLossPct / 100)
+                      : avgEntry * (1 - prev.riskConfig.defaultStopLossPct / 100));
+                const resolvedTp =
+                  finalReq.takeProfitPrice ??
+                  (existing.takeProfitPrice > 0
+                    ? existing.takeProfitPrice
+                    : targetSide === 'SHORT'
+                      ? avgEntry * (1 - prev.riskConfig.defaultTakeProfitPct / 100)
+                      : avgEntry * (1 + prev.riskConfig.defaultTakeProfitPct / 100));
+                nextPositions[idx] = {
+                  ...existing,
+                  marketType: 'FUTURES',
+                  leverage: effectiveLeverage,
+                  quantity: totalQty,
+                  avgEntryPrice: avgEntry,
+                  stopLossPrice: resolvedSl,
+                  takeProfitPrice: resolvedTp,
+                };
+              } else {
+                nextPositions.push({
+                  symbol: finalReq.symbol,
+                  exchange: finalReq.exchange,
+                  side: targetSide,
+                  marketType: 'FUTURES',
+                  leverage: effectiveLeverage,
+                  quantity: execQty,
+                  avgEntryPrice: execPrice,
+                  stopLossPrice:
+                    finalReq.stopLossPrice ??
+                    (targetSide === 'SHORT'
+                      ? execPrice * (1 + prev.riskConfig.defaultStopLossPct / 100)
+                      : execPrice * (1 - prev.riskConfig.defaultStopLossPct / 100)),
+                  takeProfitPrice:
+                    finalReq.takeProfitPrice ??
+                    (targetSide === 'SHORT'
+                      ? execPrice * (1 - prev.riskConfig.defaultTakeProfitPct / 100)
+                      : execPrice * (1 + prev.riskConfig.defaultTakeProfitPct / 100)),
+                  openedAt: now,
+                });
+              }
+            } else if (idx >= 0) {
+              const existing = nextPositions[idx];
+              const closedQty = Math.min(existing.quantity, execQty);
+              const posLev = Math.max(1, existing.leverage ?? effectiveLeverage);
+              const releasedMargin = (closedQty * existing.avgEntryPrice) / posLev;
+              const realizedPnl =
+                targetSide === 'SHORT'
+                  ? (existing.avgEntryPrice - execPrice) * closedQty
+                  : (execPrice - existing.avgEntryPrice) * closedQty;
+              if (serverResult.executionChannel === 'PAPER_SIM') {
+                nextCash += releasedMargin + realizedPnl - feeUsdt;
+              }
+              const remaining = existing.quantity - closedQty;
+              if (remaining <= 1e-6) {
+                nextPositions.splice(idx, 1);
+              } else {
+                nextPositions[idx] = { ...existing, quantity: remaining };
+              }
+            }
+          } else {
+            const idx = nextPositions.findIndex(
+              (p) => p.symbol === finalReq.symbol && p.side === 'LONG'
+            );
+            if (finalReq.side === 'BUY') {
+              if (serverResult.executionChannel === 'PAPER_SIM') {
+                nextCash -= execNotional + feeUsdt;
+              }
+              const slPrice =
+                finalReq.stopLossPrice ?? execPrice * (1 - prev.riskConfig.defaultStopLossPct / 100);
+              const tpPrice =
+                finalReq.takeProfitPrice ??
+                execPrice * (1 + prev.riskConfig.defaultTakeProfitPct / 100);
+              if (idx >= 0) {
+                const existing = nextPositions[idx];
+                const totalQty = existing.quantity + execQty;
+                const avgEntry =
+                  (existing.avgEntryPrice * existing.quantity + execPrice * execQty) / totalQty;
+                nextPositions[idx] = {
+                  ...existing,
+                  quantity: totalQty,
+                  avgEntryPrice: avgEntry,
+                  stopLossPrice:
+                    finalReq.stopLossPrice ??
+                    (existing.stopLossPrice > 0
+                      ? existing.stopLossPrice
+                      : avgEntry * (1 - prev.riskConfig.defaultStopLossPct / 100)),
+                  takeProfitPrice:
+                    finalReq.takeProfitPrice ??
+                    (existing.takeProfitPrice > 0
+                      ? existing.takeProfitPrice
+                      : avgEntry * (1 + prev.riskConfig.defaultTakeProfitPct / 100)),
+                };
+              } else {
+                nextPositions.push({
+                  symbol: finalReq.symbol,
+                  exchange: finalReq.exchange,
+                  side: 'LONG',
+                  marketType: 'SPOT',
+                  quantity: execQty,
+                  avgEntryPrice: execPrice,
+                  stopLossPrice: slPrice,
+                  takeProfitPrice: tpPrice,
+                  openedAt: now,
+                });
+              }
+            } else {
+              if (serverResult.executionChannel === 'PAPER_SIM') {
+                nextCash += execNotional - feeUsdt;
+              }
+              if (idx >= 0) {
+                const existing = nextPositions[idx];
+                const remaining = existing.quantity - execQty;
+                if (remaining <= 1e-6) {
+                  nextPositions.splice(idx, 1);
+                } else {
+                  nextPositions[idx] = { ...existing, quantity: remaining };
+                }
+              }
+            }
+          }
+        }
+
+        return {
+          ...prev,
+          cashUsdt: nextCash,
+          positions: nextPositions,
+          orders: [recordedOrder, ...prev.orders].slice(0, 60),
+          riskEvents: [auditEvent, ...prev.riskEvents].slice(0, 80),
+        };
+      });
+
+      if (serverResult.executionChannel !== 'PAPER_SIM') {
+        void syncLiveAccount(finalReq.exchange);
+      }
+
+      return {
+        approved: true,
+        message: serverResult.message,
+      };
+    },
+    [adapters, executionMode, syncLiveAccount]
+  );
+
+  const handleCancelOrder = useCallback(
+    async (order: OrderRecord): Promise<{ ok: boolean; message: string }> => {
+      if (order.executionChannel === 'PAPER_SIM' || !order.exchangeOrderId) {
+        const now = Math.floor(Date.now() / 1000);
+        const msg = `[模拟撤单] 已撤销 ${order.symbol} @ ${order.price.toFixed(getSymbolMeta(order.symbol).precision)} 挂单`;
+        const cancelEvent: RiskAuditEvent = {
+          id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+          timestamp: now,
+          severity: 'INFO',
+          rule: 'ORDER_CANCELED',
+          symbol: order.symbol,
+          detail: msg,
+        };
+        setState((prev) => ({
+          ...prev,
+          orders: prev.orders.map((o) => (o.id === order.id ? { ...o, status: 'CANCELED' } : o)),
+          riskEvents: [cancelEvent, ...prev.riskEvents].slice(0, 80),
+        }));
+        return { ok: true, message: msg };
+      }
+
+      const targetOrderId = order.exchangeOrderId ?? order.clientOrderId ?? order.id;
+      try {
+        const res = await fetch('/api/orders/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            venueId: order.exchange,
+            symbol: order.symbol,
+            exchangeOrderId: targetOrderId,
+            marketType: order.marketType,
+          }),
+        });
+        const data = (await res.json()) as { ok: boolean; message: string };
+        if (data.ok) {
+          const now = Math.floor(Date.now() / 1000);
+          const cancelEvent: RiskAuditEvent = {
+            id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+            timestamp: now,
+            severity: 'INFO',
+            rule: 'ORDER_CANCELED',
+            symbol: order.symbol,
+            detail: data.message,
+          };
+          setState((prev) => ({
+            ...prev,
+            orders: prev.orders.map((o) => (o.id === order.id ? { ...o, status: 'CANCELED' } : o)),
+            riskEvents: [cancelEvent, ...prev.riskEvents].slice(0, 80),
+          }));
+          if (order.executionChannel) {
+            void syncLiveAccount(order.exchange);
+          }
+        }
+        return data;
+      } catch {
+        return { ok: false, message: '撤单请求失败，请检查服务端连接。' };
+      }
+    },
+    [syncLiveAccount]
+  );
+
+  const handleUpdatePositionTpSl = useCallback(
+    (
+      symbol: SymbolId,
+      side: 'LONG' | 'SHORT',
+      updates: { takeProfitPrice?: number | null; stopLossPrice?: number | null }
+    ) => {
+      const now = Math.floor(Date.now() / 1000);
+      const precision = getSymbolMeta(symbol).precision;
+      const key = `${symbol}::${side}`;
+
+      setLiveTpSlOverrides((prev) => {
+        const current = prev[key] ?? {};
+        const nextEntry = {
+          takeProfitPrice:
+            updates.takeProfitPrice === null
+              ? undefined
+              : updates.takeProfitPrice !== undefined &&
+                  Number.isFinite(updates.takeProfitPrice) &&
+                  updates.takeProfitPrice > 0
+                ? updates.takeProfitPrice
+                : current.takeProfitPrice,
+          stopLossPrice:
+            updates.stopLossPrice === null
+              ? undefined
+              : updates.stopLossPrice !== undefined &&
+                  Number.isFinite(updates.stopLossPrice) &&
+                  updates.stopLossPrice > 0
+                ? updates.stopLossPrice
+                : current.stopLossPrice,
+        };
+        const next = { ...prev, [key]: nextEntry };
+        try {
+          localStorage.setItem('quantdesk_live_tpsl_v1', JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+        return next;
+      });
+
+      setState((prev) => {
+        const idx = prev.positions.findIndex((p) => p.symbol === symbol && p.side === side);
+        const parts: string[] = [];
+        if (updates.takeProfitPrice !== undefined) {
+          parts.push(
+            updates.takeProfitPrice === null
+              ? '清除止盈'
+              : `止盈 ${updates.takeProfitPrice.toFixed(precision)}`
+          );
+        }
+        if (updates.stopLossPrice !== undefined) {
+          parts.push(
+            updates.stopLossPrice === null
+              ? '清除止损'
+              : `止损 ${updates.stopLossPrice.toFixed(precision)}`
+          );
+        }
+        const auditEvent: RiskAuditEvent = {
+          id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+          timestamp: now,
+          severity: 'INFO',
+          rule: 'TP_SL_UPDATED',
+          symbol,
+          detail: `已更新 ${symbol} (${side === 'SHORT' ? '空头' : '多头'}) 保护价位：${parts.join(' / ') || '无变更'}`,
+        };
+        if (idx < 0) {
+          return {
+            ...prev,
+            riskEvents: [auditEvent, ...prev.riskEvents].slice(0, 80),
+          };
+        }
+        const nextPositions = [...prev.positions];
+        const existing = nextPositions[idx];
+        nextPositions[idx] = {
+          ...existing,
+          takeProfitPrice:
+            updates.takeProfitPrice === null
+              ? 0
+              : updates.takeProfitPrice !== undefined &&
+                  Number.isFinite(updates.takeProfitPrice) &&
+                  updates.takeProfitPrice > 0
+                ? updates.takeProfitPrice
+                : existing.takeProfitPrice,
+          stopLossPrice:
+            updates.stopLossPrice === null
+              ? 0
+              : updates.stopLossPrice !== undefined &&
+                  Number.isFinite(updates.stopLossPrice) &&
+                  updates.stopLossPrice > 0
+                ? updates.stopLossPrice
+                : existing.stopLossPrice,
+        };
+        return {
+          ...prev,
+          positions: nextPositions,
+          riskEvents: [auditEvent, ...prev.riskEvents].slice(0, 80),
+        };
+      });
+    },
+    []
+  );
+
+  const handleClosePosition = (symbol: SymbolId, side?: 'LONG' | 'SHORT') => {
+    const pos = state.positions.find((p) => p.symbol === symbol && (!side || p.side === side));
+    if (!pos) return;
+    const price = priceMap[symbol] ?? pos.avgEntryPrice;
+    const isFutures = pos.marketType === 'FUTURES' || pos.side === 'SHORT' || isPerpetualSymbol(symbol);
+    void executeOrder({
+      symbol,
+      exchange: pos.exchange,
+      side: pos.side === 'SHORT' ? 'BUY' : 'SELL',
+      type: 'MARKET',
+      quantity: pos.quantity,
+      price,
+      marketType: isFutures ? 'FUTURES' : 'SPOT',
+      futuresAction: isFutures ? (pos.side === 'SHORT' ? 'CLOSE_SHORT' : 'CLOSE_LONG') : undefined,
+      leverage: pos.leverage,
+      reduceOnly: isFutures,
+      source: 'MANUAL',
+    });
+  };
+
+  // Advisory study-only strategy alert: NEVER executes live or automated orders
+  const handleGenerateStudyAlert = useCallback((): StrategyStudyAlert => {
+    const alert = evaluateStrategyStudyAlert({
+      symbol: state.activeSymbol,
+      timeframe: state.activeTimeframe,
+      candles,
+      config: state.strategyConfig,
+      stopLossPct: state.riskConfig.defaultStopLossPct,
+      takeProfitPct: state.riskConfig.defaultTakeProfitPct,
+      activeIndicators,
+    });
+    setStudyAlerts((prev) => [alert, ...prev].slice(0, 30));
+
+    const auditEvent: RiskAuditEvent = {
+      id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+      timestamp: alert.timestamp,
+      severity: 'INFO',
+      rule: 'STRATEGY_STUDY_ALERT',
+      symbol: alert.symbol,
+      detail: `[仅提醒·不实盘] ${alert.title}（共振度 ${alert.confluenceScore}% · 参考 R:R 1:${alert.studySetup.riskRewardRatio}）`,
+    };
+    setState((prev) => ({
+      ...prev,
+      riskEvents: [auditEvent, ...prev.riskEvents].slice(0, 80),
+    }));
+    return alert;
+  }, [
+    state.activeSymbol,
+    state.activeTimeframe,
+    candles,
+    state.strategyConfig,
+    state.riskConfig.defaultStopLossPct,
+    state.riskConfig.defaultTakeProfitPct,
+    activeIndicators,
+  ]);
+
+  // Strictly paper-only practice execution if the user manually opts to rehearse a study alert
+  const handlePracticePaperSignal = useCallback(
+    (alert: StrategyStudyAlert) => {
+      const meta = getSymbolMeta(alert.symbol);
+      const price = priceMap[alert.symbol] ?? alert.currentPrice ?? meta.basePrice;
+      const existing = state.positions.find((p) => p.symbol === alert.symbol);
+      if (alert.direction === 'SHORT_BIAS' && existing) {
+        void executeOrder({
+          symbol: alert.symbol,
+          exchange: 'paper',
+          side: 'SELL',
+          type: 'MARKET',
+          quantity: existing.quantity,
+          price,
+          source: 'AUTO_MA_STRATEGY',
+          executionMode: 'PAPER',
+        });
+        return;
+      }
+      const targetNotional = Math.min(
+        totalEquityUsdt * 0.06,
+        state.riskConfig.maxOrderNotionalUsdt * 0.6
+      );
+      const rawQty = price > 0 ? targetNotional / price : meta.lotSize;
+      const qty =
+        meta.lotSize >= 1
+          ? Math.max(meta.lotSize, Math.floor(rawQty / meta.lotSize) * meta.lotSize)
+          : Number(rawQty.toFixed(Math.max(meta.qtyPrecision, 3)));
+      void executeOrder({
+        symbol: alert.symbol,
+        exchange: 'paper',
+        side: 'BUY',
+        type: 'MARKET',
+        quantity: qty,
+        price,
+        source: 'AUTO_MA_STRATEGY',
+        executionMode: 'PAPER',
+      });
+    },
+    [priceMap, state.positions, state.riskConfig.maxOrderNotionalUsdt, totalEquityUsdt, executeOrder]
+  );
+
+  const handleTriggerKillSwitch = () => {
+    const cur = stateRef.current;
+    const now = Math.floor(Date.now() / 1000);
+    let recoveredCash = cur.cashUsdt;
+    const flattenOrders: OrderRecord[] = [];
+
+    for (const pos of cur.positions) {
+      const mktPrice = priceMap[pos.symbol] ?? pos.avgEntryPrice;
+      const notional = pos.quantity * mktPrice;
+      const fee = notional * 0.0005;
+      const isFutures = pos.marketType === 'FUTURES' || pos.side === 'SHORT';
+      if (isFutures) {
+        const lev = Math.max(1, pos.leverage ?? 1);
+        const margin = (pos.quantity * pos.avgEntryPrice) / lev;
+        const pnl =
+          pos.side === 'SHORT'
+            ? (pos.avgEntryPrice - mktPrice) * pos.quantity
+            : (mktPrice - pos.avgEntryPrice) * pos.quantity;
+        recoveredCash += margin + pnl - fee;
+      } else {
+        recoveredCash += notional - fee;
+      }
+      flattenOrders.push({
+        id: `KS-${Math.floor(10000 + Math.random() * 89999)}`,
+        symbol: pos.symbol,
+        nativeSymbol: mapToNativeSymbol(pos.symbol, pos.exchange, isFutures ? 'FUTURES' : 'SPOT'),
+        exchange: pos.exchange,
+        side: pos.side === 'SHORT' ? 'BUY' : 'SELL',
+        type: 'MARKET',
+        marketType: isFutures ? 'FUTURES' : 'SPOT',
+        futuresAction: isFutures ? (pos.side === 'SHORT' ? 'CLOSE_SHORT' : 'CLOSE_LONG') : undefined,
+        leverage: pos.leverage,
+        quantity: pos.quantity,
+        price: mktPrice,
+        notionalUsdt: notional,
+        feeUsdt: fee,
+        status: 'FILLED',
+        source: 'KILL_SWITCH',
+        timestamp: now,
+      });
+    }
+
+    const cbEvent: RiskAuditEvent = {
+      id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+      timestamp: now,
+      severity: 'BLOCK',
+      rule: 'KILL_SWITCH_TRIGGERED',
+      symbol: 'SYSTEM',
+      detail: `紧急熔断已激活：自动策略已停机，已跨通道强平 ${cur.positions.length} 个持仓头寸。`,
+    };
+
+    setState((prev) => ({
+      ...prev,
+      cashUsdt: recoveredCash,
+      positions: [],
+      orders: [...flattenOrders, ...prev.orders].slice(0, 60),
+      riskEvents: [cbEvent, ...prev.riskEvents].slice(0, 80),
+      autoTradingEnabled: false,
+      circuitBreakerTripped: true,
+    }));
+  };
+
+  const handleResetCircuitBreaker = () => {
+    const now = Math.floor(Date.now() / 1000);
+    const resetEvent: RiskAuditEvent = {
+      id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+      timestamp: now,
+      severity: 'INFO',
+      rule: 'CIRCUIT_BREAKER_CLEARED',
+      symbol: 'SYSTEM',
+      detail: '交易员已人工核验风险并解除全局熔断状态，允许重新委托。',
+    };
+    setState((prev) => ({
+      ...prev,
+      circuitBreakerTripped: false,
+      riskEvents: [resetEvent, ...prev.riskEvents].slice(0, 80),
+    }));
+  };
+
+  const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? '实时盯盘';
+
+  return (
+    <div className="min-h-screen bg-[#090A0D] text-[#F3F4F6] flex flex-col">
+      {/* Clean Three-Zone Top Bar */}
+      <header className="border-b border-[#1E222C] bg-[#0D0F14] shrink-0">
+        <div className="h-14 px-4 lg:px-6 flex items-center justify-between gap-8">
+          <a
+            href="#terminal"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveTab('terminal');
+            }}
+            className="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          >
+            QuantDesk 盯盘量化
+          </a>
+
+          <nav
+            aria-label="主功能导航"
+            className="hidden md:flex items-center gap-7"
+          >
+            {NAV_ITEMS.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'border-blue-500 text-white'
+                      : 'border-transparent text-neutral-400 hover:text-neutral-100'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="shrink-0">
+            {state.circuitBreakerTripped ? (
+              <button
+                type="button"
+                onClick={handleResetCircuitBreaker}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#0ECB81] hover:bg-[#10dc8c] text-xs font-semibold text-[#051810] transition-colors whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>解除熔断</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleTriggerKillSwitch}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#F6465D] hover:bg-[#ff546b] text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                <AlertOctagon className="h-3.5 w-3.5" />
+                <span>紧急熔断平仓</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Clean Mobile Navigation Strip (< md only) */}
+        <nav
+          aria-label="移动端主导航"
+          className="md:hidden flex items-center gap-5 px-4 border-t border-[#181B23] overflow-x-auto no-scrollbar"
+        >
+          {NAV_ITEMS.map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'border-blue-500 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-100'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+      </header>
+
+      {state.circuitBreakerTripped && (
+        <div
+          role="alert"
+          className="px-6 py-2.5 bg-rose-950/75 border-b border-rose-500/40 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-200"
+        >
+          <span>
+            全局风控熔断已激活：自动下单引擎已停机，所有跨市场持仓已强平，新开仓委托将被风控网关自动拦截。
+          </span>
+          <button
+            type="button"
+            onClick={handleResetCircuitBreaker}
+            className="underline font-semibold text-white hover:text-emerald-300"
+          >
+            确认解除熔断
+          </button>
+        </div>
+      )}
+
+      <main className="flex-1 flex flex-col" aria-label={activeNavLabel}>
+        {activeTab === 'terminal' && (
+          <MarketTerminalView
+            activeSymbol={state.activeSymbol}
+            activeTimeframe={state.activeTimeframe}
+            activeExchange={state.activeExchange}
+            catalogSymbols={catalogSymbols}
+            executionMode={executionMode}
+            executionStatus={executionStatus}
+            adapters={adapters}
+            tickers={tickers}
+            candles={candles}
+            backtestPreview={backtestPreview}
+            strategyConfig={state.strategyConfig}
+            riskConfig={state.riskConfig}
+            positions={state.positions}
+            orders={state.orders}
+            riskEvents={state.riskEvents}
+            cashUsdt={state.cashUsdt}
+            totalEquityUsdt={totalEquityUsdt}
+            dailyPnlPct={dailyPnlPct}
+            liveAccountSnapshot={liveAccountSnapshot}
+            syncingLiveAccount={syncingLiveAccount}
+            liveTradeHistory={liveTradeHistory}
+            loadingLiveTrades={loadingLiveTrades}
+            manualCostOverrides={manualCostOverrides}
+            onSyncLiveAccount={syncLiveAccount}
+            onRefreshLiveTrades={() => {
+              if (liveAccountSnapshot?.ok) {
+                void fetchLiveTradesForSymbol(liveAccountSnapshot.venueId, state.activeSymbol);
+              }
+            }}
+            onSetManualCost={handleSetManualCost}
+            autoTradingEnabled={state.autoTradingEnabled}
+            circuitBreakerTripped={state.circuitBreakerTripped}
+            dataSource={dataSource}
+            sentimentEvents={anchoredSentimentEvents}
+            sentimentMeta={saMeta}
+            loadingSentiment={loadingSentiment}
+            analyzingEventId={analyzingEventId}
+            analysisError={analysisError}
+            onRefreshSentiment={() =>
+              void fetchSentimentForSymbol(state.activeSymbol, enabledSentimentProviders, true)
+            }
+            onAnalyzeSentimentEvent={handleAnalyzeSentimentEvent}
+            onAddSubscriberNote={handleAddSubscriberNote}
+            onSelectSymbol={(s) => setState((prev) => ({ ...prev, activeSymbol: s }))}
+            onSelectRemoteHit={handleSelectRemoteHit}
+            onSelectTimeframe={(tf) => setState((prev) => ({ ...prev, activeTimeframe: tf }))}
+            onSelectExchange={(id) => setState((prev) => ({ ...prev, activeExchange: id }))}
+            onChangeExecutionMode={setExecutionMode}
+            onToggleAutoTrading={() =>
+              setState((prev) => ({ ...prev, autoTradingEnabled: !prev.autoTradingEnabled }))
+            }
+            activeIndicators={activeIndicators}
+            aiModelPreset={aiModelPreset}
+            studyAlerts={studyAlerts}
+            onToggleIndicator={handleToggleIndicator}
+            onResetIndicators={handleResetIndicators}
+            onChangeAiModelPreset={setAiModelPreset}
+            onGenerateStudyAlert={handleGenerateStudyAlert}
+            onClearStudyAlerts={() => setStudyAlerts([])}
+            onPracticePaperSignal={handlePracticePaperSignal}
+            onSubmitOrder={executeOrder}
+            onCancelOrder={handleCancelOrder}
+            onClosePosition={handleClosePosition}
+            liveTpSlOverrides={liveTpSlOverrides}
+            onUpdatePositionTpSl={handleUpdatePositionTpSl}
+            onOpenGateway={() => {
+              setGatewaySubTab('venues');
+              setActiveTab('exchanges');
+            }}
+            onOpenSentimentGateway={() => {
+              setGatewaySubTab('sentiment');
+              setActiveTab('exchanges');
+            }}
+          />
+        )}
+
+        {activeTab === 'strategy' && (
+          <StrategyBacktestView
+            activeSymbol={state.activeSymbol}
+            activeTimeframe={state.activeTimeframe}
+            catalogSymbols={catalogSymbols}
+            candles={candles}
+            strategyConfig={state.strategyConfig}
+            onSelectSymbol={(s) => setState((prev) => ({ ...prev, activeSymbol: s }))}
+            onSelectTimeframe={(tf) => setState((prev) => ({ ...prev, activeTimeframe: tf }))}
+            onApplyStrategyConfig={(cfg: MaStrategyConfig) =>
+              setState((prev) => ({ ...prev, strategyConfig: cfg }))
+            }
+          />
+        )}
+
+        {activeTab === 'exchanges' && (
+          <ExchangeGatewayView
+            key={gatewaySubTab}
+            adapters={adapters}
+            activeExchange={state.activeExchange}
+            executionStatus={executionStatus}
+            sentimentProviders={sentimentProviders}
+            enabledSentimentProviders={enabledSentimentProviders}
+            initialSubTab={gatewaySubTab}
+            onSelectExchange={(id: ExchangeId) =>
+              setState((prev) => ({ ...prev, activeExchange: id }))
+            }
+            onToggleSentimentProvider={handleToggleSentimentProvider}
+            onRefreshStatus={refreshExecutionStatus}
+            onAccountSynced={setLiveAccountSnapshot}
+            onJumpToTerminal={() => setActiveTab('terminal')}
+          />
+        )}
+
+        {activeTab === 'risk' && (
+          <RiskControlView
+            riskConfig={state.riskConfig}
+            riskEvents={state.riskEvents}
+            positions={state.positions}
+            totalEquityUsdt={totalEquityUsdt}
+            dailyPnlPct={dailyPnlPct}
+            circuitBreakerTripped={state.circuitBreakerTripped}
+            prices={priceMap}
+            onSaveRiskConfig={(cfg: RiskConfig) =>
+              setState((prev) => ({ ...prev, riskConfig: cfg }))
+            }
+            onTriggerKillSwitch={handleTriggerKillSwitch}
+            onResetCircuitBreaker={handleResetCircuitBreaker}
+          />
+        )}
+
+        {activeTab === 'architecture' && <ArchitectureView />}
+      </main>
+    </div>
+  );
+}

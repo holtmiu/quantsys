@@ -1,0 +1,379 @@
+import { useState } from 'react';
+import { AlertOctagon, RotateCcw, Save, ShieldCheck } from 'lucide-react';
+import type { PositionRecord, RiskAuditEvent, RiskConfig, SymbolId } from '../quant/types';
+
+interface RiskControlViewProps {
+  riskConfig: RiskConfig;
+  riskEvents: RiskAuditEvent[];
+  positions: PositionRecord[];
+  totalEquityUsdt: number;
+  dailyPnlPct: number;
+  circuitBreakerTripped: boolean;
+  prices: Record<SymbolId, number>;
+  onSaveRiskConfig: (cfg: RiskConfig) => void;
+  onTriggerKillSwitch: () => void;
+  onResetCircuitBreaker: () => void;
+}
+
+export function RiskControlView({
+  riskConfig,
+  riskEvents,
+  positions,
+  totalEquityUsdt,
+  dailyPnlPct,
+  circuitBreakerTripped,
+  prices,
+  onSaveRiskConfig,
+  onTriggerKillSwitch,
+  onResetCircuitBreaker,
+}: RiskControlViewProps) {
+  const [draft, setDraft] = useState<RiskConfig>({ ...riskConfig });
+  const [filter, setFilter] = useState<'ALL' | 'BLOCK' | 'INFO'>('ALL');
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const totalNotional = positions.reduce(
+    (sum, p) => sum + p.quantity * (prices[p.symbol] ?? p.avgEntryPrice),
+    0
+  );
+  const grossExposurePct =
+    totalEquityUsdt > 0 ? (totalNotional / totalEquityUsdt) * 100 : 0;
+
+  const filteredEvents = riskEvents.filter((e) => {
+    if (filter === 'ALL') return true;
+    if (filter === 'BLOCK') return e.severity === 'BLOCK' || e.severity === 'WARN';
+    return e.severity === 'INFO';
+  });
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (draft.maxOrderNotionalUsdt < 100) {
+      setError('单笔下单金额上限不能低于 100 USDT。');
+      return;
+    }
+    if (draft.maxPositionPct <= 0 || draft.maxPositionPct > 100) {
+      setError('单标的仓位上限必须在 1% - 100% 之间。');
+      return;
+    }
+    if (draft.maxDailyDrawdownPct <= 0 || draft.maxDailyDrawdownPct > 50) {
+      setError('单日最大回撤熔断阈值必须在 0.5% - 50% 之间。');
+      return;
+    }
+    setError(null);
+    onSaveRiskConfig({ ...draft });
+    setNotice('风控阈值已更新并立即生效于事前下单网关与自动策略引擎。');
+  };
+
+  return (
+    <div className="flex-1 bg-[#090A0D] px-5 lg:px-8 py-6">
+      <div className="max-w-[1360px] mx-auto space-y-6">
+        {/* Header & Kill Switch */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E222C] pb-4">
+          <div>
+            <h1 className="text-xl font-semibold text-white tracking-tight">
+              实时风险控制与熔断中心
+            </h1>
+            <p className="text-xs text-neutral-400 mt-1">
+              所有手动委托与自动量化策略信号均须通过事前风控网关校验，超限订单强制拦截并写入审计日志。
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            {circuitBreakerTripped ? (
+              <button
+                type="button"
+                onClick={onResetCircuitBreaker}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded bg-[#0ECB81] hover:bg-[#10dc8c] text-xs font-semibold text-[#051810] transition-colors"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>解除熔断并恢复交易</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onTriggerKillSwitch}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded bg-[#F6465D] hover:bg-[#ff546b] text-xs font-semibold text-white transition-colors"
+              >
+                <AlertOctagon className="h-3.5 w-3.5" />
+                <span>一键紧急熔断平仓 (Kill Switch)</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Live Exposure Summary */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 border border-[#20242E] rounded-md bg-[#0F1117] divide-x divide-y lg:divide-y-0 divide-[#1E222C]">
+          <div className="p-4">
+            <div className="text-xs text-slate-400">总仓位敞口占比</div>
+            <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
+              {grossExposurePct.toFixed(1)}%
+            </div>
+            <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-1">
+              持仓市值 ${totalNotional.toLocaleString('en-US', { maximumFractionDigits: 0 })}
+            </div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs text-slate-400">当日盈亏 vs 熔断红线</div>
+            <div
+              className={`text-xl font-bold font-mono tabular-nums mt-1 ${
+                dailyPnlPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              {dailyPnlPct >= 0 ? '+' : ''}
+              {dailyPnlPct.toFixed(2)}%
+            </div>
+            <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-1">
+              日内熔断线 -{riskConfig.maxDailyDrawdownPct.toFixed(1)}%
+            </div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs text-slate-400">并发持仓标的</div>
+            <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
+              {positions.length} / {riskConfig.maxOpenPositions}
+            </div>
+            <div className="text-[11px] text-slate-500 mt-1">单标的上限 {riskConfig.maxPositionPct}%</div>
+          </div>
+
+          <div className="p-4">
+            <div className="text-xs text-slate-400">风控网关状态</div>
+            <div
+              className={`text-xl font-bold mt-1 flex items-center gap-2 ${
+                circuitBreakerTripped ? 'text-rose-400' : 'text-emerald-400'
+              }`}
+            >
+              {circuitBreakerTripped ? (
+                <>
+                  <AlertOctagon className="h-5 w-5" />
+                  <span>熔断锁定</span>
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="h-5 w-5" />
+                  <span>正常守卫</span>
+                </>
+              )}
+            </div>
+            <div className="text-[11px] text-slate-500 mt-1">
+              单笔上限 ${riskConfig.maxOrderNotionalUsdt.toLocaleString('en-US')}
+            </div>
+          </div>
+        </div>
+
+        {/* Rules Form + Audit Log */}
+        <div className="grid grid-cols-1 lg:grid-cols-[400px_minmax(0,1fr)] gap-6">
+          <form
+            onSubmit={handleSubmit}
+            className="border border-[#1E2636] rounded bg-[#0F1522] p-5 space-y-4 h-fit"
+          >
+            <h2 className="text-sm font-semibold text-white">事前风控规则参数</h2>
+
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <label htmlFor="risk-max-notional" className="block text-xs text-slate-400">
+                  单笔下单金额上限 (USDT)
+                </label>
+                <input
+                  id="risk-max-notional"
+                  type="number"
+                  min={100}
+                  step={100}
+                  value={draft.maxOrderNotionalUsdt}
+                  onChange={(e) => {
+                    setDraft((d) => ({ ...d, maxOrderNotionalUsdt: Number(e.target.value) }));
+                    setNotice(null);
+                  }}
+                  className="w-full px-3 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="risk-max-pos-pct" className="block text-xs text-slate-400">
+                  单标的最高仓位占比 (%)
+                </label>
+                <input
+                  id="risk-max-pos-pct"
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={draft.maxPositionPct}
+                  onChange={(e) => {
+                    setDraft((d) => ({ ...d, maxPositionPct: Number(e.target.value) }));
+                    setNotice(null);
+                  }}
+                  className="w-full px-3 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="risk-max-dd" className="block text-xs text-slate-400">
+                  单日最大回撤熔断阈值 (%)
+                </label>
+                <input
+                  id="risk-max-dd"
+                  type="number"
+                  step="0.5"
+                  min={0.5}
+                  max={50}
+                  value={draft.maxDailyDrawdownPct}
+                  onChange={(e) => {
+                    setDraft((d) => ({ ...d, maxDailyDrawdownPct: Number(e.target.value) }));
+                    setNotice(null);
+                  }}
+                  className="w-full px-3 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="space-y-1">
+                  <label htmlFor="risk-max-open" className="block text-xs text-slate-400">
+                    最大持仓数
+                  </label>
+                  <input
+                    id="risk-max-open"
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={draft.maxOpenPositions}
+                    onChange={(e) =>
+                      setDraft((d) => ({ ...d, maxOpenPositions: Number(e.target.value) }))
+                    }
+                    className="w-full px-2.5 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-xs font-mono tabular-nums text-white"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="risk-default-sl" className="block text-xs text-slate-400">
+                    默认止损 %
+                  </label>
+                  <input
+                    id="risk-default-sl"
+                    type="number"
+                    step="0.5"
+                    min={0.5}
+                    max={30}
+                    value={draft.defaultStopLossPct}
+                    onChange={(e) =>
+                      setDraft((d) => ({ ...d, defaultStopLossPct: Number(e.target.value) }))
+                    }
+                    className="w-full px-2.5 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-xs font-mono tabular-nums text-white"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="risk-default-tp" className="block text-xs text-slate-400">
+                    默认止盈 %
+                  </label>
+                  <input
+                    id="risk-default-tp"
+                    type="number"
+                    step="0.5"
+                    min={1}
+                    max={100}
+                    value={draft.defaultTakeProfitPct}
+                    onChange={(e) =>
+                      setDraft((d) => ({ ...d, defaultTakeProfitPct: Number(e.target.value) }))
+                    }
+                    className="w-full px-2.5 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-xs font-mono tabular-nums text-white"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {error && (
+              <div role="alert" className="p-2.5 rounded bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+                {error}
+              </div>
+            )}
+
+            {notice && (
+              <div role="status" className="p-2.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300">
+                {notice}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              className="w-full py-2 px-4 rounded bg-[#2563EB] hover:bg-blue-500 text-xs font-semibold text-white inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>保存风控规则</span>
+            </button>
+          </form>
+
+          {/* Risk Audit Log */}
+          <div className="border border-[#1E2636] rounded bg-[#0F1522] flex flex-col">
+            <div className="px-5 py-3.5 border-b border-[#1E2636] flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-sm font-semibold text-white">风控拦截与审计日志</h2>
+              <div className="flex items-center gap-1 bg-[#0B0F17] p-0.5 rounded border border-[#1E2636]">
+                {(
+                  [
+                    ['ALL', '全部'],
+                    ['BLOCK', '拦截与预警'],
+                    ['INFO', '放行记录'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setFilter(key)}
+                    className={`px-2.5 py-1 rounded text-xs transition-colors ${
+                      filter === key
+                        ? 'bg-[#2563EB] text-white font-medium'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="divide-y divide-[#182133] max-h-[440px] overflow-y-auto">
+              {filteredEvents.length === 0 ? (
+                <div className="py-12 text-center text-xs text-slate-500">
+                  当前筛选条件下暂无风控日志记录。
+                </div>
+              ) : (
+                filteredEvents.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="px-5 py-3 flex items-start justify-between gap-4 text-xs hover:bg-[#131B2B]"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={
+                            ev.severity === 'BLOCK'
+                              ? 'text-rose-400 font-semibold'
+                              : ev.severity === 'WARN'
+                                ? 'text-amber-400 font-semibold'
+                                : 'text-emerald-400 font-medium'
+                          }
+                        >
+                          {ev.severity === 'BLOCK'
+                            ? '拦截拒绝'
+                            : ev.severity === 'WARN'
+                              ? '风险预警'
+                              : '校验放行'}
+                        </span>
+                        <span className="text-slate-600">·</span>
+                        <span className="font-mono text-slate-200">{ev.symbol}</span>
+                        <span className="text-slate-600">·</span>
+                        <span className="font-mono text-slate-500">{ev.rule}</span>
+                      </div>
+                      <p className="text-slate-300 leading-relaxed">{ev.detail}</p>
+                    </div>
+                    <span className="font-mono text-slate-500 shrink-0 tabular-nums">
+                      {new Date(ev.timestamp * 1000).toLocaleTimeString('zh-CN', {
+                        hour12: false,
+                      })}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

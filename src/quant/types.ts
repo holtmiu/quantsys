@@ -1,0 +1,894 @@
+export type Timeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1d' | '1w' | '1M';
+
+export type AssetClass = 'CRYPTO' | 'US_HK_EQUITY' | 'CN_ASHARE_FUTURES';
+
+export type SymbolId = string;
+
+export type MarketDataSource = 'live-binance' | 'live-yahoo' | 'live-multi' | 'simulated-feed';
+
+export type ExchangeId =
+  | 'paper'
+  | 'binance'
+  | 'okx'
+  | 'bybit'
+  | 'ibkr'
+  | 'futu'
+  | 'alpaca'
+  | 'qmt'
+  | 'ctp';
+
+export interface Candle {
+  /** Unix timestamp in seconds */
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface MarketTicker {
+  symbol: SymbolId;
+  name: string;
+  assetClass: AssetClass;
+  currency: 'USDT' | 'USD' | 'HKD' | 'CNY';
+  price: number;
+  change24hPct: number;
+  high24h: number;
+  low24h: number;
+  volume24hQuote: number;
+  exchangeSource: MarketDataSource;
+}
+
+export type MarketType = 'SPOT' | 'FUTURES';
+export type FuturesOrderAction = 'OPEN_LONG' | 'OPEN_SHORT' | 'CLOSE_LONG' | 'CLOSE_SHORT';
+export type FuturesMarginMode = 'CROSS' | 'ISOLATED';
+
+export interface MarketSearchHit {
+  symbol: SymbolId;
+  name: string;
+  assetClass: AssetClass;
+  currency: 'USDT' | 'USD' | 'HKD' | 'CNY';
+  defaultVenue: ExchangeId;
+  exchangeLabel: string;
+  lotSize: number;
+  precision: number;
+  qtyPrecision: number;
+  contractMultiplier: number;
+  settlementRule: 'T+0' | 'T+1';
+  tradingHours: string;
+  binancePair?: string;
+  marketType?: MarketType;
+  supportsShort?: boolean;
+  livePrice?: number;
+  changePct?: number;
+  provider: 'eastmoney' | 'yahoo' | 'binance' | 'local';
+}
+
+export type MaType = 'EMA' | 'SMA';
+
+export type StrategyMode = 'MA_ONLY' | 'ICT_PRICE_ACTION' | 'MA_ICT_CONFLUENCE';
+
+export interface MaStrategyConfig {
+  strategyMode?: StrategyMode;
+  fastPeriod: number;
+  slowPeriod: number;
+  maType: MaType;
+  positionSizePct: number;
+  stopLossPct: number;
+  takeProfitPct: number;
+  atrFilterEnabled: boolean;
+  atrPeriod: number;
+  commissionBps: number;
+  slippageBps: number;
+  initialCapital: number;
+  allowShort: boolean;
+  /** ICT Price Action parameters */
+  ictSwingLookback?: number;
+  ictRequireDiscountPremium?: boolean;
+  ictUseFvgEntry?: boolean;
+  ictUseOrderBlockEntry?: boolean;
+  ictUseLiquiditySweep?: boolean;
+}
+
+export type IctDirection = 'BULLISH' | 'BEARISH';
+
+export interface IctSwingPoint {
+  index: number;
+  time: number;
+  price: number;
+  kind: 'HIGH' | 'LOW';
+}
+
+export interface IctStructureEvent {
+  id: string;
+  index: number;
+  time: number;
+  type: 'BOS' | 'CHOCH';
+  direction: IctDirection;
+  brokenLevel: number;
+  price: number;
+}
+
+export interface IctFvgZone {
+  id: string;
+  direction: IctDirection;
+  startIndex: number;
+  time: number;
+  top: number;
+  bottom: number;
+  midpoint: number;
+  sizePct: number;
+  mitigated: boolean;
+  mitigatedIndex: number | null;
+}
+
+export interface IctOrderBlock {
+  id: string;
+  direction: IctDirection;
+  index: number;
+  time: number;
+  high: number;
+  low: number;
+  midpoint: number;
+  mitigated: boolean;
+  mitigatedIndex: number | null;
+  triggerType: 'BOS' | 'CHOCH' | 'FVG';
+}
+
+export interface IctLiquiditySweep {
+  id: string;
+  index: number;
+  time: number;
+  kind: 'SSL_SWEEP' | 'BSL_SWEEP';
+  sweptLevel: number;
+  wickPrice: number;
+  closePrice: number;
+}
+
+export interface IctDealingRange {
+  rangeHigh: number;
+  rangeLow: number;
+  equilibrium: number;
+  oteUpper: number;
+  oteLower: number;
+  currentPricePct: number;
+  zone: 'PREMIUM' | 'DISCOUNT' | 'EQUILIBRIUM';
+  inOteZone: boolean;
+}
+
+export interface IctAnalysisResult {
+  bias: 'BULLISH' | 'BEARISH' | 'RANGING';
+  swings: IctSwingPoint[];
+  structureEvents: IctStructureEvent[];
+  fvgs: IctFvgZone[];
+  orderBlocks: IctOrderBlock[];
+  liquiditySweeps: IctLiquiditySweep[];
+  dealingRange: IctDealingRange | null;
+  activeBullishFvgs: IctFvgZone[];
+  activeBearishFvgs: IctFvgZone[];
+  activeBullishObs: IctOrderBlock[];
+  activeBearishObs: IctOrderBlock[];
+}
+
+export interface ChartAiPriceLevel {
+  label: string;
+  price: number;
+  kind: 'SUPPORT' | 'RESISTANCE' | 'INVALIDATION' | 'TARGET';
+  reason: string;
+}
+
+export interface ChartAiBreakdown {
+  bias: 'BULLISH' | 'NEUTRAL' | 'BEARISH';
+  confidencePct: number;
+  headline: string;
+  marketStructureSummary: string;
+  maAnalysis: string;
+  ictAnalysis: string;
+  actionablePlan: string;
+  keyLevels: ChartAiPriceLevel[];
+  riskWarnings: string[];
+  model: string;
+  generatedAt: number;
+}
+
+export interface ChartAiMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: number;
+  keyLevels?: ChartAiPriceLevel[];
+  model?: string;
+}
+
+export interface BacktestTrade {
+  id: string;
+  side: 'LONG' | 'SHORT';
+  entryTime: number;
+  exitTime: number;
+  entryPrice: number;
+  exitPrice: number;
+  quantity: number;
+  pnlUsdt: number;
+  pnlPct: number;
+  commissionUsdt: number;
+  exitReason: 'MA_CROSS' | 'ICT_REVERSAL' | 'STOP_LOSS' | 'TAKE_PROFIT' | 'END_OF_DATA';
+  entryTag?: string;
+  barsHeld: number;
+}
+
+export interface SignalMarker {
+  time: number;
+  type: 'BUY' | 'SELL' | 'STOP_LOSS' | 'TAKE_PROFIT';
+  price: number;
+  label: string;
+}
+
+export interface EquityPoint {
+  time: number;
+  equity: number;
+  drawdownPct: number;
+  benchmarkEquity: number;
+}
+
+export interface BacktestMetrics {
+  totalReturnPct: number;
+  annualizedReturnPct: number;
+  buyAndHoldReturnPct: number;
+  maxDrawdownPct: number;
+  sharpeRatio: number;
+  winRatePct: number;
+  profitFactor: number;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  avgHoldBars: number;
+  totalCommissionUsdt: number;
+  finalEquity: number;
+}
+
+export interface BacktestResult {
+  metrics: BacktestMetrics;
+  trades: BacktestTrade[];
+  equityCurve: EquityPoint[];
+  markers: SignalMarker[];
+  fastMa: (number | null)[];
+  slowMa: (number | null)[];
+  ictAnalysis?: IctAnalysisResult;
+}
+
+export type FactorId = 'MOM_20' | 'MR_Z20' | 'VOL_ADJ_TREND' | 'VP_DIVERGENCE';
+
+export interface FactorSeriesPoint {
+  time: number;
+  zScore: number;
+  forwardReturnPct: number | null;
+}
+
+export interface FactorEvaluation {
+  id: FactorId;
+  name: string;
+  category: '趋势动量' | '均值回归' | '波动率调整' | '量价微结构';
+  formula: string;
+  description: string;
+  ic: number;
+  rankIc: number;
+  icir: number;
+  longShortSpreadPct: number;
+  currentZScore: number;
+  signalBias: '看多' | '中性' | '看空';
+  series: FactorSeriesPoint[];
+}
+
+export type OrderSide = 'BUY' | 'SELL';
+export type OrderType = 'MARKET' | 'LIMIT';
+export type OrderStatus = 'FILLED' | 'OPEN' | 'REJECTED' | 'CANCELED';
+export type ExecutionMode = 'PAPER' | 'LIVE';
+export type OrderExecutionChannel = 'PAPER_SIM' | 'TESTNET_API' | 'LIVE_API';
+
+export interface OrderRequest {
+  symbol: SymbolId;
+  exchange: ExchangeId;
+  side: OrderSide;
+  type: OrderType;
+  quantity: number;
+  price: number;
+  source: 'MANUAL' | 'AUTO_MA_STRATEGY' | 'KILL_SWITCH';
+  executionMode?: ExecutionMode;
+  marketType?: MarketType;
+  futuresAction?: FuturesOrderAction;
+  leverage?: number;
+  reduceOnly?: boolean;
+  marginMode?: FuturesMarginMode;
+  takeProfitPrice?: number;
+  stopLossPrice?: number;
+  referenceMarketPrice?: number;
+}
+
+export interface ChartQuickOrderIntent {
+  action: 'LIMIT_BUY_LONG' | 'LIMIT_SELL_SHORT' | 'SET_TAKE_PROFIT' | 'SET_STOP_LOSS' | 'PREFILL_LIMIT';
+  price: number;
+}
+
+export interface OrderRecord extends OrderRequest {
+  id: string;
+  timestamp: number;
+  notionalUsdt: number;
+  feeUsdt: number;
+  status: OrderStatus;
+  rejectReason?: string;
+  nativeSymbol?: string;
+  exchangeOrderId?: string;
+  clientOrderId?: string;
+  executionChannel?: OrderExecutionChannel;
+  venueMessage?: string;
+  takeProfitOrderId?: string;
+  stopLossOrderId?: string;
+}
+
+export interface VenueReadinessItem {
+  id: ExchangeId;
+  configured: boolean;
+  directApiSupported: boolean;
+  environment: 'SIMULATED' | 'TESTNET' | 'MAINNET' | 'LOCAL_BRIDGE';
+  requiredEnvVars: string[];
+  missingEnvVars: string[];
+  endpointHost: string;
+}
+
+export interface ExecutionStatusPayload {
+  liveTradingArmed: boolean;
+  serverMaxLiveNotionalUsd: number;
+  venues: Record<ExchangeId, VenueReadinessItem>;
+}
+
+export interface VenueBalanceItem {
+  asset: string;
+  free: number;
+  locked: number;
+  unitPriceUsd?: number;
+  usdValue?: number;
+  isEarn?: boolean;
+  avgCostUsd?: number | null;
+  breakevenCostUsd?: number | null;
+  unrealizedPnlUsd?: number | null;
+  unrealizedPnlPct?: number | null;
+  realizedPnlUsd?: number | null;
+  tradeCount?: number;
+  tradeCoveredQty?: number | null;
+  hasUntrackedQtyGap?: boolean;
+  costSource?: 'EXCHANGE_TRADES' | 'MANUAL' | 'UNAVAILABLE';
+}
+
+export interface VenuePositionItem {
+  symbol: string;
+  quantity: number;
+  avgEntryPrice: number;
+  side?: 'LONG' | 'SHORT';
+  marketType?: MarketType;
+  leverage?: number;
+  liquidationPrice?: number;
+  marketValue?: number;
+  unrealizedPnl?: number;
+  unrealizedPnlPct?: number;
+  costSource?: 'EXCHANGE_TRADES' | 'MANUAL' | 'UNAVAILABLE';
+}
+
+export type PositionTradeAction = 'OPEN' | 'ADD' | 'REDUCE' | 'CLOSE';
+
+export interface PositionTradeFill {
+  id: string;
+  symbol: SymbolId;
+  nativeSymbol?: string;
+  venueId: ExchangeId;
+  side: OrderSide;
+  action: PositionTradeAction;
+  price: number;
+  quantity: number;
+  quoteQty: number;
+  fee: number;
+  feeAsset?: string;
+  timestamp: number;
+  source: 'LIVE_EXCHANGE' | 'PAPER_SIM';
+  isMaker?: boolean;
+  runningQtyAfter?: number;
+  avgCostAfter?: number | null;
+  realizedPnlUsd?: number;
+}
+
+export interface AnchoredTradeFill extends PositionTradeFill {
+  inChartWindow: boolean;
+  anchoredCandleTime: number | null;
+  anchoredCandleIndex: number | null;
+}
+
+export interface SymbolTradeHistoryPayload {
+  ok: boolean;
+  venueId: ExchangeId;
+  symbol: SymbolId;
+  nativeSymbol?: string;
+  fills: PositionTradeFill[];
+  avgCostPrice: number | null;
+  breakevenCostPrice?: number | null;
+  netPositionQty: number;
+  totalBuyQty: number;
+  totalSellQty: number;
+  buyCount: number;
+  sellCount: number;
+  realizedPnlUsd: number;
+  convertFillCount?: number;
+  costSource: 'EXCHANGE_TRADES' | 'UNAVAILABLE';
+  message?: string;
+}
+
+export interface VenueDiagnosticCheck {
+  item: string;
+  status: 'PASS' | 'WARN' | 'FAIL';
+  detail: string;
+}
+
+export interface VenueConnectivityResult {
+  venueId: ExchangeId;
+  ok: boolean;
+  latencyMs: number;
+  environment: VenueReadinessItem['environment'];
+  message: string;
+  accountStatus?: string;
+  balances?: VenueBalanceItem[];
+  missingEnvVars?: string[];
+  diagnostics?: VenueDiagnosticCheck[];
+}
+
+export interface LiveAccountSnapshot {
+  venueId: ExchangeId;
+  ok: boolean;
+  environment: VenueReadinessItem['environment'];
+  timestamp: number;
+  totalEquityUsd?: number;
+  availableCashUsd?: number;
+  earnUsd?: number;
+  balances: VenueBalanceItem[];
+  positions: VenuePositionItem[];
+  message: string;
+  missingEnvVars?: string[];
+}
+
+export interface OrderExecuteResponse {
+  approved: boolean;
+  executed: boolean;
+  executionChannel: OrderExecutionChannel;
+  clientOrderId: string;
+  exchangeOrderId?: string;
+  nativeSymbol: string;
+  normalizedQty: number;
+  filledPrice: number;
+  fee: number;
+  status: OrderStatus;
+  message: string;
+  marketType?: MarketType;
+  futuresAction?: FuturesOrderAction;
+  leverage?: number;
+  takeProfitPrice?: number;
+  stopLossPrice?: number;
+  takeProfitOrderId?: string;
+  stopLossOrderId?: string;
+  tpSlWarning?: string;
+  rejectCode?: string;
+  missingEnvVars?: string[];
+}
+
+export interface PositionRecord {
+  symbol: SymbolId;
+  exchange: ExchangeId;
+  side: 'LONG' | 'SHORT';
+  marketType?: MarketType;
+  leverage?: number;
+  quantity: number;
+  avgEntryPrice: number;
+  stopLossPrice: number;
+  takeProfitPrice: number;
+  openedAt: number;
+}
+
+export interface RiskConfig {
+  maxPositionPct: number;
+  maxOrderNotionalUsdt: number;
+  maxDailyDrawdownPct: number;
+  maxOpenPositions: number;
+  defaultStopLossPct: number;
+  defaultTakeProfitPct: number;
+}
+
+export interface RiskCheckResult {
+  approved: boolean;
+  code:
+    | 'APPROVED'
+    | 'CIRCUIT_BREAKER_ACTIVE'
+    | 'INVALID_ORDER_PARAMS'
+    | 'MAX_ORDER_NOTIONAL_EXCEEDED'
+    | 'MAX_POSITION_PCT_EXCEEDED'
+    | 'MAX_OPEN_POSITIONS_EXCEEDED'
+    | 'MAX_DAILY_DRAWDOWN_BREACHED'
+    | 'INSUFFICIENT_POSITION_TO_SELL';
+  reason: string;
+  projectedExposurePct: number;
+}
+
+export interface RiskAuditEvent {
+  id: string;
+  timestamp: number;
+  severity: 'INFO' | 'WARN' | 'BLOCK';
+  rule: string;
+  symbol: SymbolId | 'SYSTEM';
+  detail: string;
+}
+
+export type VenueCategory = 'SIMULATED' | 'CRYPTO_EXCHANGE' | 'GLOBAL_BROKER' | 'CN_BROKER_FUTURES';
+
+export interface ExchangeAdapterInfo {
+  id: ExchangeId;
+  name: string;
+  category: VenueCategory;
+  protocol: string;
+  adapterDriver: string;
+  mode: 'SIMULATED' | 'LIVE_CONFIGURED' | 'ENV_UNCONFIGURED';
+  envKeyName: string;
+  makerFeeBps: number;
+  takerFeeBps: number;
+  stampDutySellBps: number;
+  lotSizeRule: string;
+  settlementRule: 'T+0' | 'T+1';
+  tradingSession: string;
+  rateLimitPerMin: number;
+  supportedAssetClasses: AssetClass[];
+  supportedMarkets: string[];
+  wsEndpoint: string;
+  restEndpoint: string;
+  abstractionNotes: string;
+}
+
+export interface NormalizedVenueOrder {
+  venueId: ExchangeId;
+  venueName: string;
+  protocol: string;
+  canonicalSymbol: SymbolId;
+  nativeSymbol: string;
+  marketType: MarketType;
+  futuresAction?: FuturesOrderAction;
+  leverage: number;
+  reduceOnly: boolean;
+  estimatedMargin: number;
+  requestedQty: number;
+  normalizedQty: number;
+  lotSizeApplied: number;
+  contractMultiplier: number;
+  orderOffset: 'OPEN' | 'CLOSE' | 'CLOSE_TODAY' | 'NET';
+  settlementRule: 'T+0' | 'T+1';
+  estimatedCommission: number;
+  estimatedStampDuty: number;
+  totalEstimatedCost: number;
+  currency: 'USDT' | 'USD' | 'HKD' | 'CNY';
+  adjustments: string[];
+  nativePayload: Record<string, string | number | boolean>;
+}
+
+export type SentimentPolarity = 'BULLISH' | 'NEUTRAL' | 'BEARISH';
+export type SentimentImpactLevel = 'HIGH' | 'MEDIUM' | 'LOW';
+export type SentimentEventType = 'NEWS' | 'ANALYSIS' | 'SUBSCRIBER_NOTE';
+
+export type SentimentProviderId =
+  | 'seeking_alpha_rss'
+  | 'finnhub'
+  | 'alpha_vantage'
+  | 'cryptopanic'
+  | 'newsapi'
+  | 'benzinga'
+  | 'custom_rss';
+
+export type SentimentProviderCategory = 'RESEARCH_RSS' | 'MARKET_NEWS_API' | 'CRYPTO_SENTIMENT' | 'CUSTOM_FEED';
+
+export interface SentimentProviderInfo {
+  id: SentimentProviderId;
+  name: string;
+  shortLabel: string;
+  category: SentimentProviderCategory;
+  protocol: string;
+  endpointHost: string;
+  requiresKey: boolean;
+  requiredEnvVars: string[];
+  missingEnvVars: string[];
+  configured: boolean;
+  supportedAssetClasses: AssetClass[];
+  nativeSentimentScore: boolean;
+  description: string;
+  abstractionNotes: string;
+}
+
+export interface SentimentProviderTestResult {
+  providerId: SentimentProviderId;
+  ok: boolean;
+  latencyMs: number;
+  sampleCount: number;
+  sampleHeadlines: string[];
+  message: string;
+  missingEnvVars?: string[];
+}
+
+export interface SentimentAiAnalysis {
+  polarity: SentimentPolarity;
+  score: number;
+  impactLevel: SentimentImpactLevel;
+  chineseHeadline: string;
+  eventSummary: string;
+  priceReactionAnalysis: string;
+  tradingThesis: string;
+  keyRisks: string[];
+  analyzedAt: number;
+  model: string;
+}
+
+export interface SentimentEvent {
+  id: string;
+  symbol: SymbolId;
+  saTicker: string;
+  providerId?: SentimentProviderId;
+  providerName?: string;
+  source:
+    | 'SEEKING_ALPHA_RSS'
+    | 'SEEKING_ALPHA_SUBSCRIBER'
+    | 'FINNHUB_API'
+    | 'ALPHA_VANTAGE_API'
+    | 'CRYPTOPANIC_API'
+    | 'NEWSAPI'
+    | 'BENZINGA_API'
+    | 'CUSTOM_RSS';
+  eventType: SentimentEventType;
+  title: string;
+  summary?: string;
+  author: string;
+  link?: string;
+  publishedAt: number;
+  relatedTickers: string[];
+  baselinePolarity: SentimentPolarity;
+  baselineScore: number;
+  baselineImpact: SentimentImpactLevel;
+  quantRating?: string;
+  aiAnalysis?: SentimentAiAnalysis;
+}
+
+export interface UnifiedSentimentFeedPayload {
+  symbol: SymbolId;
+  saTicker: string;
+  saLabel: string;
+  isProxy: boolean;
+  sourceMode: 'live-multi-source' | 'live-seeking-alpha' | 'unavailable';
+  activeProviders: {
+    id: SentimentProviderId;
+    name: string;
+    shortLabel: string;
+    count: number;
+    ok: boolean;
+    error?: string;
+  }[];
+  fetchedAt: number;
+  events: SentimentEvent[];
+  message?: string;
+}
+
+export interface AnchoredSentimentEvent extends SentimentEvent {
+  inChartWindow: boolean;
+  anchoredCandleTime: number | null;
+  anchoredCandleIndex: number | null;
+  eventBarPrice: number | null;
+  post1BarReturnPct: number | null;
+  post4BarReturnPct: number | null;
+  postToNowReturnPct: number | null;
+  volumeSpikeRatio: number | null;
+}
+
+export type ChartIndicatorId =
+  | 'strategy_ma'
+  | 'ema_50'
+  | 'ema_200'
+  | 'sma_20'
+  | 'bollinger'
+  | 'vwap'
+  | 'ict_structure'
+  | 'strategy_alerts'
+  | 'sentiment_layer'
+  | 'position_trades'
+  | 'volume'
+  | 'rsi_14'
+  | 'macd_12_26_9';
+
+export interface ChartSelectedRegion {
+  startTime: number;
+  endTime: number;
+  startIndex: number;
+  endIndex: number;
+  barCount: number;
+  openPrice: number;
+  closePrice: number;
+  highPrice: number;
+  lowPrice: number;
+  priceChangePct: number;
+  rangePct: number;
+  avgVolume: number;
+  structureNotes: string[];
+}
+
+export type ChartAiModelPreset =
+  | 'gemini-3.5-flash-lite'
+  | 'gemini-4-hydrogen-fast'
+  | 'gemini-4-hydrogen-deep';
+
+export interface StrategyStudyAlert {
+  id: string;
+  symbol: SymbolId;
+  timeframe: Timeframe;
+  timestamp: number;
+  direction: 'LONG_BIAS' | 'SHORT_BIAS' | 'WAIT';
+  title: string;
+  confluenceScore: number;
+  currentPrice: number;
+  reasons: string[];
+  studySetup: {
+    referenceEntry: number;
+    invalidationStop: number;
+    targetLevel: number;
+    riskRewardRatio: number;
+  };
+  lessonTip: string;
+  strategyLabel: string;
+}
+
+export type RadarSignalKind =
+  | 'REDUCE_RISK'
+  | 'ADD_ZONE_READY'
+  | 'SHORT_OPPORTUNITY'
+  | 'LONG_OPPORTUNITY'
+  | 'ANOMALY_MOVE';
+
+export type RadarSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM';
+
+export interface RadarHoldingInput {
+  symbol: SymbolId;
+  quantity: number;
+  avgCostPrice: number | null;
+  marketValueUsd?: number;
+  source?: 'LIVE' | 'PAPER';
+}
+
+export interface AddPositionTier {
+  tier: 1 | 2;
+  label: string;
+  price: number;
+  distancePct: number;
+  suggestedAddRatioPct: number;
+  projectedAvgCost: number | null;
+  basis: string;
+  triggerCondition: string;
+}
+
+export interface AddPositionPlan {
+  symbol: SymbolId;
+  symbolName: string;
+  currentPrice: number;
+  precision: number;
+  currency: 'USDT' | 'USD' | 'HKD' | 'CNY';
+  avgCostPrice: number | null;
+  holdingQty: number;
+  unrealizedPnlPct: number | null;
+  rsi14: number | null;
+  ictZone: 'PREMIUM' | 'DISCOUNT' | 'EQUILIBRIUM' | 'UNKNOWN';
+  statusSummary: string;
+  tiers: AddPositionTier[];
+  invalidationPrice: number;
+  invalidationReason: string;
+}
+
+export interface RadarRotationCandidate {
+  id: string;
+  targetSymbol: SymbolId;
+  targetName: string;
+  direction: 'SHORT' | 'LONG';
+  convictionScore: number;
+  currentPrice: number;
+  precision: number;
+  currency: 'USDT' | 'USD' | 'HKD' | 'CNY';
+  entryPrice: number;
+  stopLossPrice: number;
+  targetPrice: number;
+  riskRewardRatio: number;
+  changePct: number;
+  suggestedCapitalUsd: number;
+  suggestedQty: number;
+  headline: string;
+  reasons: string[];
+  venueNote: string;
+  entryMode?: 'DIRECT' | 'PULLBACK_LIMIT';
+  entryBasis?: string;
+  stopBasis?: string;
+  premiumPct?: number;
+}
+
+export interface RadarSignalItem {
+  id: string;
+  symbol: SymbolId;
+  symbolName: string;
+  timeframe: Timeframe;
+  kind: RadarSignalKind;
+  severity: RadarSeverity;
+  score: number;
+  timestamp: number;
+  currentPrice: number;
+  precision: number;
+  currency: 'USDT' | 'USD' | 'HKD' | 'CNY';
+  change24hPct: number;
+  recentMovePct: number;
+  volumeSpikeRatio: number;
+  rsi14: number | null;
+  headline: string;
+  summary: string;
+  reasons: string[];
+  actionLabel: string;
+  holdingContext?: {
+    quantity: number;
+    avgCostPrice: number | null;
+    unrealizedPnlPct: number | null;
+    suggestedTrimPct?: number;
+    suggestedTrimQty?: number;
+    releasedCapitalUsd?: number;
+    recoveryLevel?: number;
+  };
+  tradeSetup?: {
+    direction: 'BUY' | 'SELL';
+    entryPrice: number;
+    stopLossPrice: number;
+    targetPrice: number;
+    riskRewardRatio: number;
+    entryMode?: 'DIRECT' | 'PULLBACK_LIMIT';
+    entryBasis?: string;
+    stopBasis?: string;
+    premiumPct?: number;
+  };
+  addPlan?: AddPositionPlan;
+  rotationCandidates?: RadarRotationCandidate[];
+}
+
+export interface RadarThresholds {
+  dropAlertPct: number;
+  costDrawdownAlertPct: number;
+  volumeSpikeMin: number;
+}
+
+export interface RadarScanResult {
+  scannedAt: number;
+  timeframe: Timeframe;
+  scannedSymbols: SymbolId[];
+  signals: RadarSignalItem[];
+  addPlans: AddPositionPlan[];
+  rotationShortCandidates: RadarRotationCandidate[];
+  rotationLongCandidates: RadarRotationCandidate[];
+  summaryText: string;
+}
+
+export interface RadarTicketPrefill {
+  id: string;
+  symbol: SymbolId;
+  timeframe?: Timeframe;
+  side: OrderSide;
+  orderType: OrderType;
+  limitPrice: number;
+  quantity?: number;
+  marketType?: MarketType;
+  futuresAction?: FuturesOrderAction;
+  leverage?: number;
+  stopLossPrice?: number;
+  takeProfitPrice?: number;
+  badge: string;
+  reason: string;
+  pinLevel?: ChartAiPriceLevel;
+}
+
+

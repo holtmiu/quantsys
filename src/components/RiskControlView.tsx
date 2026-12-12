@@ -130,7 +130,7 @@ export function RiskControlView({
           <div className="p-4">
             <div className="text-xs text-slate-400">并发持仓标的</div>
             <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
-              {positions.length} / {riskConfig.maxOpenPositions}
+              {positions.length} / {riskConfig.maxOpenPositions > 0 ? riskConfig.maxOpenPositions : '不限'}
             </div>
             <div className="text-[11px] text-slate-500 mt-1">单标的上限 {riskConfig.maxPositionPct}%</div>
           </div>
@@ -227,17 +227,18 @@ export function RiskControlView({
               <div className="grid grid-cols-3 gap-2.5">
                 <div className="space-y-1">
                   <label htmlFor="risk-max-open" className="block text-xs text-slate-400">
-                    最大持仓数
+                    最大持仓数 (0=不限)
                   </label>
                   <input
                     id="risk-max-open"
                     type="number"
-                    min={1}
-                    max={20}
+                    min={0}
+                    max={100}
                     value={draft.maxOpenPositions}
-                    onChange={(e) =>
-                      setDraft((d) => ({ ...d, maxOpenPositions: Number(e.target.value) }))
-                    }
+                    onChange={(e) => {
+                      setDraft((d) => ({ ...d, maxOpenPositions: Math.max(0, Number(e.target.value) || 0) }));
+                      setNotice(null);
+                    }}
                     className="w-full px-2.5 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-xs font-mono tabular-nums text-white"
                   />
                 </div>

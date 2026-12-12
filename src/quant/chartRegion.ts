@@ -87,6 +87,15 @@ export const CHART_INDICATOR_CATALOG: ChartIndicatorMeta[] = [
     isOverlay: true,
   },
   {
+    id: 'vpvr',
+    name: '筹码分布图 VPVR (POC / 70% 价值区)',
+    shortLabel: '筹码 VPVR',
+    category: 'STRUCTURE',
+    color: '#F59E0B',
+    description: '实时计算可视区间的水平成交量筹码分布，标出最大成交量控制点 (POC) 与 70% 价值区间 (VAH/VAL)。',
+    isOverlay: true,
+  },
+  {
     id: 'ict_structure',
     name: 'ICT 智能资金结构图层',
     shortLabel: 'ICT 结构',
@@ -153,9 +162,8 @@ export const CHART_INDICATOR_CATALOG: ChartIndicatorMeta[] = [
 
 export const DEFAULT_CHART_INDICATORS: ChartIndicatorId[] = [
   'strategy_ma',
+  'vpvr',
   'ict_structure',
-  'strategy_alerts',
-  'sentiment_layer',
   'position_trades',
   'volume',
 ];

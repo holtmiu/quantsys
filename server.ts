@@ -22,6 +22,7 @@ import {
   executeUnifiedOrder,
   executeVenueWalletTransfer,
   fetchLiveAccountSnapshot,
+  fetchUnifiedVenuePnlLedger,
   fetchVenueSymbolTrades,
   fetchVenueTransferHistory,
   testVenueConnectivity,
@@ -74,6 +75,7 @@ const VALID_CHART_INDICATORS = new Set<ChartIndicatorId>([
   'sma_20',
   'bollinger',
   'vwap',
+  'vpvr',
   'ict_structure',
   'strategy_alerts',
   'sentiment_layer',
@@ -151,6 +153,34 @@ async function startServer() {
     }
     const history = await fetchVenueTransferHistory(venueId, process.env);
     res.json(history);
+  });
+
+  app.get('/api/venues/:id/pnl-ledger', async (req, res) => {
+    const venueId = String(req.params.id ?? '') as ExchangeId;
+    if (!VALID_EXCHANGES.has(venueId)) {
+      res.status(400).json({ ok: false, message: '不支持的交易通道标识。' });
+      return;
+    }
+    const rawDays = Number(req.query.days ?? 90);
+    const lookbackDays = Number.isFinite(rawDays)
+      ? Math.max(7, Math.min(365, Math.floor(rawDays)))
+      : 90;
+    const rawSymbols = typeof req.query.symbols === 'string' ? req.query.symbols : '';
+    const extraSymbols = rawSymbols
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => s.length > 0 && isValidCanonicalSymbol(s))
+      .slice(0, 20);
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    const payload = await fetchUnifiedVenuePnlLedger({
+      venueId,
+      lookbackDays,
+      extraSymbols,
+      bypassCache,
+      env: process.env,
+    });
+    res.json(payload);
   });
 
   app.post('/api/venues/:id/transfer', async (req, res) => {

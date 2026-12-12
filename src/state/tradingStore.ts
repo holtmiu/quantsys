@@ -28,6 +28,7 @@ export interface PersistedTradingState {
   autoTradingEnabled: boolean;
   circuitBreakerTripped: boolean;
   seedAnchored?: boolean;
+  maxOpenPositionsMigratedV1?: boolean;
 }
 
 const STORAGE_KEY = 'quantdesk_terminal_state_v3';
@@ -179,6 +180,7 @@ export function createSeedTradingState(): PersistedTradingState {
     ],
     autoTradingEnabled: true,
     circuitBreakerTripped: false,
+    maxOpenPositionsMigratedV1: true,
   };
 }
 
@@ -189,6 +191,13 @@ export function loadTradingState(): PersistedTradingState {
     if (!raw) return createSeedTradingState();
     const parsed = JSON.parse(raw) as Partial<PersistedTradingState>;
     const seed = createSeedTradingState();
+    const mergedRiskConfig: RiskConfig = {
+      ...seed.riskConfig,
+      ...(parsed.riskConfig ?? {}),
+    };
+    if (!parsed.maxOpenPositionsMigratedV1 && mergedRiskConfig.maxOpenPositions === 4) {
+      mergedRiskConfig.maxOpenPositions = 0;
+    }
     return {
       ...seed,
       ...parsed,
@@ -197,7 +206,8 @@ export function loadTradingState(): PersistedTradingState {
           ? parsed.futuresCashUsdt
           : seed.futuresCashUsdt,
       strategyConfig: { ...seed.strategyConfig, ...(parsed.strategyConfig ?? {}) },
-      riskConfig: { ...seed.riskConfig, ...(parsed.riskConfig ?? {}) },
+      riskConfig: mergedRiskConfig,
+      maxOpenPositionsMigratedV1: true,
       positions: Array.isArray(parsed.positions) ? parsed.positions : seed.positions,
       orders: Array.isArray(parsed.orders) ? parsed.orders : seed.orders,
       transferHistory: Array.isArray(parsed.transferHistory) ? parsed.transferHistory : seed.transferHistory,

@@ -65,3 +65,64 @@ test('isEarnAssetBalance catches LD-prefixed assets even when isEarn flag is omi
     true
   );
 });
+
+test('partitionLiveAccountHoldings deduplicates Binance spot positions mirrored in snapshot.positions while keeping broker equities', () => {
+  const binanceSnapshot: LiveAccountSnapshot = {
+    ok: true,
+    venueId: 'binance',
+    environment: 'MAINNET',
+    timestamp: 1_700_000_000,
+    totalEquityUsd: 4252.57,
+    availableCashUsd: 0,
+    earnUsd: 236.19,
+    futuresAccountMode: 'PORTFOLIO_MARGIN',
+    futuresAvailableUsd: 3529.41,
+    message: 'synced',
+    balances: [
+      { asset: 'GOOGLB', free: 1.7944, locked: 0, usdValue: 486.64, unitPriceUsd: 271.2, category: 'SPOT' },
+      { asset: 'SOXLB', free: 0.000143, locked: 0, usdValue: 0.0049, unitPriceUsd: 34.06, category: 'SPOT' },
+      { asset: 'LDUSDT', free: 236.19, locked: 0, usdValue: 236.19, unitPriceUsd: 1, isEarn: true, category: 'EARN' },
+    ],
+    positions: [
+      {
+        symbol: 'GOOGLB/USDT',
+        side: 'LONG',
+        quantity: 1.7944,
+        avgEntryPrice: 271.2,
+        marketValue: 486.64,
+        unrealizedPnl: 0,
+      },
+    ],
+  };
+
+  const part = partitionLiveAccountHoldings(binanceSnapshot);
+  assert.equal(part.spotAndStockPositions.length, 1);
+  assert.equal(part.brokerEquityPositions.length, 0);
+  assert.equal(part.futuresPositions.length, 0);
+  assert.equal(part.totalTradingPositionCount, 1);
+
+  const ibkrSnapshot: LiveAccountSnapshot = {
+    ok: true,
+    venueId: 'ibkr',
+    environment: 'LOCAL_BRIDGE',
+    timestamp: 1_700_000_000,
+    totalEquityUsd: 25000,
+    availableCashUsd: 10000,
+    message: 'synced',
+    balances: [{ asset: 'USD', free: 10000, locked: 0, usdValue: 10000, category: 'CASH' }],
+    positions: [
+      {
+        symbol: 'NVDA.US',
+        side: 'LONG',
+        quantity: 100,
+        avgEntryPrice: 130,
+        marketValue: 15000,
+        unrealizedPnl: 2000,
+      },
+    ],
+  };
+  const ibkrPart = partitionLiveAccountHoldings(ibkrSnapshot);
+  assert.equal(ibkrPart.brokerEquityPositions.length, 1);
+  assert.equal(ibkrPart.totalTradingPositionCount, 1);
+});
+

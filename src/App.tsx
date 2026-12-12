@@ -15,6 +15,8 @@ import { StrategyBacktestView } from './components/StrategyBacktestView';
 import { ExchangeGatewayView } from './components/ExchangeGatewayView';
 import { RiskControlView } from './components/RiskControlView';
 import { ArchitectureView } from './components/ArchitectureView';
+import { ThemeSwitcher } from './components/ui/theme-switcher';
+import { useLiveVenueAccount } from './hooks/useLiveVenueAccount';
 import { runMaTrendBacktest } from './quant/backtest';
 import { applyPaperWalletTransfer } from './quant/walletTransfer';
 import {
@@ -57,7 +59,6 @@ import type {
   ExchangeId,
   ExecutionMode,
   ExecutionStatusPayload,
-  LiveAccountSnapshot,
   MarketDataSource,
   MarketSearchHit,
   MarketTicker,
@@ -73,7 +74,6 @@ import type {
   SentimentProviderInfo,
   StrategyStudyAlert,
   SymbolId,
-  SymbolTradeHistoryPayload,
   UnifiedSentimentFeedPayload,
   WalletTransferDirection,
   WalletTransferRecord,
@@ -83,7 +83,7 @@ import type {
 const SA_CUSTOM_NOTES_STORAGE_KEY = 'quantdesk_sa_custom_events_v1';
 const SENTIMENT_PROVIDERS_STORAGE_KEY = 'quantdesk_enabled_sentiment_providers_v1';
 const CUSTOM_SYMBOLS_STORAGE_KEY = 'quantdesk_custom_symbols_v1';
-const CHART_INDICATORS_STORAGE_KEY = 'quantdesk_chart_indicators_v2';
+const CHART_INDICATORS_STORAGE_KEY = 'quantdesk_chart_indicators_v3';
 const AI_MODEL_PRESET_STORAGE_KEY = 'quantdesk_ai_model_preset_v1';
 const STUDY_ALERTS_STORAGE_KEY = 'quantdesk_study_alerts_v1';
 const MANUAL_COST_STORAGE_KEY = 'quantdesk_manual_cost_basis_v1';
@@ -271,16 +271,37 @@ export default function App() {
   const [adapters, setAdapters] = useState<ExchangeAdapterInfo[]>(FALLBACK_ADAPTERS);
   const [executionStatus, setExecutionStatus] = useState<ExecutionStatusPayload | null>(null);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('PAPER');
-  const [liveAccountSnapshot, setLiveAccountSnapshot] = useState<LiveAccountSnapshot | null>(null);
-  const [syncingLiveAccount, setSyncingLiveAccount] = useState(false);
-  const [liveTransferHistory, setLiveTransferHistory] = useState<WalletTransferRecord[]>([]);
-  const [loadingTransferHistory, setLoadingTransferHistory] = useState(false);
+  const {
+    liveAccountSnapshot,
+    setLiveAccountSnapshot,
+    syncingLiveAccount,
+    liveTransferHistory,
+    setLiveTransferHistory,
+    loadingTransferHistory,
+    livePnlLedger,
+    loadingPnlLedger,
+    pnlLookbackDays,
+    setPnlLookbackDays,
+    liveTradeHistory,
+    loadingLiveTrades,
+    syncLiveAccount,
+    fetchLiveTradesForSymbol,
+    fetchLiveTransferHistory,
+    fetchLivePnlLedger,
+  } = useLiveVenueAccount({
+    executionStatus,
+    activeExchange: state.activeExchange,
+    activeSymbol: state.activeSymbol,
+    activeTab,
+    customSymbols,
+  });
   const [accountPresetDirection, setAccountPresetDirection] = useState<WalletTransferDirection | null>(
     null
   );
+  const [accountInitialSection, setAccountInitialSection] = useState<'pnl' | 'wallet' | 'settings'>(
+    'pnl'
+  );
   const [backtestKlineLimit, setBacktestKlineLimit] = useState<number | null>(null);
-  const [liveTradeHistory, setLiveTradeHistory] = useState<SymbolTradeHistoryPayload | null>(null);
-  const [loadingLiveTrades, setLoadingLiveTrades] = useState(false);
   const [manualCostOverrides, setManualCostOverrides] = useState<Record<string, number>>(() =>
     loadManualCostOverrides()
   );
@@ -299,7 +320,6 @@ export default function App() {
       return {};
     }
   });
-  const autoSyncedVenueRef = useRef<string | null>(null);
   const [tickers, setTickers] = useState<Record<SymbolId, MarketTicker>>(() =>
     buildInitialTickers([...SYMBOLS, ...loadCustomSymbols()])
   );
@@ -485,95 +505,6 @@ export default function App() {
     setState((prev) => ({ ...prev, activeSymbol: registered.symbol }));
   }, []);
 
-  const syncLiveAccount = useCallback(
-    async (explicitVenueId?: ExchangeId) => {
-      const configuredVenues = executionStatus?.venues;
-      let targetVenue: ExchangeId | null = explicitVenueId ?? null;
-      if (!targetVenue && configuredVenues) {
-        if (state.activeExchange !== 'paper' && configuredVenues[state.activeExchange]?.configured) {
-          targetVenue = state.activeExchange;
-        } else {
-          const priority: ExchangeId[] = ['binance', 'okx', 'bybit', 'alpaca', 'ibkr', 'futu', 'qmt', 'ctp'];
-          targetVenue = priority.find((id) => configuredVenues[id]?.configured) ?? null;
-        }
-      }
-      if (!targetVenue || targetVenue === 'paper') return;
-
-      setSyncingLiveAccount(true);
-      try {
-        const res = await fetch(`/api/venues/${encodeURIComponent(targetVenue)}/account`);
-        if (!res.ok) return;
-        const data = (await res.json()) as LiveAccountSnapshot;
-        setLiveAccountSnapshot(data);
-      } catch {
-        // Keep previous snapshot on transient network errors
-      } finally {
-        setSyncingLiveAccount(false);
-      }
-    },
-    [executionStatus, state.activeExchange]
-  );
-
-  const fetchLiveTradesForSymbol = useCallback(
-    async (venueId: ExchangeId, symbol: SymbolId) => {
-      if (!venueId || venueId === 'paper') {
-        setLiveTradeHistory(null);
-        return;
-      }
-      setLoadingLiveTrades(true);
-      try {
-        const res = await fetch(
-          `/api/venues/${encodeURIComponent(venueId)}/trades?symbol=${encodeURIComponent(symbol)}&limit=250`
-        );
-        if (!res.ok) return;
-        const payload = (await res.json()) as SymbolTradeHistoryPayload;
-        setLiveTradeHistory(payload);
-      } catch {
-        // Preserve previous state on transient network failure
-      } finally {
-        setLoadingLiveTrades(false);
-      }
-    },
-    []
-  );
-
-  useEffect(() => {
-    if (!executionStatus?.venues) return;
-    const priority: ExchangeId[] = ['binance', 'okx', 'bybit', 'alpaca', 'ibkr', 'futu', 'qmt', 'ctp'];
-    const preferred: ExchangeId | undefined =
-      state.activeExchange !== 'paper' && executionStatus.venues[state.activeExchange]?.configured
-        ? state.activeExchange
-        : priority.find((id) => executionStatus.venues[id]?.configured);
-    if (!preferred) return;
-    if (autoSyncedVenueRef.current === preferred) return;
-    autoSyncedVenueRef.current = preferred;
-    void syncLiveAccount(preferred);
-  }, [executionStatus, state.activeExchange, syncLiveAccount]);
-
-  const fetchLiveTransferHistory = useCallback(
-    async (explicitVenueId?: ExchangeId) => {
-      const targetVenue =
-        explicitVenueId ??
-        liveAccountSnapshot?.venueId ??
-        (state.activeExchange !== 'paper' ? state.activeExchange : 'binance');
-      if (!targetVenue || targetVenue === 'paper') return;
-      setLoadingTransferHistory(true);
-      try {
-        const res = await fetch(`/api/venues/${encodeURIComponent(targetVenue)}/transfers?limit=30`);
-        if (!res.ok) return;
-        const payload = (await res.json()) as { ok?: boolean; records?: WalletTransferRecord[] };
-        if (payload?.ok && Array.isArray(payload.records)) {
-          setLiveTransferHistory(payload.records);
-        }
-      } catch {
-        // Keep previous history on transient errors
-      } finally {
-        setLoadingTransferHistory(false);
-      }
-    },
-    [liveAccountSnapshot?.venueId, state.activeExchange]
-  );
-
   const handleExecuteWalletTransfer = useCallback(
     async (params: {
       mode: ExecutionMode;
@@ -704,30 +635,6 @@ export default function App() {
     },
     [syncLiveAccount, fetchLiveTransferHistory]
   );
-
-  useEffect(() => {
-    if (!liveAccountSnapshot?.ok) {
-      setLiveTradeHistory(null);
-      return;
-    }
-    void fetchLiveTradesForSymbol(liveAccountSnapshot.venueId, state.activeSymbol);
-  }, [liveAccountSnapshot?.ok, liveAccountSnapshot?.venueId, liveAccountSnapshot?.timestamp, state.activeSymbol, fetchLiveTradesForSymbol]);
-
-  useEffect(() => {
-    if (activeTab !== 'account' || !liveAccountSnapshot?.ok) return;
-    void fetchLiveTransferHistory(liveAccountSnapshot.venueId);
-  }, [activeTab, liveAccountSnapshot?.ok, liveAccountSnapshot?.venueId, fetchLiveTransferHistory]);
-
-  // Silent periodic 20s live account balance & positions sync when tab is visible
-  useEffect(() => {
-    if (!liveAccountSnapshot?.ok) return;
-    const venueId = liveAccountSnapshot.venueId;
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void syncLiveAccount(venueId);
-    }, 20_000);
-    return () => window.clearInterval(timer);
-  }, [liveAccountSnapshot?.ok, liveAccountSnapshot?.venueId, syncLiveAccount]);
 
   const refreshExecutionStatus = useCallback(() => {
     fetch('/api/venues/execution-status')
@@ -2209,19 +2116,20 @@ export default function App() {
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? '实时盯盘';
 
   return (
-    <div className="min-h-screen bg-[#090A0D] text-[#F3F4F6] flex flex-col">
-      {/* Clean Three-Zone Top Bar */}
-      <header className="border-b border-[#1E222C] bg-[#0D0F14] shrink-0">
-        <div className="h-14 px-4 lg:px-6 flex items-center justify-between gap-8">
+    <div className="min-h-screen bg-[var(--qd-bg)] text-[var(--qd-text)] flex flex-col">
+      {/* Clean Three-Zone TradingView-Inspired Top Bar */}
+      <header className="border-b border-[var(--qd-border)] bg-[var(--qd-surface)] shrink-0">
+        <div className="h-13 px-4 lg:px-6 flex items-center justify-between gap-6">
           <a
             href="#terminal"
             onClick={(e) => {
               e.preventDefault();
               setActiveTab('terminal');
             }}
-            className="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+            className="text-base font-bold tracking-tight text-[var(--qd-text)] whitespace-nowrap shrink-0 flex items-center gap-2"
           >
-            QuantDesk 盯盘量化
+            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-[var(--qd-accent)]" aria-hidden="true" />
+            <span>QuantDesk</span>
           </a>
 
           <nav
@@ -2235,10 +2143,10 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  className={`py-3.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
-                      ? 'border-blue-500 text-white'
-                      : 'border-transparent text-neutral-400 hover:text-neutral-100'
+                      ? 'border-[var(--qd-accent)] text-[var(--qd-text)]'
+                      : 'border-transparent text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                   }`}
                 >
                   {item.label}
@@ -2247,12 +2155,14 @@ export default function App() {
             })}
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <ThemeSwitcher />
             {state.circuitBreakerTripped ? (
               <button
                 type="button"
+                data-solid-cta="true"
                 onClick={handleResetCircuitBreaker}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#0ECB81] hover:bg-[#10dc8c] text-xs font-semibold text-[#051810] transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 h-7 px-3 rounded-md bg-[var(--qd-up)] hover:opacity-90 text-xs font-semibold text-white transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>解除熔断</span>
@@ -2260,8 +2170,9 @@ export default function App() {
             ) : (
               <button
                 type="button"
+                data-solid-cta="true"
                 onClick={handleTriggerKillSwitch}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#F6465D] hover:bg-[#ff546b] text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 h-7 px-3 rounded-md bg-[var(--qd-down)] hover:opacity-90 text-xs font-semibold text-white transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <AlertOctagon className="h-3.5 w-3.5" />
                 <span>紧急熔断平仓</span>
@@ -2273,7 +2184,7 @@ export default function App() {
         {/* Clean Mobile Navigation Strip (< md only) */}
         <nav
           aria-label="移动端主导航"
-          className="md:hidden flex items-center gap-5 px-4 border-t border-[#181B23] overflow-x-auto no-scrollbar"
+          className="md:hidden flex items-center gap-5 px-4 border-t border-[var(--qd-border)] overflow-x-auto no-scrollbar"
         >
           {NAV_ITEMS.map((item) => {
             const active = activeTab === item.id;
@@ -2284,8 +2195,8 @@ export default function App() {
                 onClick={() => setActiveTab(item.id)}
                 className={`py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                   active
-                    ? 'border-blue-500 text-white'
-                    : 'border-transparent text-neutral-400 hover:text-neutral-100'
+                    ? 'border-[var(--qd-accent)] text-[var(--qd-text)]'
+                    : 'border-transparent text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                 }`}
               >
                 {item.label}
@@ -2384,6 +2295,12 @@ export default function App() {
             onUpdatePositionTpSl={handleUpdatePositionTpSl}
             onOpenAccount={(presetDir?: WalletTransferDirection) => {
               setAccountPresetDirection(presetDir ?? null);
+              setAccountInitialSection(presetDir ? 'wallet' : 'pnl');
+              setActiveTab('account');
+            }}
+            onOpenAccountSettings={() => {
+              setAccountPresetDirection(null);
+              setAccountInitialSection('settings');
               setActiveTab('account');
             }}
             onOpenGateway={() => {
@@ -2407,11 +2324,18 @@ export default function App() {
             paperFuturesCashUsdt={state.futuresCashUsdt}
             paperTotalEquityUsdt={totalEquityUsdt}
             paperPositions={state.positions}
+            paperOrders={state.orders}
             prices={priceMap}
             transferHistory={state.transferHistory ?? []}
             liveTransferHistory={liveTransferHistory}
             loadingTransferHistory={loadingTransferHistory}
+            livePnlLedger={livePnlLedger}
+            loadingPnlLedger={loadingPnlLedger}
+            pnlLookbackDays={pnlLookbackDays}
+            onChangePnlLookbackDays={setPnlLookbackDays}
+            onRefreshPnlLedger={fetchLivePnlLedger}
             presetDirection={accountPresetDirection}
+            initialSection={accountInitialSection}
             onSyncLiveAccount={syncLiveAccount}
             onRefreshTransferHistory={fetchLiveTransferHistory}
             onExecuteTransfer={handleExecuteWalletTransfer}
@@ -2423,6 +2347,10 @@ export default function App() {
               setGatewaySubTab('venues');
               setActiveTab('exchanges');
             }}
+            riskConfig={state.riskConfig}
+            onSaveRiskConfig={(cfg: RiskConfig) =>
+              setState((prev) => ({ ...prev, riskConfig: cfg }))
+            }
           />
         )}
 

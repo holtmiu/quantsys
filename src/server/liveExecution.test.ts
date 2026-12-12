@@ -1122,6 +1122,239 @@ test('executeVenueWalletTransfer enforces LIVE_TRADING_ENABLED gate, signs /sapi
   assert.match(denied.message, /允许万向划转/);
 });
 
+test('fetchLiveAccountSnapshot syncs Binance Portfolio Margin (PAPI) equity, balances, uniMMR, and UM positions', async () => {
+  const { fetchLiveAccountSnapshot } = await import('./liveExecution.ts');
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('/api/v3/account')) {
+      return new Response(
+        JSON.stringify({ canTrade: true, balances: [{ asset: 'USDT', free: '100.00', locked: '0' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/papi/v1/account')) {
+      return new Response(
+        JSON.stringify({
+          uniMMR: '18.42',
+          accountEquity: '3280.50',
+          actualEquity: '3250.00',
+          accountInitialMargin: '250.00',
+          totalAvailableBalance: '3000.00',
+          accountStatus: 'NORMAL',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/papi/v1/balance')) {
+      return new Response(
+        JSON.stringify([
+          {
+            asset: 'USDT',
+            totalWalletBalance: '3220.00',
+            umWalletBalance: '3220.00',
+            umUnrealizedPNL: '60.50',
+            crossMarginFree: '0',
+            crossMarginLocked: '0',
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/papi/v1/um/positionRisk')) {
+      return new Response(
+        JSON.stringify([
+          {
+            symbol: 'ETHUSDT',
+            positionAmt: '-2.5',
+            entryPrice: '2100.00',
+            markPrice: '2075.80',
+            unRealizedProfit: '60.50',
+            liquidationPrice: '3100.00',
+            leverage: '5',
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/api/v3/ticker/price')) {
+      return new Response(JSON.stringify([{ symbol: 'ETHUSDT', price: '2075.80' }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const snap = await fetchLiveAccountSnapshot(
+    'binance',
+    {
+      BINANCE_API_KEY: 'p'.repeat(64),
+      BINANCE_API_SECRET: 'q'.repeat(64),
+      BINANCE_USE_TESTNET: 'false',
+    },
+    mockFetch
+  );
+
+  assert.equal(snap.ok, true);
+  assert.equal(snap.futuresAccountMode, 'PORTFOLIO_MARGIN');
+  assert.equal(snap.futuresSyncStatus, 'OK');
+  assert.equal(snap.portfolioMarginUniMMR, 18.42);
+  assert.equal(snap.futuresAvailableUsd, 3000);
+  assert.equal(snap.futuresWalletBalanceUsd, 3280.5);
+  assert.equal(snap.futuresUnrealizedPnlUsd, 60.5);
+  assert.equal(snap.totalEquityUsd, 3380.5);
+  assert.equal(snap.positions.length, 1);
+  assert.equal(snap.positions[0].symbol, 'ETH/USDT:PERP');
+  assert.equal(snap.positions[0].side, 'SHORT');
+});
+
+test('fetchLiveAccountSnapshot falls back to SAPI wallet/balance & portfolio/account on Spot proxy when PAPI/FAPI return -2015', async () => {
+  const { fetchLiveAccountSnapshot } = await import('./liveExecution.ts');
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('/api/v3/account')) {
+      return new Response(
+        JSON.stringify({ canTrade: true, balances: [{ asset: 'LDUSDT', free: '236.19', locked: '0' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/papi/') || url.includes('/fapi/')) {
+      return new Response(JSON.stringify({ code: -2015, msg: 'Invalid API-key, IP, or permissions' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/sapi/v1/asset/wallet/balance')) {
+      return new Response(
+        JSON.stringify([
+          { activate: true, balance: '236.19', walletName: 'Spot' },
+          { activate: true, balance: '3412.80', walletName: 'Portfolio Margin' },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/sapi/v1/portfolio/account')) {
+      return new Response(
+        JSON.stringify({
+          uniMMR: '22.50',
+          accountEquity: '3412.80',
+          actualEquity: '3412.80',
+          accountInitialMargin: '312.80',
+          accountStatus: 'NORMAL',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/api/v3/ticker/price')) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const snap = await fetchLiveAccountSnapshot(
+    'binance',
+    {
+      BINANCE_API_KEY: 's'.repeat(64),
+      BINANCE_API_SECRET: 't'.repeat(64),
+      BINANCE_USE_TESTNET: 'false',
+      BINANCE_API_BASE_URL: 'https://spot-proxy.example.com',
+      BINANCE_PROXY_TOKEN: 'secret-tok',
+    },
+    mockFetch
+  );
+
+  assert.equal(snap.ok, true);
+  assert.equal(snap.futuresAccountMode, 'PORTFOLIO_MARGIN');
+  assert.equal(snap.futuresSyncStatus, 'OK');
+  assert.equal(snap.futuresWalletBalanceUsd, 3412.8);
+  assert.equal(snap.futuresAvailableUsd, 3100);
+  assert.equal(snap.totalEquityUsd, 3648.99);
+  assert.equal(snap.portfolioMarginUniMMR, 22.5);
+});
+
+test('executeUnifiedOrder routes Binance Portfolio Margin UM orders and conditional TP/SL via /papi/v1/um/*', async () => {
+  const calledUrls: string[] = [];
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    calledUrls.push(url);
+    if (url.includes('/papi/v1/um/leverage')) {
+      return new Response(JSON.stringify({ leverage: 3, symbol: 'BTCUSDT' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/papi/v1/um/order')) {
+      return new Response(
+        JSON.stringify({ orderId: 778899, status: 'FILLED', executedQty: '0.01', avgPrice: '48000' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/papi/v1/um/conditional/order')) {
+      return new Response(JSON.stringify({ strategyId: 556677 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const res = await executeUnifiedOrder({
+    symbol: 'BTC/USDT:PERP',
+    venueId: 'binance',
+    side: 'SELL',
+    type: 'MARKET',
+    quantity: 0.01,
+    price: 48000,
+    takeProfitPrice: 46000,
+    stopLossPrice: 49200,
+    executionMode: 'LIVE',
+    source: 'MANUAL',
+    marketType: 'FUTURES',
+    futuresAction: 'OPEN_SHORT',
+    leverage: 3,
+    riskContext: {
+      accountEquityUsdt: 100000,
+      dailyPnlPct: 0,
+      positions: [],
+      riskConfig: {
+        maxPositionPct: 30,
+        maxOrderNotionalUsdt: 25000,
+        maxDailyDrawdownPct: 5,
+        maxOpenPositions: 10,
+        defaultStopLossPct: 2,
+        defaultTakeProfitPct: 5,
+      },
+      circuitBreakerTripped: false,
+    },
+    env: {
+      LIVE_TRADING_ENABLED: 'true',
+      BINANCE_API_KEY: 'u'.repeat(64),
+      BINANCE_API_SECRET: 'v'.repeat(64),
+      BINANCE_USE_TESTNET: 'false',
+      BINANCE_PAPI_BASE_URL: 'https://papi-relay.example.com',
+      BINANCE_PROXY_TOKEN: 'ptok',
+    },
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.executed, true);
+  assert.equal(res.exchangeOrderId, '778899');
+  assert.equal(res.takeProfitOrderId, '556677');
+  assert.equal(res.stopLossOrderId, '556677');
+  assert.ok(calledUrls.some((u) => u.startsWith('https://papi-relay.example.com/papi/v1/um/order?')));
+  assert.ok(
+    calledUrls.some(
+      (u) =>
+        u.startsWith('https://papi-relay.example.com/papi/v1/um/conditional/order?') &&
+        u.includes('strategyType=STOP_MARKET')
+    )
+  );
+  assert.match(res.message, /统一账户合约/);
+});
+
 
 
 

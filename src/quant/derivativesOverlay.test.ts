@@ -154,3 +154,32 @@ test('high funding + surging OI at premium zone triggers LONG_OVERHEAT_RISK and 
   assert.ok(verdict.longScoreDelta <= -15);
   assert.ok(verdict.sizeMultiplier <= 0.7);
 });
+
+test('1h timeframe obeys intraday macro blackout and stale >8 bar bearish news does not trigger NEWS_FADE_RECLAIM', () => {
+  const hourlyBlackout = evaluateDerivativesAndNewsOverlay({
+    timeframe: '1h',
+    currentPrice: 47500,
+    atr: 300,
+    macroBlackoutActive: true,
+    macroEventLabel: '非农数据窗口',
+    derivatives: makeDeriv(),
+  });
+  assert.equal(hourlyBlackout.pauseShortTermLimits, true);
+  assert.equal(hourlyBlackout.sizeMultiplier, 0);
+
+  const staleNews = evaluateDerivativesAndNewsOverlay({
+    timeframe: '15m',
+    currentPrice: 47120,
+    atr: 220,
+    latestBarIndex: 120, // 20 bars after anchoredCandleIndex=100 (> 8 bar freshness window)
+    latestAnchoredEvent: makeEvent({
+      anchoredCandleIndex: 100,
+      eventBarPrice: 47000,
+      baselinePolarity: 'BEARISH',
+      post1BarReturnPct: -0.75,
+    }),
+    derivatives: makeDeriv(),
+  });
+  assert.notEqual(staleNews.pricedInStatus, 'NEWS_FADE_RECLAIM');
+});
+

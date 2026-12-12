@@ -795,8 +795,25 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     currentPrice >= fastNow * 0.988 &&
     currentPrice <= slowNow * 1.015;
 
+  const ema200Prev = ema200Arr[Math.max(0, lastIdx - 8)];
+  const htfEma200Bearish =
+    ema200Now !== null &&
+    currentPrice < ema200Now &&
+    (ema200Prev === null || ema200Now <= ema200Prev * 1.0005);
+  const htfEma200Bullish =
+    ema200Now !== null &&
+    currentPrice > ema200Now &&
+    (ema200Prev === null || ema200Now >= ema200Prev * 0.9995);
+
   let shortScore = 20;
   const shortReasons: string[] = [];
+  if (htfEma200Bearish) {
+    shortScore += 8;
+    shortReasons.push(`价格位于下行 EMA(200) (${ema200Now!.toFixed(precision)}) 下方，符合大级别空头顺势锁`);
+  } else if (htfEma200Bullish) {
+    shortScore -= 18;
+    shortReasons.push(`⚠ 逆大势约束：价格仍在上升 EMA(200) (${ema200Now!.toFixed(precision)}) 上方，做空需严控仓位`);
+  }
   if (maBearish) {
     shortScore += 18;
     shortReasons.push(`${strategyConfig.maType}(${strategyConfig.fastPeriod}/${strategyConfig.slowPeriod}) 空头排列压制`);
@@ -844,6 +861,13 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
 
   let longScore = 20;
   const longReasons: string[] = [];
+  if (htfEma200Bullish) {
+    longScore += 8;
+    longReasons.push(`价格站稳上升 EMA(200) (${ema200Now!.toFixed(precision)}) 上方，大级别多头顺势`);
+  } else if (htfEma200Bearish) {
+    longScore -= 18;
+    longReasons.push(`⚠ 逆大势警告：仍处于下行 EMA(200) (${ema200Now!.toFixed(precision)}) 下方，谨防熊市死猫跳`);
+  }
   if (maBullish) {
     longScore += 20;
     longReasons.push(`${strategyConfig.maType}(${strategyConfig.fastPeriod}/${strategyConfig.slowPeriod}) 多头排列顺势`);

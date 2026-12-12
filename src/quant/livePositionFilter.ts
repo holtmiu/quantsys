@@ -111,11 +111,29 @@ export function partitionLiveAccountHoldings(
     }
   }
 
+  const balanceAssets = new Set<string>();
+  for (const bal of snapshot.balances ?? []) {
+    const upper = bal.asset.trim().toUpperCase();
+    if (!upper) continue;
+    balanceAssets.add(upper);
+  }
+
   const activePositions = (snapshot.positions ?? []).filter(
     (p) => Number.isFinite(p.quantity) && Math.abs(p.quantity) > 0
   );
   const futuresPositions = activePositions.filter((p) => p.marketType === 'FUTURES');
-  const brokerEquityPositions = activePositions.filter((p) => p.marketType !== 'FUTURES');
+  const brokerEquityPositions = activePositions.filter((p) => {
+    if (p.marketType === 'FUTURES') return false;
+    const rawSym = p.symbol.trim().toUpperCase();
+    const baseAsset = rawSym.split('/')[0].trim();
+    if (balanceAssets.has(rawSym) || balanceAssets.has(baseAsset)) {
+      return false;
+    }
+    if (baseAsset.startsWith('LD') && baseAsset.length > 2) {
+      return false;
+    }
+    return true;
+  });
 
   const earnTotalUsd = earnBalances.reduce(
     (sum, item) => sum + (Number.isFinite(item.usdValue ?? 0) ? (item.usdValue ?? 0) : 0),

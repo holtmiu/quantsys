@@ -4,7 +4,8 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   maxPositionPct: 30,
   maxOrderNotionalUsdt: 35000,
   maxDailyDrawdownPct: 5.0,
-  maxOpenPositions: 4,
+  /** 0 means unlimited concurrent open positions unless explicitly configured in account settings */
+  maxOpenPositions: 0,
   defaultStopLossPct: 3.5,
   defaultTakeProfitPct: 8.0,
 };
@@ -123,11 +124,15 @@ export function validateOrderRisk(params: {
     };
   }
 
-  if (!existingPos && positions.length >= riskConfig.maxOpenPositions) {
+  if (
+    riskConfig.maxOpenPositions > 0 &&
+    !existingPos &&
+    positions.length >= riskConfig.maxOpenPositions
+  ) {
     return {
       approved: false,
       code: 'MAX_OPEN_POSITIONS_EXCEEDED',
-      reason: `当前持仓标的数量 (${positions.length}) 已达最大并发持仓上限 (${riskConfig.maxOpenPositions})。`,
+      reason: `当前持仓标的数量 (${positions.length}) 已达最大并发持仓上限 (${riskConfig.maxOpenPositions})，可在「账户与盈亏 → 账号与下单设置」中调整或关闭限制。`,
       projectedExposurePct: 0,
     };
   }

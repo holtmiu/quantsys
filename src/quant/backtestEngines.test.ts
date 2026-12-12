@@ -205,3 +205,27 @@ test('INTRADAY_ICT_SNIPER EMA200 HTF regime lock blocks counter-trend left-side 
   }
 });
 
+test('SWING_VOL_TREND does not self-kill on same-bar explosive bull candle and INTRADAY_ICT_SNIPER uses 4 bps fee', () => {
+  assert.equal(INTRADAY_ICT_SNIPER_PRESET.commissionBps, 4);
+  const candles = buildStrongTrendCandles(140);
+  // Inject a single explosive bullish volatility bar in the middle of the trend
+  // (low dips slightly below open, high rockets far above open)
+  const target = candles[65];
+  candles[65] = {
+    ...target,
+    low: target.open - 350,
+    high: target.open + 4200,
+    close: target.open + 3800,
+  };
+  const res = runMaTrendBacktest(candles, SWING_VOL_TREND_PRESET, 2190);
+  const selfKilledOnBar65 = res.trades.some(
+    (t) => t.exitTime === candles[65].time && t.exitReason === 'TRAILING_STOP'
+  );
+  assert.equal(
+    selfKilledOnBar65,
+    false,
+    'Chandelier stop must evaluate prior bar stop before updating highestSinceEntry on the current bar'
+  );
+});
+
+

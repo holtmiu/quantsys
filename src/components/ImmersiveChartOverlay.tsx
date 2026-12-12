@@ -335,6 +335,7 @@ export function ImmersiveChartOverlay({
           onChartQuickOrder={onChartQuickOrder}
           ictAnalysis={backtestPreview.ictAnalysis}
           activeIndicators={activeIndicators}
+          onToggleBrushMode={onToggleBrushMode}
           showMaLines={showMaLines}
           showMarkers={showMarkers}
           showIctLayer={showIctLayer}

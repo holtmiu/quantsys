@@ -128,6 +128,7 @@ export interface IctFvgZone {
   sizePct: number;
   mitigated: boolean;
   mitigatedIndex: number | null;
+  firstTouchedIndex?: number | null;
 }
 
 export interface IctOrderBlock {
@@ -140,6 +141,7 @@ export interface IctOrderBlock {
   midpoint: number;
   mitigated: boolean;
   mitigatedIndex: number | null;
+  firstTouchedIndex?: number | null;
   triggerType: 'BOS' | 'CHOCH' | 'FVG';
 }
 
@@ -477,6 +479,9 @@ export interface LiveAccountSnapshot {
   futuresBalances?: VenueBalanceItem[];
   futuresSyncStatus?: 'OK' | 'NO_PERMISSION' | 'UNAVAILABLE';
   futuresSyncNote?: string;
+  futuresAccountMode?: 'PORTFOLIO_MARGIN' | 'CLASSIC_FUTURES';
+  portfolioMarginUniMMR?: number;
+  portfolioMarginStatus?: string;
   earnUsd?: number;
   balances: VenueBalanceItem[];
   positions: VenuePositionItem[];
@@ -487,6 +492,8 @@ export interface LiveAccountSnapshot {
 export type WalletTransferDirection =
   | 'MAIN_UMFUTURE'
   | 'UMFUTURE_MAIN'
+  | 'MAIN_PORTFOLIO_MARGIN'
+  | 'PORTFOLIO_MARGIN_MAIN'
   | 'MAIN_FUNDING'
   | 'FUNDING_MAIN';
 
@@ -515,6 +522,122 @@ export interface WalletTransferResponse {
   message: string;
   record?: WalletTransferRecord;
   missingEnvVars?: string[];
+}
+
+export type UnifiedPnlMarketBucket = 'STOCK_SPOT' | 'CRYPTO_SPOT' | 'FUTURES';
+
+export interface UnifiedPnlTradeRow {
+  id: string;
+  symbol: string;
+  asset: string;
+  marketBucket: UnifiedPnlMarketBucket;
+  side: OrderSide;
+  action: PositionTradeAction | 'FUNDING' | 'INCOME';
+  price: number;
+  quantity: number;
+  quoteQty: number;
+  feeUsd: number;
+  realizedPnlUsd: number;
+  fundingFeeUsd?: number;
+  timestamp: number;
+  source: 'LIVE_EXCHANGE' | 'PAPER_SIM';
+  channelNote?: string;
+}
+
+export interface UnifiedPnlAssetSummary {
+  symbol: string;
+  asset: string;
+  marketBucket: UnifiedPnlMarketBucket;
+  tradeCount: number;
+  buyCount: number;
+  sellCount: number;
+  winCount: number;
+  lossCount: number;
+  currentQty: number;
+  avgCostUsd: number | null;
+  currentPriceUsd: number | null;
+  marketValueUsd: number;
+  totalBuyNotionalUsd: number;
+  totalSellNotionalUsd: number;
+  realizedPnlUsd: number;
+  unrealizedPnlUsd: number;
+  fundingFeeUsd: number;
+  commissionUsd: number;
+  totalPnlUsd: number;
+  roiPct: number | null;
+  lastTradeTime: number | null;
+  costSource: 'EXCHANGE_TRADES' | 'CAPITAL_FLOW' | 'PAPER_SIM' | 'UNAVAILABLE';
+}
+
+export interface UnifiedPnlBucketSummary {
+  bucket: UnifiedPnlMarketBucket;
+  label: string;
+  realizedPnlUsd: number;
+  unrealizedPnlUsd: number;
+  fundingFeeUsd: number;
+  commissionUsd: number;
+  netPnlUsd: number;
+  tradeCount: number;
+  symbolCount: number;
+  winCount: number;
+  lossCount: number;
+  winRatePct: number | null;
+  marketValueUsd: number;
+  isEstimatedFromCapitalFlow?: boolean;
+  dataSourceNote: string;
+}
+
+export interface UnifiedPnlDailyPoint {
+  date: string;
+  dailyPnlUsd: number;
+  cumulativePnlUsd: number;
+  spotPnlUsd: number;
+  stockSpotPnlUsd: number;
+  futuresPnlUsd: number;
+}
+
+export interface UnifiedPnlCapitalFlowSummary {
+  transferredInUsd: number;
+  transferredOutUsd: number;
+  netTransferredUsd: number;
+  currentEquityUsd: number;
+  impliedNetPnlUsd: number;
+  transferCount: number;
+  earliestTransferTime: number | null;
+}
+
+export interface UnifiedPnlLedgerPayload {
+  ok: boolean;
+  venueId: ExchangeId;
+  environment: VenueReadinessItem['environment'];
+  generatedAt: number;
+  lookbackDays: number;
+  futuresSyncMode: 'PAPI_EXACT' | 'FAPI_EXACT' | 'SAPI_CAPITAL_FLOW' | 'PAPER_SIM' | 'UNAVAILABLE';
+  grandTotal: {
+    totalNetPnlUsd: number;
+    realizedPnlUsd: number;
+    unrealizedPnlUsd: number;
+    fundingFeeUsd: number;
+    commissionUsd: number;
+    totalTrades: number;
+    closedProfitCount: number;
+    closedLossCount: number;
+    winRatePct: number | null;
+    profitFactor: number | null;
+    totalMarketValueUsd: number;
+    totalEquityUsd: number;
+  };
+  buckets: {
+    stockSpot: UnifiedPnlBucketSummary;
+    cryptoSpot: UnifiedPnlBucketSummary;
+    futures: UnifiedPnlBucketSummary;
+  };
+  byAsset: UnifiedPnlAssetSummary[];
+  recentTrades: UnifiedPnlTradeRow[];
+  dailyPnlCurve: UnifiedPnlDailyPoint[];
+  futuresCapitalFlow?: UnifiedPnlCapitalFlowSummary;
+  diagnostics: string[];
+  message: string;
 }
 
 export interface OrderExecuteResponse {
@@ -757,6 +880,7 @@ export type ChartIndicatorId =
   | 'sma_20'
   | 'bollinger'
   | 'vwap'
+  | 'vpvr'
   | 'ict_structure'
   | 'strategy_alerts'
   | 'sentiment_layer'

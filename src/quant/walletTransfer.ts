@@ -26,6 +26,22 @@ export const TRANSFER_DIRECTION_META: Record<WalletTransferDirection, TransferDi
     reverse: 'MAIN_UMFUTURE',
     paperSupported: true,
   },
+  MAIN_PORTFOLIO_MARGIN: {
+    id: 'MAIN_PORTFOLIO_MARGIN',
+    fromLabel: '现货钱包 (Spot)',
+    toLabel: '统一账户 (Portfolio Margin)',
+    shortLabel: '现货 → 统一账户',
+    reverse: 'PORTFOLIO_MARGIN_MAIN',
+    paperSupported: false,
+  },
+  PORTFOLIO_MARGIN_MAIN: {
+    id: 'PORTFOLIO_MARGIN_MAIN',
+    fromLabel: '统一账户 (Portfolio Margin)',
+    toLabel: '现货钱包 (Spot)',
+    shortLabel: '统一账户 → 现货',
+    reverse: 'MAIN_PORTFOLIO_MARGIN',
+    paperSupported: false,
+  },
   MAIN_FUNDING: {
     id: 'MAIN_FUNDING',
     fromLabel: '现货钱包 (Spot)',
@@ -47,6 +63,8 @@ export const TRANSFER_DIRECTION_META: Record<WalletTransferDirection, TransferDi
 export const VALID_TRANSFER_DIRECTIONS = new Set<WalletTransferDirection>([
   'MAIN_UMFUTURE',
   'UMFUTURE_MAIN',
+  'MAIN_PORTFOLIO_MARGIN',
+  'PORTFOLIO_MARGIN_MAIN',
   'MAIN_FUNDING',
   'FUNDING_MAIN',
 ]);

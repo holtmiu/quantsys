@@ -5,7 +5,6 @@ import {
   Bell,
   BellOff,
   BookOpen,
-  Brush,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -209,6 +208,7 @@ interface MarketTerminalViewProps {
   onCancelOrder: (order: OrderRecord) => Promise<{ ok: boolean; message: string }>;
   onClosePosition: (symbol: SymbolId, side?: 'LONG' | 'SHORT') => void;
   onOpenAccount?: (presetDir?: WalletTransferDirection) => void;
+  onOpenAccountSettings?: () => void;
   onOpenGateway: () => void;
   onOpenSentimentGateway: () => void;
 }
@@ -328,6 +328,7 @@ export function MarketTerminalView({
   onCancelOrder,
   onClosePosition,
   onOpenAccount,
+  onOpenAccountSettings,
   onOpenGateway,
   onOpenSentimentGateway,
 }: MarketTerminalViewProps) {
@@ -642,6 +643,7 @@ export function MarketTerminalView({
       derivatives: derivativesSnapshot,
       saCompositeScore: saSummary.totalCount > 0 ? saSummary.compositeScore : null,
       latestAnchoredEvent: latestAnchored,
+      latestBarIndex: Math.max(0, candles.length - 1),
       macroBlackoutActive,
       macroEventLabel: macroBlackoutActive ? 'CPI/FOMC 高波事件窗口' : null,
     });
@@ -1903,12 +1905,12 @@ export function MarketTerminalView({
   }, [liveAccountSnapshot, liveHoldingsPartition, manualCostOverrides]);
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-[256px_minmax(0,1fr)_324px] flex-1 bg-[#090A0D]">
+    <div className="grid grid-cols-1 xl:grid-cols-[256px_minmax(0,1fr)_324px] flex-1 bg-[var(--qd-bg)]">
       {/* Left Multi-Asset Watchlist Rail */}
-      <aside className="border-b xl:border-b-0 xl:border-r border-[#1F232D] bg-[#0D0F14] flex flex-col">
-        <div className="px-4 pt-3.5 pb-2.5 border-b border-[#1D2029] space-y-2.5">
+      <aside className="border-b xl:border-b-0 xl:border-r border-[var(--qd-border)] bg-[var(--qd-surface-alt)] flex flex-col">
+        <div className="px-4 pt-3.5 pb-2.5 border-b border-[var(--qd-border)] space-y-2.5">
           <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-neutral-200 tracking-wide">
+            <h2 className="text-xs font-semibold text-[var(--qd-text)] tracking-wide">
               全市场自选盯盘
             </h2>
             <span className="text-[11px] text-neutral-500 font-mono">
@@ -2176,7 +2178,11 @@ export function MarketTerminalView({
               </div>
               {liveAccountSnapshot.futuresAvailableUsd !== undefined && (
                 <div className="flex items-baseline justify-between font-mono tabular-nums">
-                  <span className="text-xs text-neutral-500">合约可用</span>
+                  <span className="text-xs text-neutral-500">
+                    {liveAccountSnapshot.futuresAccountMode === 'PORTFOLIO_MARGIN'
+                      ? '统一账户'
+                      : '合约可用'}
+                  </span>
                   <span className="text-xs text-sky-300">
                     $
                     {liveAccountSnapshot.futuresAvailableUsd.toLocaleString('en-US', {
@@ -2316,13 +2322,13 @@ export function MarketTerminalView({
       </aside>
 
       {/* Center Main TradingView Chart + Unified Blotter */}
-      <section className="flex flex-col min-w-0 bg-[#090A0D]">
+      <section className="flex flex-col min-w-0 bg-[var(--qd-bg)]">
         {/* Instrument Header Bar with Quick Switcher & Immersive Mode Trigger */}
-        <div className="px-5 py-3 border-b border-[#1D2029] bg-[#0F1117] flex flex-wrap items-center justify-between gap-4">
+        <div className="px-5 py-3 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
             <div>
               <div className="flex items-center gap-1.5">
-                <div className="inline-flex items-center rounded border border-[#242936] bg-[#090A0D]">
+                <div className="inline-flex items-center rounded border border-[var(--qd-border-strong)] bg-[var(--qd-surface-alt)]">
                   <button
                     type="button"
                     onClick={() => handleCycleSymbol('prev')}
@@ -2377,9 +2383,9 @@ export function MarketTerminalView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <div
-              className="flex items-center bg-[#090A0D] border border-[#222631] rounded p-0.5"
+              className="flex items-center bg-[#0E121B] border border-[#2A2E39] rounded p-0.5"
               role="group"
               aria-label="K线周期切换"
             >
@@ -2388,10 +2394,10 @@ export function MarketTerminalView({
                   key={tf}
                   type="button"
                   onClick={() => onSelectTimeframe(tf)}
-                  className={`px-2.5 py-1 text-xs font-mono rounded transition-colors whitespace-nowrap ${
+                  className={`px-2 py-1 text-xs font-mono rounded transition-colors whitespace-nowrap ${
                     activeTimeframe === tf
-                      ? 'bg-[#2563EB] text-white font-medium'
-                      : 'text-neutral-400 hover:text-white'
+                      ? 'bg-[#2962FF] text-white font-medium'
+                      : 'text-[#787B86] hover:text-[#D1D4DC]'
                   }`}
                 >
                   {tf}
@@ -2403,25 +2409,11 @@ export function MarketTerminalView({
               type="button"
               onClick={() => setIndicatorModalOpen(true)}
               aria-label="打开技术指标选择器"
-              title="TradingView 风格技术指标选择 (均线 / 布林带 / VWAP / ICT / RSI / MACD)"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-[#2A3142] bg-[#141925] text-neutral-100 hover:bg-[#1E2638] transition-colors whitespace-nowrap"
+              title="TradingView 技术指标与筹码分布 (VPVR / EMA / BOLL / VWAP / ICT / RSI / MACD)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-[#2A2E39] bg-[#1E222D] text-[#D1D4DC] hover:bg-[#2A2E39] hover:text-white transition-colors whitespace-nowrap"
             >
-              <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
+              <SlidersHorizontal className="h-3.5 w-3.5 text-[#5B8DEF]" />
               <span>指标 ({activeIndicators.length})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setBrushMode((v) => !v)}
-              aria-label="开启或关闭画笔框选区域答疑"
-              title="在 K 线图上拖拽框选一段行情区域，自动交由 AI 复盘答疑 (快捷键 B)"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border transition-colors whitespace-nowrap ${
-                brushMode
-                  ? 'border-amber-400 bg-amber-500/20 text-amber-200 font-medium'
-                  : 'border-amber-500/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
-              }`}
-            >
-              <Brush className="h-3.5 w-3.5" />
-              <span>{brushMode ? '框选中 (Esc)' : '画笔框选'}</span>
             </button>
             <button
               type="button"
@@ -2429,11 +2421,11 @@ export function MarketTerminalView({
               aria-label="打开或收起 AI 图表解盘插件"
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border transition-colors whitespace-nowrap ${
                 aiPluginOpen
-                  ? 'border-sky-400 bg-sky-500/20 text-white font-medium'
-                  : 'border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+                  ? 'border-[#2962FF] bg-[#2962FF]/20 text-white font-medium'
+                  : 'border-[#2A2E39] bg-[#1E222D] text-[#D1D4DC] hover:bg-[#2A2E39]'
               }`}
             >
-              <Sparkles className="h-3.5 w-3.5" />
+              <Sparkles className="h-3.5 w-3.5 text-[#5B8DEF]" />
               <span>AI 解盘</span>
             </button>
             <button
@@ -2451,26 +2443,24 @@ export function MarketTerminalView({
               title="以悬浮弹窗打开盯盘雷达，随时查看机会且不遮挡底部持仓与账户"
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border transition-colors whitespace-nowrap ${
                 radarFloatingOpen
-                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-100 font-medium'
+                  ? 'border-[#26A69A] bg-[#26A69A]/15 text-[#26A69A] font-medium'
                   : (radarResult?.signals.some((s) => s.kind === 'REDUCE_RISK') ?? false)
-                    ? 'border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
-                    : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                    ? 'border-[#EF5350]/50 bg-[#EF5350]/10 text-[#EF5350] hover:bg-[#EF5350]/20'
+                    : 'border-[#2A2E39] bg-[#1E222D] text-[#D1D4DC] hover:bg-[#2A2E39]'
               }`}
             >
               <Radar className="h-3.5 w-3.5" />
-              <span>
-                盯盘雷达 ({radarResult?.signals.length ?? 0})
-              </span>
+              <span>盯盘雷达 ({radarResult?.signals.length ?? 0})</span>
             </button>
             <button
               type="button"
               onClick={() => setImmersiveMode(true)}
               aria-label="进入沉浸式 K 线全屏模式"
               title="沉浸式全屏 K 线 (快捷键 F)"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-[#2A3142] bg-[#141925] text-neutral-100 hover:bg-[#1E2638] transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-[#2A2E39] bg-[#1E222D] text-[#D1D4DC] hover:bg-[#2A2E39] hover:text-white transition-colors whitespace-nowrap"
             >
-              <Expand className="h-3.5 w-3.5 text-sky-400" />
-              <span>沉浸 K 线</span>
+              <Expand className="h-3.5 w-3.5 text-[#787B86]" />
+              <span>全屏</span>
             </button>
           </div>
         </div>
@@ -2583,6 +2573,8 @@ export function MarketTerminalView({
             positionCostSource={activePositionSummary.costSource}
             ictAnalysis={backtestPreview.ictAnalysis}
             activeIndicators={activeIndicators}
+            onToggleIndicator={onToggleIndicator}
+            onToggleBrushMode={() => setBrushMode((v) => !v)}
             showMaLines={showMaLines}
             showMarkers={showMarkers}
             showIctLayer={showIctLayer}
@@ -2998,7 +2990,10 @@ export function MarketTerminalView({
                         </span>
                         {liveAccountSnapshot.futuresAvailableUsd !== undefined && (
                           <span className="text-sky-300">
-                            合约可用 $
+                            {liveAccountSnapshot.futuresAccountMode === 'PORTFOLIO_MARGIN'
+                              ? '统一账户'
+                              : '合约可用'}{' '}
+                            $
                             {liveAccountSnapshot.futuresAvailableUsd.toLocaleString('en-US', {
                               minimumFractionDigits: 2,
                               maximumFractionDigits: 2,
@@ -4172,9 +4167,9 @@ export function MarketTerminalView({
       </section>
 
       {/* Right Unified Execution Ticket */}
-      <aside className="border-t xl:border-t-0 xl:border-l border-[#1F232D] bg-[#0F1117] flex flex-col">
+      <aside className="border-t xl:border-t-0 xl:border-l border-[var(--qd-border)] bg-[var(--qd-surface-alt)] flex flex-col">
         {/* Advisory Strategy Study Reminder Strip (NEVER auto-executes live orders) */}
-        <div className="p-4 border-b border-[#1D2029] space-y-2.5">
+        <div className="p-4 border-b border-[var(--qd-border)] space-y-2.5">
           <div className="flex items-start justify-between gap-2">
             <div className="space-y-1">
               <div className="flex items-center gap-1.5 flex-wrap">
@@ -4450,7 +4445,11 @@ export function MarketTerminalView({
                   }`}
                 >
                   <span className="block font-sans text-[10px] text-neutral-500">
-                    {executionMode === 'LIVE' && liveAccountSnapshot?.ok ? '合约可用' : '模拟合约'}
+                    {executionMode === 'LIVE' && liveAccountSnapshot?.ok
+                      ? liveAccountSnapshot.futuresAccountMode === 'PORTFOLIO_MARGIN'
+                        ? '统一账户'
+                        : '合约可用'
+                      : '模拟合约'}
                   </span>
                   <span>
                     $
@@ -4877,23 +4876,35 @@ export function MarketTerminalView({
               </span>
             </div>
 
-            <div className="pt-2 border-t border-[#1A1D26] flex items-start gap-2">
+            <div className="pt-2 border-t border-[var(--qd-border)] flex items-start gap-2">
               {preTradePreview.approved ? (
-                <ShieldCheck className="h-4 w-4 text-[#0ECB81] shrink-0 mt-0.5" />
+                <ShieldCheck className="h-4 w-4 text-[var(--qd-up)] shrink-0 mt-0.5" />
               ) : (
-                <ShieldAlert className="h-4 w-4 text-[#F6465D] shrink-0 mt-0.5" />
+                <ShieldAlert className="h-4 w-4 text-[var(--qd-down)] shrink-0 mt-0.5" />
               )}
-              <span
-                className={
-                  preTradePreview.approved
-                    ? 'text-emerald-300 leading-relaxed'
-                    : 'text-rose-300 leading-relaxed'
-                }
-              >
-                {preTradePreview.approved
-                  ? `事前风控通过（敞口 ${preTradePreview.projectedExposurePct.toFixed(1)}% / 上限 ${riskConfig.maxPositionPct}%）`
-                  : preTradePreview.reason}
-              </span>
+              <div className="space-y-1 min-w-0">
+                <span
+                  className={
+                    preTradePreview.approved
+                      ? 'text-emerald-300 leading-relaxed block'
+                      : 'text-rose-300 leading-relaxed block'
+                  }
+                >
+                  {preTradePreview.approved
+                    ? `事前风控通过（敞口 ${preTradePreview.projectedExposurePct.toFixed(1)}% / 上限 ${riskConfig.maxPositionPct}%）`
+                    : preTradePreview.reason}
+                </span>
+                {!preTradePreview.approved && onOpenAccountSettings && (
+                  <button
+                    type="button"
+                    data-testid="ticket-goto-account-settings-btn"
+                    onClick={onOpenAccountSettings}
+                    className="text-[11px] text-[var(--qd-accent-text)] hover:underline font-medium cursor-pointer"
+                  >
+                    去账号设置调整风控上限 →
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
@@ -4952,11 +4963,20 @@ export function MarketTerminalView({
                   <button
                     type="button"
                     data-testid="ticket-goto-transfer-btn"
-                    onClick={() =>
+                    onClick={() => {
+                      const isPm =
+                        executionMode === 'LIVE' &&
+                        liveAccountSnapshot?.futuresAccountMode === 'PORTFOLIO_MARGIN';
                       onOpenAccount(
-                        effectiveMarketType === 'FUTURES' ? 'MAIN_UMFUTURE' : 'UMFUTURE_MAIN'
-                      )
-                    }
+                        effectiveMarketType === 'FUTURES'
+                          ? isPm
+                            ? 'MAIN_PORTFOLIO_MARGIN'
+                            : 'MAIN_UMFUTURE'
+                          : isPm
+                            ? 'PORTFOLIO_MARGIN_MAIN'
+                            : 'UMFUTURE_MAIN'
+                      );
+                    }}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-[11px] font-medium transition-colors"
                   >
                     <ArrowLeftRight className="h-3 w-3" />

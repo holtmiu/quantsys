@@ -116,6 +116,7 @@ export function analyzeIctPriceAction(
         midpoint: (c.high + c.low) / 2,
         mitigated: false,
         mitigatedIndex: null,
+        firstTouchedIndex: null,
         triggerType,
       });
       return;
@@ -134,9 +135,17 @@ export function analyzeIctPriceAction(
       }
     }
 
-    // Update mitigation status of previously formed FVGs & Order Blocks
+    // Update mitigation & first-touch consumption status of previously formed FVGs & Order Blocks
     for (const fvg of fvgs) {
       if (fvg.mitigated || i <= fvg.startIndex) continue;
+      if (fvg.firstTouchedIndex === null || fvg.firstTouchedIndex === undefined) {
+        if (
+          (fvg.direction === 'BULLISH' && bar.low <= fvg.top && bar.high >= fvg.bottom) ||
+          (fvg.direction === 'BEARISH' && bar.high >= fvg.bottom && bar.low <= fvg.top)
+        ) {
+          fvg.firstTouchedIndex = i;
+        }
+      }
       if (fvg.direction === 'BULLISH' && bar.low <= fvg.bottom) {
         fvg.mitigated = true;
         fvg.mitigatedIndex = i;
@@ -148,6 +157,14 @@ export function analyzeIctPriceAction(
 
     for (const ob of orderBlocks) {
       if (ob.mitigated || i <= ob.index + 1) continue;
+      if (ob.firstTouchedIndex === null || ob.firstTouchedIndex === undefined) {
+        if (
+          (ob.direction === 'BULLISH' && bar.low <= ob.high && bar.high >= ob.low) ||
+          (ob.direction === 'BEARISH' && bar.high >= ob.low && bar.low <= ob.high)
+        ) {
+          ob.firstTouchedIndex = i;
+        }
+      }
       // Consider an OB invalidated/mitigated once a candle closes cleanly through it
       if (ob.direction === 'BULLISH' && bar.close < ob.low) {
         ob.mitigated = true;
@@ -179,6 +196,7 @@ export function analyzeIctPriceAction(
             sizePct,
             mitigated: false,
             mitigatedIndex: null,
+            firstTouchedIndex: null,
           });
           if (sizePct >= minFvgPct * 2.2) {
             recordOrderBlock(i - 1, 'BULLISH', 'FVG');
@@ -201,6 +219,7 @@ export function analyzeIctPriceAction(
             sizePct,
             mitigated: false,
             mitigatedIndex: null,
+            firstTouchedIndex: null,
           });
           if (sizePct >= minFvgPct * 2.2) {
             recordOrderBlock(i - 1, 'BEARISH', 'FVG');
@@ -361,6 +380,8 @@ export function evaluateCausalIctBarTriggers(
     useOrderBlock: boolean;
     useLiquiditySweep: boolean;
     requireDiscountPremium: boolean;
+    /** When true, only allow fresh first-touch mitigation of an FVG/OB (blocks stale multi-touch entries) */
+    freshZoneOnly?: boolean;
   }
 ): {
   bullishTrigger: string | null;
@@ -417,6 +438,14 @@ export function evaluateCausalIctBarTriggers(
       if (index - fvg.startIndex > 45) break;
       const mitigatedBefore = fvg.mitigatedIndex !== null && fvg.mitigatedIndex < index;
       if (mitigatedBefore) continue;
+      if (
+        options.freshZoneOnly &&
+        fvg.firstTouchedIndex !== null &&
+        fvg.firstTouchedIndex !== undefined &&
+        fvg.firstTouchedIndex < index - 1
+      ) {
+        continue;
+      }
 
       if (
         !bullishTrigger &&
@@ -450,6 +479,14 @@ export function evaluateCausalIctBarTriggers(
       if (index - ob.index > 55) break;
       const mitigatedBefore = ob.mitigatedIndex !== null && ob.mitigatedIndex < index;
       if (mitigatedBefore) continue;
+      if (
+        options.freshZoneOnly &&
+        ob.firstTouchedIndex !== null &&
+        ob.firstTouchedIndex !== undefined &&
+        ob.firstTouchedIndex < index - 1
+      ) {
+        continue;
+      }
 
       if (
         !bullishTrigger &&

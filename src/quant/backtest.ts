@@ -72,7 +72,7 @@ export const INTRADAY_ICT_SNIPER_PRESET: MaStrategyConfig = {
   takeProfitPct: 0, // Governed by structural TP1 (50% partial + breakeven) & TP2
   atrFilterEnabled: true,
   atrPeriod: 14,
-  commissionBps: 2, // Maker limit fee
+  commissionBps: 4, // Realistic close-confirmation fee (Binance taker ~4-5 bps)
   slippageBps: 1,
   initialCapital: 100000,
   allowShort: true,
@@ -269,11 +269,11 @@ export function runMaTrendBacktest(
     position.quantity -= closeQty;
     position.entryFee -= allocEntryFee;
     position.tp1Hit = true;
-    // Move remaining stop to breakeven (covering tiny fee buffer)
+    // Move remaining stop to true breakeven (covering round-trip fees + exit slippage so BE exits stay >= $0)
     position.stopPrice =
       position.side === 'LONG'
-        ? position.entryPrice * (1 + feeRate * 2)
-        : position.entryPrice * (1 - feeRate * 2);
+        ? position.entryPrice * (1 + feeRate * 2.2 + slipRate * 1.2)
+        : position.entryPrice * (1 - feeRate * 2.2 - slipRate * 1.2);
     position.breakevenArmed = true;
   };
 
@@ -388,14 +388,20 @@ export function runMaTrendBacktest(
     }
   ) => {
     const bar = candles[idx];
-    const maxAllocCash = cash * (config.positionSizePct / 100);
+    const baseAllocCash = cash * (config.positionSizePct / 100);
+    // When risk-based sizing (以损定仓) is active, relax notional cap to 95% (1x full equity)
+    // so tight structural stops can achieve constant 1R dollar risk instead of clipping at 40%.
+    const maxAllocCash =
+      plan?.riskBudgetPct && plan.riskBudgetPct > 0
+        ? cash * Math.max(config.positionSizePct / 100, 0.95)
+        : baseAllocCash;
     if (maxAllocCash <= 10) return;
 
     const execPrice =
       side === 'LONG' ? rawEntryPrice * (1 + slipRate) : rawEntryPrice * (1 - slipRate);
     const stopPrice = plan?.stopPrice ?? null;
 
-    let allocCash = maxAllocCash;
+    let allocCash = baseAllocCash;
     if (
       plan?.riskBudgetPct &&
       plan.riskBudgetPct > 0 &&
@@ -405,7 +411,7 @@ export function runMaTrendBacktest(
       const stopDistRatio = Math.abs(execPrice - stopPrice) / Math.max(execPrice, 1e-8);
       if (stopDistRatio > 0.001) {
         const riskUsd = cash * (plan.riskBudgetPct / 100);
-        const riskSizedNotional = riskUsd / Math.max(stopDistRatio, 0.004);
+        const riskSizedNotional = riskUsd / Math.max(stopDistRatio, 0.003);
         allocCash = Math.min(maxAllocCash, riskSizedNotional);
       }
     }
@@ -500,54 +506,58 @@ export function runMaTrendBacktest(
       const safeAtr = atr && atr > 0 ? atr : bar.close * 0.012;
 
       if (mode === 'SWING_VOL_TREND') {
-        // Update excursion trackers
-        curPos.highestSinceEntry = Math.max(curPos.highestSinceEntry, bar.high);
-        curPos.lowestSinceEntry = Math.min(curPos.lowestSinceEntry, bar.low);
-
+        // Strictly check prior bar's stopPrice FIRST before updating this bar's high/low excursion
+        // so an explosive bullish bar (low dip -> huge rally) never raises its own Chandelier stop and self-kills!
         if (curPos.side === 'LONG') {
           const activeStop =
-            curPos.stopPrice ?? curPos.entryPrice * (1 - Math.max(config.stopLossPct, 3) / 100);
-          // Arm breakeven at +1.5R
-          if (!curPos.breakevenArmed && bar.high >= curPos.entryPrice + 1.5 * curPos.initialRisk) {
-            curPos.breakevenArmed = true;
-            curPos.stopPrice = Math.max(activeStop, curPos.entryPrice * (1 + feeRate * 2));
-          }
-          // Chandelier Trailing Stop (3.0x ATR below highest high) once profitable
-          const chandelierStop = curPos.highestSinceEntry - 3.0 * safeAtr;
-          if (chandelierStop > (curPos.stopPrice ?? activeStop)) {
-            curPos.stopPrice = chandelierStop;
-          }
-          const finalStop = curPos.stopPrice ?? activeStop;
-          if (bar.low <= finalStop) {
-            const isTrailingProfit = finalStop >= curPos.entryPrice;
+            curPos.stopPrice ?? curPos.entryPrice * (1 - Math.max(config.stopLossPct, 12) / 100);
+          if (bar.low <= activeStop) {
+            const isTrailingProfit = activeStop >= curPos.entryPrice;
             closePosition(
               i,
-              finalStop,
+              activeStop,
               isTrailingProfit ? 'TRAILING_STOP' : 'STOP_LOSS',
               isTrailingProfit ? '吊灯止盈' : '结构止损'
             );
+          } else {
+            curPos.highestSinceEntry = Math.max(curPos.highestSinceEntry, bar.high);
+            if (!curPos.breakevenArmed && bar.high >= curPos.entryPrice + 1.5 * curPos.initialRisk) {
+              curPos.breakevenArmed = true;
+              curPos.stopPrice = Math.max(
+                activeStop,
+                curPos.entryPrice * (1 + feeRate * 2.2 + slipRate * 1.2)
+              );
+            }
+            const chandelierStop = curPos.highestSinceEntry - 3.0 * safeAtr;
+            if (chandelierStop > (curPos.stopPrice ?? activeStop)) {
+              curPos.stopPrice = chandelierStop;
+            }
           }
         } else {
-          // SHORT: tighter Chandelier trailing (2.2x ATR above lowest low) to survive crypto V-reversals
+          // SHORT: check prior bar's stopPrice FIRST, then tighten Chandelier trailing (2.2x ATR above lowest low) for next bar
           const activeStop =
-            curPos.stopPrice ?? curPos.entryPrice * (1 + Math.max(config.stopLossPct, 3) / 100);
-          if (!curPos.breakevenArmed && bar.low <= curPos.entryPrice - 1.5 * curPos.initialRisk) {
-            curPos.breakevenArmed = true;
-            curPos.stopPrice = Math.min(activeStop, curPos.entryPrice * (1 - feeRate * 2));
-          }
-          const chandelierStop = curPos.lowestSinceEntry + 2.2 * safeAtr;
-          if (chandelierStop < (curPos.stopPrice ?? activeStop)) {
-            curPos.stopPrice = chandelierStop;
-          }
-          const finalStop = curPos.stopPrice ?? activeStop;
-          if (bar.high >= finalStop) {
-            const isTrailingProfit = finalStop <= curPos.entryPrice;
+            curPos.stopPrice ?? curPos.entryPrice * (1 + Math.max(config.stopLossPct, 12) / 100);
+          if (bar.high >= activeStop) {
+            const isTrailingProfit = activeStop <= curPos.entryPrice;
             closePosition(
               i,
-              finalStop,
+              activeStop,
               isTrailingProfit ? 'TRAILING_STOP' : 'STOP_LOSS',
               isTrailingProfit ? '吊灯平空' : '空单止损'
             );
+          } else {
+            curPos.lowestSinceEntry = Math.min(curPos.lowestSinceEntry, bar.low);
+            if (!curPos.breakevenArmed && bar.low <= curPos.entryPrice - 1.5 * curPos.initialRisk) {
+              curPos.breakevenArmed = true;
+              curPos.stopPrice = Math.min(
+                activeStop,
+                curPos.entryPrice * (1 - feeRate * 2.2 - slipRate * 1.2)
+              );
+            }
+            const chandelierStop = curPos.lowestSinceEntry + 2.2 * safeAtr;
+            if (chandelierStop < (curPos.stopPrice ?? activeStop)) {
+              curPos.stopPrice = chandelierStop;
+            }
           }
         }
       } else if (mode === 'INTRADAY_ICT_SNIPER') {
@@ -703,28 +713,28 @@ export function runMaTrendBacktest(
               ...candles.slice(Math.max(0, i - 10), i + 1).map((c) => c.low)
             );
             const rawStop = Math.min(bar.close - 2.2 * safeAtr, recentLow * 0.998);
-            const maxStopFloor = bar.close * (1 - Math.max(config.stopLossPct, 3) / 100);
+            const maxStopFloor = bar.close * (1 - Math.max(config.stopLossPct, 12) / 100);
             const stopPrice = Math.max(rawStop, maxStopFloor);
             openPosition(
               i,
               'LONG',
               bar.close,
               breakoutLong ? '波动突破多' : 'EMA20浅回踩多',
-              { stopPrice, tp1Price: null, tp2Price: null }
+              { stopPrice, tp1Price: null, tp2Price: null, riskBudgetPct: 1.2 }
             );
           } else if (breakoutShort || shallowPullbackShort) {
             const recentHigh = Math.max(
               ...candles.slice(Math.max(0, i - 10), i + 1).map((c) => c.high)
             );
             const rawStop = Math.max(bar.close + 2.2 * safeAtr, recentHigh * 1.002);
-            const maxStopCap = bar.close * (1 + Math.max(config.stopLossPct, 3) / 100);
+            const maxStopCap = bar.close * (1 + Math.max(config.stopLossPct, 12) / 100);
             const stopPrice = Math.min(rawStop, maxStopCap);
             openPosition(
               i,
               'SHORT',
               bar.close,
               breakoutShort ? '波动跌破空' : 'EMA20反抽空',
-              { stopPrice, tp1Price: null, tp2Price: null }
+              { stopPrice, tp1Price: null, tp2Price: null, riskBudgetPct: 1.2 }
             );
           }
         }
@@ -735,6 +745,7 @@ export function runMaTrendBacktest(
           useOrderBlock: config.ictUseOrderBlockEntry ?? true,
           useLiquiditySweep: config.ictUseLiquiditySweep ?? true,
           requireDiscountPremium: config.ictRequireDiscountPremium ?? true,
+          freshZoneOnly: true,
         });
 
         // No MA golden-cross chasing; only liquidity sweep reversals or fresh FVG/OB pullback after displacement
@@ -808,8 +819,8 @@ export function runMaTrendBacktest(
             ? isShortSweep && dealingPct >= 72 && isShortChochConfirmed
             : isShortSweep || rawShortFvgOb;
 
-          // Structural stop ceiling allows real OB/sweep-wick + 0.35xATR breathing room (never clamped to 1.5%),
-          // while risk-based sizing (1.0% risk budget per trade) keeps dollar risk strictly bounded.
+          // Structural stop uses tight sweep-wick / OB extreme + 0.12xATR cushion (0.35xATR floor prevents zero-div on tiny dojis)
+          // while risk-based sizing (0.5% risk budget per trade up to 95% notional) keeps 1R dollar weight strictly uniform.
           const maxStructuralStopPct = Math.max(config.stopLossPct * 2.5, 4.5);
 
           if (allowLong) {
@@ -817,8 +828,8 @@ export function runMaTrendBacktest(
               ...candles.slice(Math.max(0, i - 6), i + 1).map((c) => c.low)
             );
             const structuralStop = isLongSweep
-              ? Math.min(bar.low - 0.35 * safeAtr, bar.close - 0.9 * safeAtr)
-              : Math.min(recentLow - 0.35 * safeAtr, bar.close - 0.9 * safeAtr);
+              ? Math.min(bar.low - 0.12 * safeAtr, bar.close - 0.35 * safeAtr)
+              : Math.min(recentLow - 0.12 * safeAtr, bar.close - 0.35 * safeAtr);
             const risk = bar.close - structuralStop;
             if (risk > 0 && (risk / bar.close) * 100 <= maxStructuralStopPct) {
               const unbrokenHigh = findNearestUnbrokenOverheadResistance(i, bar.close);
@@ -842,7 +853,7 @@ export function runMaTrendBacktest(
                     stopPrice: structuralStop,
                     tp1Price: tp1Candidate,
                     tp2Price: tp2Candidate,
-                    riskBudgetPct: 1.0,
+                    riskBudgetPct: 0.5,
                   }
                 );
               }
@@ -852,8 +863,8 @@ export function runMaTrendBacktest(
               ...candles.slice(Math.max(0, i - 6), i + 1).map((c) => c.high)
             );
             const structuralStop = isShortSweep
-              ? Math.max(bar.high + 0.35 * safeAtr, bar.close + 0.9 * safeAtr)
-              : Math.max(recentHigh + 0.35 * safeAtr, bar.close + 0.9 * safeAtr);
+              ? Math.max(bar.high + 0.12 * safeAtr, bar.close + 0.35 * safeAtr)
+              : Math.max(recentHigh + 0.12 * safeAtr, bar.close + 0.35 * safeAtr);
             const risk = structuralStop - bar.close;
             if (risk > 0 && (risk / bar.close) * 100 <= maxStructuralStopPct) {
               const unbrokenLow = findNearestUnbrokenUnderlyingSupport(i, bar.close);
@@ -877,7 +888,7 @@ export function runMaTrendBacktest(
                     stopPrice: structuralStop,
                     tp1Price: tp1Candidate,
                     tp2Price: tp2Candidate,
-                    riskBudgetPct: 1.0,
+                    riskBudgetPct: 0.5,
                   }
                 );
               }
@@ -1124,6 +1135,7 @@ export function detectLatestMaSignal(
     useOrderBlock: config.ictUseOrderBlockEntry ?? true,
     useLiquiditySweep: config.ictUseLiquiditySweep ?? true,
     requireDiscountPremium: mode === 'SWING_VOL_TREND' ? false : (config.ictRequireDiscountPremium ?? true),
+    freshZoneOnly: mode === 'INTRADAY_ICT_SNIPER',
   });
 
   if (mode === 'SWING_VOL_TREND') {
@@ -1143,11 +1155,94 @@ export function detectLatestMaSignal(
   }
 
   if (mode === 'INTRADAY_ICT_SNIPER') {
-    if (ictEval.bullishTrigger?.includes('扫SSL') || (ictEval.bullishTrigger && ictEval.structureBiasAtBar !== 'BEARISH')) {
-      return { signal: 'BUY', fastVal: cf, slowVal: cs, reason: `短线狙击·${ictEval.bullishTrigger}` };
+    const bar = candles[n];
+    const atrSeries = calculateATR(candles, config.atrPeriod);
+    const safeAtr = (atrSeries[n] ?? 0) > 0 ? atrSeries[n]! : bar.close * 0.005;
+    const htfPeriod = candles.length >= 210 ? 200 : Math.max(50, Math.floor(candles.length * 0.4));
+    const htfEma = calculateEMA(closes, htfPeriod);
+    const htfFilterActive = config.htfTrendFilterEnabled ?? true;
+    const currHtf = htfEma[n];
+    const prevHtf = n >= 8 ? htfEma[n - 8] : null;
+    const htfBearish =
+      htfFilterActive &&
+      currHtf !== null &&
+      bar.close < currHtf &&
+      (prevHtf === null || currHtf <= prevHtf * 1.0005);
+    const htfBullish =
+      htfFilterActive &&
+      currHtf !== null &&
+      bar.close > currHtf &&
+      (prevHtf === null || currHtf >= prevHtf * 0.9995);
+
+    const drStart = Math.max(0, n - 40);
+    let drHigh = -Infinity;
+    let drLow = Infinity;
+    for (let k = drStart; k <= n; k++) {
+      if (candles[k].high > drHigh) drHigh = candles[k].high;
+      if (candles[k].low < drLow) drLow = candles[k].low;
     }
-    if (ictEval.bearishTrigger?.includes('扫BSL') || (ictEval.bearishTrigger && ictEval.structureBiasAtBar !== 'BULLISH')) {
-      return { signal: 'SELL', fastVal: cf, slowVal: cs, reason: `短线狙击·${ictEval.bearishTrigger}` };
+    const dealingPct = drHigh > drLow ? ((bar.close - drLow) / (drHigh - drLow)) * 100 : 50;
+
+    const isLongSweep = Boolean(ictEval.bullishTrigger?.includes('扫SSL'));
+    const isLongChoch =
+      Boolean(ictEval.bullishTrigger?.includes('CHoCH')) || ictEval.hasBullishStructureEvent;
+    const rawLong =
+      isLongSweep || (Boolean(ictEval.bullishTrigger) && ictEval.structureBiasAtBar !== 'BEARISH');
+    const allowLong = htfBearish ? isLongSweep && dealingPct <= 28 && isLongChoch : rawLong;
+
+    const isShortSweep = Boolean(ictEval.bearishTrigger?.includes('扫BSL'));
+    const isShortChoch =
+      Boolean(ictEval.bearishTrigger?.includes('CHoCH')) || ictEval.hasBearishStructureEvent;
+    const rawShort =
+      isShortSweep || (Boolean(ictEval.bearishTrigger) && ictEval.structureBiasAtBar !== 'BULLISH');
+    const allowShort = htfBullish ? isShortSweep && dealingPct >= 72 && isShortChoch : rawShort;
+
+    const lookbackStart = Math.max(0, n - 60);
+    if (allowLong) {
+      const recentLow = Math.min(...candles.slice(Math.max(0, n - 6), n + 1).map((c) => c.low));
+      const stop = isLongSweep
+        ? Math.min(bar.low - 0.12 * safeAtr, bar.close - 0.35 * safeAtr)
+        : Math.min(recentLow - 0.12 * safeAtr, bar.close - 0.35 * safeAtr);
+      const risk = bar.close - stop;
+      let nearestHigh: number | null = null;
+      for (const s of ict.swings) {
+        if (s.kind !== 'HIGH' || s.index >= n || s.index < lookbackStart || s.price <= bar.close * 1.001) continue;
+        let broken = false;
+        for (let k = s.index + 1; k <= n; k++) {
+          if (candles[k].high > s.price * 1.001) {
+            broken = true;
+            break;
+          }
+        }
+        if (!broken && (nearestHigh === null || s.price < nearestHigh)) nearestHigh = s.price;
+      }
+      const tp1 = nearestHigh !== null ? nearestHigh * 0.999 : bar.close + risk * 1.35;
+      if (risk > 0 && (tp1 - bar.close) / risk >= 1.0) {
+        return { signal: 'BUY', fastVal: cf, slowVal: cs, reason: `短线狙击·${ictEval.bullishTrigger}` };
+      }
+    }
+    if (allowShort) {
+      const recentHigh = Math.max(...candles.slice(Math.max(0, n - 6), n + 1).map((c) => c.high));
+      const stop = isShortSweep
+        ? Math.max(bar.high + 0.12 * safeAtr, bar.close + 0.35 * safeAtr)
+        : Math.max(recentHigh + 0.12 * safeAtr, bar.close + 0.35 * safeAtr);
+      const risk = stop - bar.close;
+      let nearestLow: number | null = null;
+      for (const s of ict.swings) {
+        if (s.kind !== 'LOW' || s.index >= n || s.index < lookbackStart || s.price >= bar.close * 0.999) continue;
+        let broken = false;
+        for (let k = s.index + 1; k <= n; k++) {
+          if (candles[k].low < s.price * 0.999) {
+            broken = true;
+            break;
+          }
+        }
+        if (!broken && (nearestLow === null || s.price > nearestLow)) nearestLow = s.price;
+      }
+      const tp1 = nearestLow !== null ? nearestLow * 1.001 : bar.close - risk * 1.35;
+      if (risk > 0 && (bar.close - tp1) / risk >= 1.0) {
+        return { signal: 'SELL', fastVal: cf, slowVal: cs, reason: `短线狙击·${ictEval.bearishTrigger}` };
+      }
     }
     return { signal: 'HOLD', fastVal: cf, slowVal: cs };
   }

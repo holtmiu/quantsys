@@ -39,6 +39,15 @@ import {
   TRANSFER_DIRECTION_META,
   VALID_TRANSFER_DIRECTIONS,
 } from '../quant/walletTransfer.ts';
+import {
+  aggregateUnifiedPnlLedger,
+  classifySpotMarketBucket,
+  type FuturesIncomeLedgerInput,
+  type FuturesOpenPositionInput,
+  type FuturesTradeLedgerInput,
+  type SpotAssetLedgerInput,
+} from '../quant/pnlLedger.ts';
+import type { UnifiedPnlCapitalFlowSummary, UnifiedPnlLedgerPayload } from '../quant/types.ts';
 
 export interface SignedHttpRequest {
   url: string;
@@ -258,6 +267,63 @@ export function resolveBinanceFuturesConfig(env: Record<string, string | undefin
   };
 }
 
+export function resolveBinancePapiConfig(env: Record<string, string | undefined>): {
+  useTestnet: boolean;
+  baseUrl: string;
+  usingStaticProxy: boolean;
+  proxyToken: string | undefined;
+  hostLabel: string;
+  environment: 'TESTNET' | 'MAINNET';
+} {
+  const spotCfg = resolveBinanceConfig(env);
+  const papiProxy = parseBinanceProxyBaseUrl(env.BINANCE_PAPI_BASE_URL);
+  const proxyToken = sanitizeSecret(env.BINANCE_PROXY_TOKEN) || undefined;
+
+  if (papiProxy) {
+    const host = new URL(papiProxy).host;
+    return {
+      useTestnet: spotCfg.useTestnet,
+      baseUrl: papiProxy,
+      usingStaticProxy: true,
+      proxyToken,
+      hostLabel: `${host} (统一账户固定IP反代)`,
+      environment: spotCfg.environment,
+    };
+  }
+
+  return {
+    useTestnet: spotCfg.useTestnet,
+    baseUrl: 'https://papi.binance.com',
+    usingStaticProxy: false,
+    proxyToken: undefined,
+    hostLabel: 'papi.binance.com (统一账户)',
+    environment: spotCfg.environment,
+  };
+}
+
+const detectedBinanceAccountModeCache = new Map<string, 'PORTFOLIO_MARGIN' | 'CLASSIC_FUTURES'>();
+
+function getBinanceKeyFingerprint(apiKey: string): string {
+  return crypto.createHash('sha256').update(apiKey || 'anon').digest('hex').slice(0, 16);
+}
+
+function getPreferredBinanceAccountMode(
+  env: Record<string, string | undefined>,
+  apiKey: string
+): 'PORTFOLIO_MARGIN' | 'CLASSIC_FUTURES' | null {
+  const explicit = sanitizeSecret(env.BINANCE_ACCOUNT_MODE).toLowerCase();
+  if (explicit === 'portfolio_margin' || explicit === 'papi' || explicit === 'unified') {
+    return 'PORTFOLIO_MARGIN';
+  }
+  if (explicit === 'classic' || explicit === 'fapi') {
+    return 'CLASSIC_FUTURES';
+  }
+  if (parseBinanceProxyBaseUrl(env.BINANCE_PAPI_BASE_URL)) {
+    return 'PORTFOLIO_MARGIN';
+  }
+  return detectedBinanceAccountModeCache.get(getBinanceKeyFingerprint(apiKey)) ?? null;
+}
+
 function getServerMaxLiveNotional(env: Record<string, string | undefined>): number {
   const parsed = Number(env.MAX_LIVE_ORDER_NOTIONAL_USD);
   if (Number.isFinite(parsed) && parsed > 0) return parsed;
@@ -422,12 +488,24 @@ export function buildBinanceSignedRequest(params: {
     | '/api/v3/myTrades'
     | '/sapi/v1/convert/tradeFlow'
     | '/sapi/v1/asset/transfer'
+    | '/sapi/v1/asset/wallet/balance'
+    | '/sapi/v1/portfolio/account'
     | '/fapi/v1/order'
     | '/fapi/v1/leverage'
     | '/fapi/v1/marginType'
     | '/fapi/v2/account'
     | '/fapi/v2/positionRisk'
-    | '/fapi/v1/userTrades';
+    | '/fapi/v1/userTrades'
+    | '/fapi/v1/income'
+    | '/papi/v1/account'
+    | '/papi/v1/balance'
+    | '/papi/v1/um/account'
+    | '/papi/v1/um/positionRisk'
+    | '/papi/v1/um/order'
+    | '/papi/v1/um/conditional/order'
+    | '/papi/v1/um/leverage'
+    | '/papi/v1/um/income'
+    | '/papi/v1/um/userTrades';
   queryParams: Record<string, string | number>;
   apiKey: string;
   apiSecret: string;
@@ -1593,6 +1671,9 @@ export async function fetchLiveAccountSnapshot(
   let futuresBalances: VenueBalanceItem[] | undefined;
   let futuresSyncStatus: 'OK' | 'NO_PERMISSION' | 'UNAVAILABLE' | undefined;
   let futuresSyncNote: string | undefined;
+  let futuresAccountMode: 'PORTFOLIO_MARGIN' | 'CLASSIC_FUTURES' | undefined;
+  let portfolioMarginUniMMR: number | undefined;
+  let portfolioMarginStatus: string | undefined;
   let earnUsd: number | undefined;
 
   if (venueId === 'binance') {
@@ -1786,147 +1867,537 @@ export async function fetchLiveAccountSnapshot(
       };
     });
 
-    // Best-effort parallel sync of Binance USDT-M Futures positions & wallet margin (never breaks Spot sync)
+    // Best-effort 3-tier Binance Futures & Portfolio Margin (统一账户 / PAPI) sync:
+    // Tier 1: Portfolio Margin PAPI (/papi/v1/account + /papi/v1/balance + /papi/v1/um/positionRisk)
+    // Tier 2: Classic USD-M Futures FAPI (/fapi/v2/account + /fapi/v2/positionRisk)
+    // Tier 3: Mainnet SAPI all-wallet summary (/sapi/v1/asset/wallet/balance + /sapi/v1/portfolio/account)
+    //         via the Spot host/proxy that is already authenticated.
     try {
       const futuresCfg = resolveBinanceFuturesConfig(env);
+      const papiCfg = resolveBinancePapiConfig(env);
       const binanceApiKey = sanitizeSecret(env.BINANCE_API_KEY);
       const binanceApiSecret = sanitizeSecret(env.BINANCE_API_SECRET);
-      const posReq = buildBinanceSignedRequest({
-        method: 'GET',
-        path: '/fapi/v2/positionRisk',
-        queryParams: {},
-        apiKey: binanceApiKey,
-        apiSecret: binanceApiSecret,
-        useTestnet: futuresCfg.useTestnet,
-        baseUrlOverride: futuresCfg.baseUrl,
-        proxyToken: futuresCfg.proxyToken,
-      });
-      const acctReq = buildBinanceSignedRequest({
-        method: 'GET',
-        path: '/fapi/v2/account',
-        queryParams: {},
-        apiKey: binanceApiKey,
-        apiSecret: binanceApiSecret,
-        useTestnet: futuresCfg.useTestnet,
-        baseUrlOverride: futuresCfg.baseUrl,
-        proxyToken: futuresCfg.proxyToken,
-      });
-      const [posSettled, acctSettled] = await Promise.allSettled([
-        sendSignedRequest(posReq, fetchImpl),
-        sendSignedRequest(acctReq, fetchImpl),
-      ]);
+      const keyFp = getBinanceKeyFingerprint(binanceApiKey);
 
-      if (acctSettled.status === 'fulfilled' && acctSettled.value.ok) {
-        futuresSyncStatus = 'OK';
-        const fData = acctSettled.value.data as Record<string, unknown>;
-        let avail = Number(fData.availableBalance ?? 0);
-        let walletBal = Number(fData.totalWalletBalance ?? 0);
-        const unrealized = Number(fData.totalUnrealizedProfit ?? 0);
-        const marginBal = Number(fData.totalMarginBalance ?? 0);
+      const parseUmPositionRows = (rawText: string) => {
+        const parsedRows = JSON.parse(rawText) as unknown;
+        const out: VenuePositionItem[] = [];
+        if (!Array.isArray(parsedRows)) return out;
+        for (const raw of parsedRows as Array<Record<string, string | number>>) {
+          const rawSym = String(raw.symbol ?? '').toUpperCase();
+          const amt = Number(raw.positionAmt ?? 0);
+          if (!rawSym.endsWith('USDT') || !Number.isFinite(amt) || Math.abs(amt) <= 1e-8) {
+            continue;
+          }
+          const base = rawSym.slice(0, -4);
+          const absQty = Math.abs(amt);
+          const entryPx = Number(raw.entryPrice ?? 0);
+          const markPx = Number(raw.markPrice ?? entryPx);
+          const uPnl = Number(raw.unRealizedProfit ?? 0);
+          const lev = Math.max(1, Math.round(Number(raw.leverage ?? 1)));
+          const liqPx = Number(raw.liquidationPrice ?? 0);
+          const notional = absQty * (markPx > 0 ? markPx : entryPx);
+          const margin = lev > 0 ? notional / lev : notional;
+          const uPct = margin > 0 ? Number(((uPnl / margin) * 100).toFixed(2)) : undefined;
+          out.push({
+            symbol: `${base}/USDT:PERP`,
+            quantity: absQty,
+            avgEntryPrice: entryPx,
+            marketValue: Number(notional.toFixed(2)),
+            unrealizedPnl: Number(uPnl.toFixed(2)),
+            unrealizedPnlPct: uPct,
+            side: amt > 0 ? 'LONG' : 'SHORT',
+            marketType: 'FUTURES',
+            leverage: lev,
+            liquidationPrice: Number.isFinite(liqPx) && liqPx > 0 ? liqPx : undefined,
+            costSource: 'EXCHANGE_TRADES',
+          });
+        }
+        return out;
+      };
 
-        if (Array.isArray(fData.assets)) {
-          const parsedFuturesBalances: VenueBalanceItem[] = [];
-          let stableAvail = 0;
-          let stableWallet = 0;
-          for (const a of fData.assets as Array<Record<string, string | number>>) {
-            const code = String(a.asset ?? '').toUpperCase();
-            if (!code) continue;
-            const av = Number(a.availableBalance ?? 0);
-            const wb = Number(a.walletBalance ?? 0);
-            const up = Number(a.unrealizedProfit ?? 0);
-            const initMargin = Number(a.initialMargin ?? 0);
-            if (code === 'USDT' || code === 'USDC' || code === 'FDUSD' || code === 'BFUSD') {
-              if (Number.isFinite(av) && av > 0) stableAvail += av;
-              if (Number.isFinite(wb) && wb > 0) stableWallet += wb;
-            }
-            if ((Number.isFinite(wb) && wb > 1e-8) || (Number.isFinite(av) && av > 1e-8)) {
-              const metaPx = resolveAssetUsdPrice(code, priceMap);
-              const unitPx = metaPx.unitPriceUsd > 0 ? metaPx.unitPriceUsd : STABLECOIN_ASSETS.has(code) ? 1 : 0;
-              const locked = Math.max(0, Number((Math.max(0, wb - av, initMargin)).toFixed(6)));
-              parsedFuturesBalances.push({
-                asset: code,
-                free: Number(Math.max(0, av).toFixed(6)),
-                locked,
-                unitPriceUsd: unitPx,
-                usdValue: Number(((wb + (Number.isFinite(up) ? up : 0)) * (unitPx || 1)).toFixed(2)),
-                unrealizedPnlUsd: Number.isFinite(up) ? Number(up.toFixed(2)) : 0,
-              });
+      let syncedViaPapi = false;
+      let syncedViaFapi = false;
+
+      // Tier 1: Probe Binance Portfolio Margin (统一账户 PAPI) on Mainnet
+      if (binanceCfg.environment === 'MAINNET') {
+        const tryPapiHost = async (baseUrl: string, proxyToken?: string) => {
+          const [acctRes, balRes, posRes] = await Promise.allSettled([
+            sendSignedRequest(
+              buildBinanceSignedRequest({
+                method: 'GET',
+                path: '/papi/v1/account',
+                queryParams: {},
+                apiKey: binanceApiKey,
+                apiSecret: binanceApiSecret,
+                useTestnet: false,
+                baseUrlOverride: baseUrl,
+                proxyToken,
+              }),
+              fetchImpl
+            ),
+            sendSignedRequest(
+              buildBinanceSignedRequest({
+                method: 'GET',
+                path: '/papi/v1/balance',
+                queryParams: {},
+                apiKey: binanceApiKey,
+                apiSecret: binanceApiSecret,
+                useTestnet: false,
+                baseUrlOverride: baseUrl,
+                proxyToken,
+              }),
+              fetchImpl
+            ),
+            sendSignedRequest(
+              buildBinanceSignedRequest({
+                method: 'GET',
+                path: '/papi/v1/um/positionRisk',
+                queryParams: {},
+                apiKey: binanceApiKey,
+                apiSecret: binanceApiSecret,
+                useTestnet: false,
+                baseUrlOverride: baseUrl,
+                proxyToken,
+              }),
+              fetchImpl
+            ),
+          ]);
+          return { acctRes, balRes, posRes };
+        };
+
+        let papiProbe = await tryPapiHost(papiCfg.baseUrl, papiCfg.proxyToken);
+
+        // If direct papi.binance.com was rejected (e.g. IP whitelist) and user has a Spot static proxy,
+        // test whether the same reverse proxy forwards /papi/* paths.
+        if (
+          (papiProbe.acctRes.status !== 'fulfilled' || !papiProbe.acctRes.value.ok) &&
+          !papiCfg.usingStaticProxy &&
+          binanceCfg.usingStaticProxy &&
+          binanceCfg.baseUrl !== papiCfg.baseUrl
+        ) {
+          const proxyPapiProbe = await tryPapiHost(binanceCfg.baseUrl, binanceCfg.proxyToken);
+          if (proxyPapiProbe.acctRes.status === 'fulfilled' && proxyPapiProbe.acctRes.value.ok) {
+            papiProbe = proxyPapiProbe;
+          }
+        }
+
+        if (papiProbe.acctRes.status === 'fulfilled' && papiProbe.acctRes.value.ok) {
+          const pData = papiProbe.acctRes.value.data as Record<string, unknown>;
+          const accountEquity = Number(pData.accountEquity ?? 0);
+          const actualEquity = Number(pData.actualEquity ?? 0);
+          const totalAvail = Number(pData.totalAvailableBalance ?? 0);
+          const virtualMaxWithdraw = Number(pData.virtualMaxWithdrawAmount ?? 0);
+          const initialMargin = Number(pData.accountInitialMargin ?? 0);
+          const uniMMR = Number(pData.uniMMR ?? 0);
+          const pmStatus = typeof pData.accountStatus === 'string' ? pData.accountStatus : undefined;
+
+          const parsedPapiBalances: VenueBalanceItem[] = [];
+          let sumBalanceUsd = 0;
+          let sumUnrealizedUsd = 0;
+
+          if (papiProbe.balRes.status === 'fulfilled' && papiProbe.balRes.value.ok) {
+            try {
+              const rawBals = JSON.parse(papiProbe.balRes.value.text) as unknown;
+              if (Array.isArray(rawBals)) {
+                for (const row of rawBals as Array<Record<string, string | number>>) {
+                  const code = String(row.asset ?? '').toUpperCase();
+                  if (!code) continue;
+                  const totalWallet = Number(row.totalWalletBalance ?? 0);
+                  const umWallet = Number(row.umWalletBalance ?? 0);
+                  const umUnreal = Number(row.umUnrealizedPNL ?? 0);
+                  const cmWallet = Number(row.cmWalletBalance ?? 0);
+                  const cmUnreal = Number(row.cmUnrealizedPNL ?? 0);
+                  const crossFree = Number(row.crossMarginFree ?? 0);
+                  const crossLocked = Number(row.crossMarginLocked ?? 0);
+                  const effectiveTotal = Number.isFinite(totalWallet) && Math.abs(totalWallet) > 1e-8
+                    ? totalWallet
+                    : umWallet + cmWallet + crossFree + crossLocked;
+                  const totalUnreal = (Number.isFinite(umUnreal) ? umUnreal : 0) + (Number.isFinite(cmUnreal) ? cmUnreal : 0);
+                  if (Math.abs(effectiveTotal) <= 1e-8 && Math.abs(totalUnreal) <= 1e-8) continue;
+
+                  const metaPx = resolveAssetUsdPrice(code, priceMap);
+                  const unitPx =
+                    metaPx.unitPriceUsd > 0
+                      ? metaPx.unitPriceUsd
+                      : STABLECOIN_ASSETS.has(code) || code === 'BFUSD' || code === 'BNFCR'
+                        ? 1
+                        : 0;
+                  const usdVal = (effectiveTotal + totalUnreal) * (unitPx || 1);
+                  sumBalanceUsd += Math.max(0, usdVal);
+                  sumUnrealizedUsd += totalUnreal * (unitPx || 1);
+                  const lockedEst = Math.max(0, Number(Math.max(0, crossLocked, effectiveTotal - Math.max(0, crossFree + umWallet)).toFixed(6)));
+                  parsedPapiBalances.push({
+                    asset: code,
+                    free: Number(Math.max(0, effectiveTotal - lockedEst).toFixed(6)),
+                    locked: lockedEst,
+                    unitPriceUsd: unitPx,
+                    usdValue: Number(usdVal.toFixed(2)),
+                    unrealizedPnlUsd: Number((totalUnreal * (unitPx || 1)).toFixed(2)),
+                    category: 'FUTURES',
+                  });
+                }
+              }
+            } catch {
+              // Ignore non-JSON balance payload
             }
           }
-          parsedFuturesBalances.sort((a, b) => (b.usdValue ?? 0) - (a.usdValue ?? 0));
-          futuresBalances = parsedFuturesBalances;
-          if ((!Number.isFinite(avail) || avail <= 0) && stableAvail > 0) avail = stableAvail;
-          if (walletBal <= 0 && stableWallet > 0) walletBal = stableWallet;
-        }
 
-        if (Number.isFinite(avail)) {
-          futuresAvailableUsd = Number(Math.max(0, avail).toFixed(2));
+          let papiUmPositions: VenuePositionItem[] = [];
+          if (papiProbe.posRes.status === 'fulfilled' && papiProbe.posRes.value.ok) {
+            try {
+              papiUmPositions = parseUmPositionRows(papiProbe.posRes.value.text);
+            } catch {
+              // Ignore malformed positionRisk
+            }
+          }
+
+          const effectiveEquity =
+            Number.isFinite(accountEquity) && accountEquity > 0
+              ? accountEquity
+              : Number.isFinite(actualEquity) && actualEquity > 0
+                ? actualEquity
+                : sumBalanceUsd;
+
+          if (effectiveEquity > 0 || parsedPapiBalances.length > 0 || papiUmPositions.length > 0) {
+            syncedViaPapi = true;
+            futuresAccountMode = 'PORTFOLIO_MARGIN';
+            futuresSyncStatus = 'OK';
+            detectedBinanceAccountModeCache.set(keyFp, 'PORTFOLIO_MARGIN');
+            if (Number.isFinite(uniMMR) && uniMMR > 0) {
+              portfolioMarginUniMMR = Number(uniMMR.toFixed(2));
+            }
+            if (pmStatus) {
+              portfolioMarginStatus = pmStatus;
+            }
+            parsedPapiBalances.sort((a, b) => (b.usdValue ?? 0) - (a.usdValue ?? 0));
+            futuresBalances = parsedPapiBalances;
+
+            const availCandidate =
+              Number.isFinite(totalAvail) && totalAvail > 0
+                ? totalAvail
+                : Number.isFinite(virtualMaxWithdraw) && virtualMaxWithdraw > 0
+                  ? virtualMaxWithdraw
+                  : Math.max(0, effectiveEquity - (Number.isFinite(initialMargin) ? initialMargin : 0));
+
+            futuresAvailableUsd = Number(Math.max(0, availCandidate).toFixed(2));
+            futuresWalletBalanceUsd = Number(Math.max(0, effectiveEquity).toFixed(2));
+            const posUnrealSum = papiUmPositions.reduce((s, p) => s + (p.unrealizedPnl ?? 0), 0);
+            futuresUnrealizedPnlUsd = Number(
+              (Math.abs(sumUnrealizedUsd) > 1e-6 ? sumUnrealizedUsd : posUnrealSum).toFixed(2)
+            );
+            equityAcc += effectiveEquity;
+            for (const p of papiUmPositions) {
+              positions.push(p);
+            }
+          }
         }
-        if (Number.isFinite(walletBal)) {
-          futuresWalletBalanceUsd = Number(Math.max(0, walletBal).toFixed(2));
-        }
-        if (Number.isFinite(unrealized)) {
-          futuresUnrealizedPnlUsd = Number(unrealized.toFixed(2));
-        }
-        const futuresEquityContribution =
-          Number.isFinite(marginBal) && marginBal > 0
-            ? marginBal
-            : Math.max(0, (Number.isFinite(walletBal) ? walletBal : 0) + (Number.isFinite(unrealized) ? unrealized : 0));
-        if (futuresEquityContribution > 0) {
-          equityAcc += futuresEquityContribution;
-        }
-      } else if (acctSettled.status === 'fulfilled') {
-        const fCode = acctSettled.value.data.code !== undefined ? Number(acctSettled.value.data.code) : null;
-        if (fCode === -2015 || acctSettled.value.status === 401 || acctSettled.value.status === 403) {
-          futuresSyncStatus = 'NO_PERMISSION';
-          futuresSyncNote =
-            '尚未同步 U本位合约余额：请在币安 API 管理中勾选「允许合约」，若使用 IP 白名单请配置 BINANCE_FUTURES_BASE_URL 指向合约反代。';
-        } else {
-          futuresSyncStatus = 'UNAVAILABLE';
-          futuresSyncNote = `U本位合约接口暂未响应 (HTTP ${acctSettled.value.status})，现货余额已正常同步。`;
-        }
-      } else {
-        futuresSyncStatus = 'UNAVAILABLE';
-        futuresSyncNote = 'U本位合约接口连接超时，现货余额已正常同步。';
       }
 
-      if (posSettled.status === 'fulfilled' && posSettled.value.ok) {
-        const parsedRows = JSON.parse(posSettled.value.text) as unknown;
-        if (Array.isArray(parsedRows)) {
-          for (const raw of parsedRows as Array<Record<string, string | number>>) {
-            const rawSym = String(raw.symbol ?? '').toUpperCase();
-            const amt = Number(raw.positionAmt ?? 0);
-            if (!rawSym.endsWith('USDT') || !Number.isFinite(amt) || Math.abs(amt) <= 1e-8) {
-              continue;
+      // Tier 2: Classic USD-M Futures FAPI (/fapi/v2/account + /fapi/v2/positionRisk)
+      if (!syncedViaPapi) {
+        const posReq = buildBinanceSignedRequest({
+          method: 'GET',
+          path: '/fapi/v2/positionRisk',
+          queryParams: {},
+          apiKey: binanceApiKey,
+          apiSecret: binanceApiSecret,
+          useTestnet: futuresCfg.useTestnet,
+          baseUrlOverride: futuresCfg.baseUrl,
+          proxyToken: futuresCfg.proxyToken,
+        });
+        const acctReq = buildBinanceSignedRequest({
+          method: 'GET',
+          path: '/fapi/v2/account',
+          queryParams: {},
+          apiKey: binanceApiKey,
+          apiSecret: binanceApiSecret,
+          useTestnet: futuresCfg.useTestnet,
+          baseUrlOverride: futuresCfg.baseUrl,
+          proxyToken: futuresCfg.proxyToken,
+        });
+        const [posSettled, acctSettled] = await Promise.allSettled([
+          sendSignedRequest(posReq, fetchImpl),
+          sendSignedRequest(acctReq, fetchImpl),
+        ]);
+
+        if (acctSettled.status === 'fulfilled' && acctSettled.value.ok) {
+          const fData = acctSettled.value.data as Record<string, unknown>;
+          let avail = Number(fData.availableBalance ?? 0);
+          let walletBal = Number(fData.totalWalletBalance ?? 0);
+          const unrealized = Number(fData.totalUnrealizedProfit ?? 0);
+          const marginBal = Number(fData.totalMarginBalance ?? 0);
+
+          const parsedFuturesBalances: VenueBalanceItem[] = [];
+          if (Array.isArray(fData.assets)) {
+            let stableAvail = 0;
+            let stableWallet = 0;
+            for (const a of fData.assets as Array<Record<string, string | number>>) {
+              const code = String(a.asset ?? '').toUpperCase();
+              if (!code) continue;
+              const av = Number(a.availableBalance ?? 0);
+              const wb = Number(a.walletBalance ?? 0);
+              const up = Number(a.unrealizedProfit ?? 0);
+              const initMargin = Number(a.initialMargin ?? 0);
+              if (code === 'USDT' || code === 'USDC' || code === 'FDUSD' || code === 'BFUSD') {
+                if (Number.isFinite(av) && av > 0) stableAvail += av;
+                if (Number.isFinite(wb) && wb > 0) stableWallet += wb;
+              }
+              if ((Number.isFinite(wb) && wb > 1e-8) || (Number.isFinite(av) && av > 1e-8)) {
+                const metaPx = resolveAssetUsdPrice(code, priceMap);
+                const unitPx = metaPx.unitPriceUsd > 0 ? metaPx.unitPriceUsd : STABLECOIN_ASSETS.has(code) ? 1 : 0;
+                const locked = Math.max(0, Number((Math.max(0, wb - av, initMargin)).toFixed(6)));
+                parsedFuturesBalances.push({
+                  asset: code,
+                  free: Number(Math.max(0, av).toFixed(6)),
+                  locked,
+                  unitPriceUsd: unitPx,
+                  usdValue: Number(((wb + (Number.isFinite(up) ? up : 0)) * (unitPx || 1)).toFixed(2)),
+                  unrealizedPnlUsd: Number.isFinite(up) ? Number(up.toFixed(2)) : 0,
+                  category: 'FUTURES',
+                });
+              }
             }
-            const base = rawSym.slice(0, -4);
-            const absQty = Math.abs(amt);
-            const entryPx = Number(raw.entryPrice ?? 0);
-            const markPx = Number(raw.markPrice ?? entryPx);
-            const uPnl = Number(raw.unRealizedProfit ?? 0);
-            const lev = Math.max(1, Math.round(Number(raw.leverage ?? 1)));
-            const liqPx = Number(raw.liquidationPrice ?? 0);
-            const notional = absQty * (markPx > 0 ? markPx : entryPx);
-            const margin = lev > 0 ? notional / lev : notional;
-            const uPct = margin > 0 ? Number(((uPnl / margin) * 100).toFixed(2)) : undefined;
-            positions.push({
-              symbol: `${base}/USDT:PERP`,
-              quantity: absQty,
-              avgEntryPrice: entryPx,
-              marketValue: Number(notional.toFixed(2)),
-              unrealizedPnl: Number(uPnl.toFixed(2)),
-              unrealizedPnlPct: uPct,
-              side: amt > 0 ? 'LONG' : 'SHORT',
-              marketType: 'FUTURES',
-              leverage: lev,
-              liquidationPrice: Number.isFinite(liqPx) && liqPx > 0 ? liqPx : undefined,
-              costSource: 'EXCHANGE_TRADES',
-            });
+            parsedFuturesBalances.sort((a, b) => (b.usdValue ?? 0) - (a.usdValue ?? 0));
+            if ((!Number.isFinite(avail) || avail <= 0) && stableAvail > 0) avail = stableAvail;
+            if (walletBal <= 0 && stableWallet > 0) walletBal = stableWallet;
           }
+
+          let fapiPositions: VenuePositionItem[] = [];
+          if (posSettled.status === 'fulfilled' && posSettled.value.ok) {
+            try {
+              fapiPositions = parseUmPositionRows(posSettled.value.text);
+            } catch {
+              // Ignore malformed positionRisk
+            }
+          }
+
+          const futuresEquityContribution =
+            Number.isFinite(marginBal) && marginBal > 0
+              ? marginBal
+              : Math.max(0, (Number.isFinite(walletBal) ? walletBal : 0) + (Number.isFinite(unrealized) ? unrealized : 0));
+
+          if (futuresEquityContribution > 0 || parsedFuturesBalances.length > 0 || fapiPositions.length > 0) {
+            syncedViaFapi = true;
+            futuresAccountMode = 'CLASSIC_FUTURES';
+            futuresSyncStatus = 'OK';
+            detectedBinanceAccountModeCache.set(keyFp, 'CLASSIC_FUTURES');
+            futuresBalances = parsedFuturesBalances;
+            if (Number.isFinite(avail)) {
+              futuresAvailableUsd = Number(Math.max(0, avail).toFixed(2));
+            }
+            if (Number.isFinite(walletBal)) {
+              futuresWalletBalanceUsd = Number(Math.max(0, walletBal).toFixed(2));
+            }
+            if (Number.isFinite(unrealized)) {
+              futuresUnrealizedPnlUsd = Number(unrealized.toFixed(2));
+            }
+            if (futuresEquityContribution > 0) {
+              equityAcc += futuresEquityContribution;
+            }
+            for (const p of fapiPositions) {
+              positions.push(p);
+            }
+          } else {
+            // Classic FAPI returned 200 OK with $0 — still allow Tier 3 SAPI check in case user upgraded to Portfolio Margin!
+            futuresSyncStatus = 'OK';
+            futuresAvailableUsd = 0;
+            futuresWalletBalanceUsd = 0;
+            futuresUnrealizedPnlUsd = 0;
+            futuresBalances = [];
+          }
+        } else if (acctSettled.status === 'fulfilled') {
+          const fCode = acctSettled.value.data.code !== undefined ? Number(acctSettled.value.data.code) : null;
+          if (fCode === -2015 || acctSettled.value.status === 401 || acctSettled.value.status === 403) {
+            futuresSyncStatus = 'NO_PERMISSION';
+            futuresSyncNote =
+              '尚未直连合约/统一账户接口：请在币安 API 管理中勾选「允许合约 / 统一账户」，若使用 IP 白名单请配置 BINANCE_PAPI_BASE_URL（统一账户 papi.binance.com）或 BINANCE_FUTURES_BASE_URL（普通合约 fapi.binance.com）。';
+          } else {
+            futuresSyncStatus = 'UNAVAILABLE';
+            futuresSyncNote = `合约/统一账户接口暂未响应 (HTTP ${acctSettled.value.status})，现货余额已正常同步。`;
+          }
+        } else {
+          futuresSyncStatus = 'UNAVAILABLE';
+          futuresSyncNote = '合约/统一账户接口连接超时，现货余额已正常同步。';
+        }
+      }
+
+      // Tier 3: Mainnet SAPI All-Wallet Balance & Portfolio Margin Account Summary on Spot Host/Proxy.
+      // Works even when papi.binance.com & fapi.binance.com are blocked by Binance IP Whitelist,
+      // because it rides on api.binance.com (BINANCE_API_BASE_URL) which already authenticated!
+      if (!syncedViaPapi && !syncedViaFapi && binanceCfg.environment === 'MAINNET') {
+        const [walletSettled, sapiPmSettled] = await Promise.allSettled([
+          sendSignedRequest(
+            buildBinanceSignedRequest({
+              method: 'GET',
+              path: '/sapi/v1/asset/wallet/balance',
+              queryParams: { quoteAsset: 'USDT' },
+              apiKey: binanceApiKey,
+              apiSecret: binanceApiSecret,
+              useTestnet: false,
+              baseUrlOverride: binanceCfg.baseUrl,
+              proxyToken: binanceCfg.proxyToken,
+            }),
+            fetchImpl
+          ),
+          sendSignedRequest(
+            buildBinanceSignedRequest({
+              method: 'GET',
+              path: '/sapi/v1/portfolio/account',
+              queryParams: {},
+              apiKey: binanceApiKey,
+              apiSecret: binanceApiSecret,
+              useTestnet: false,
+              baseUrlOverride: binanceCfg.baseUrl,
+              proxyToken: binanceCfg.proxyToken,
+            }),
+            fetchImpl
+          ),
+        ]);
+
+        let pmEquityFromSapi = 0;
+        let pmAvailFromSapi = 0;
+        let detectedPmViaSapi = false;
+        const walletBreakdownRows: VenueBalanceItem[] = [];
+
+        if (sapiPmSettled.status === 'fulfilled' && sapiPmSettled.value.ok) {
+          const sp = sapiPmSettled.value.data as Record<string, unknown>;
+          const eq = Number(sp.accountEquity ?? 0);
+          const actualEq = Number(sp.actualEquity ?? 0);
+          const initM = Number(sp.accountInitialMargin ?? 0);
+          const mmr = Number(sp.uniMMR ?? 0);
+          const st = typeof sp.accountStatus === 'string' ? sp.accountStatus : undefined;
+          const bestEq = Number.isFinite(actualEq) && actualEq > 0 ? actualEq : Number.isFinite(eq) && eq > 0 ? eq : 0;
+          if (bestEq > 0) {
+            const effectiveCollateral = Number.isFinite(eq) && eq > 0 ? eq : bestEq;
+            pmEquityFromSapi = bestEq;
+            pmAvailFromSapi = Math.max(
+              0,
+              Math.min(bestEq, effectiveCollateral - (Number.isFinite(initM) ? initM : 0))
+            );
+            detectedPmViaSapi = true;
+            if (Number.isFinite(mmr) && mmr > 0) portfolioMarginUniMMR = Number(mmr.toFixed(2));
+            if (st) portfolioMarginStatus = st;
+          }
+        }
+
+        if (walletSettled.status === 'fulfilled' && walletSettled.value.ok) {
+          try {
+            const rawWallets = JSON.parse(walletSettled.value.text) as unknown;
+            if (Array.isArray(rawWallets)) {
+              let pmWalletVal = 0;
+              let umWalletVal = 0;
+              let cmWalletVal = 0;
+              let crossMarginVal = 0;
+
+              for (const w of rawWallets as Array<{ activate?: boolean; balance?: string | number; walletName?: string }>) {
+                const name = String(w.walletName ?? '').trim();
+                const lower = name.toLowerCase();
+                const balUsdt = Number(w.balance ?? 0);
+                if (!Number.isFinite(balUsdt) || balUsdt <= 1e-6) continue;
+
+                if (lower.includes('portfolio') || lower.includes('unified')) {
+                  pmWalletVal += balUsdt;
+                } else if (lower.includes('usd') && lower.includes('future')) {
+                  umWalletVal += balUsdt;
+                } else if (lower.includes('coin') && lower.includes('future')) {
+                  cmWalletVal += balUsdt;
+                } else if (lower.includes('cross margin')) {
+                  crossMarginVal += balUsdt;
+                }
+              }
+
+              // Portfolio Margin accounts either report a dedicated "Portfolio Margin" wallet
+              // or report their unified collateral under "USDⓈ-M Futures" / "Cross Margin".
+              if (pmWalletVal > 0) {
+                detectedPmViaSapi = true;
+                if (pmEquityFromSapi <= 0) {
+                  pmEquityFromSapi = pmWalletVal;
+                  pmAvailFromSapi = pmWalletVal;
+                }
+                walletBreakdownRows.push({
+                  asset: 'USDT',
+                  free: Number(pmAvailFromSapi.toFixed(2)),
+                  locked: Number(Math.max(0, pmEquityFromSapi - pmAvailFromSapi).toFixed(2)),
+                  unitPriceUsd: 1,
+                  usdValue: Number(pmEquityFromSapi.toFixed(2)),
+                  category: 'FUTURES',
+                });
+              } else if (umWalletVal > 0 || cmWalletVal > 0 || crossMarginVal > 0) {
+                const combinedFut = umWalletVal + cmWalletVal + (detectedPmViaSapi || crossMarginVal > 0 ? crossMarginVal : 0);
+                if (crossMarginVal > 0 && umWalletVal > 0) {
+                  detectedPmViaSapi = true;
+                }
+                if (pmEquityFromSapi <= 0) {
+                  pmEquityFromSapi = combinedFut;
+                  pmAvailFromSapi = combinedFut;
+                }
+                if (umWalletVal > 0) {
+                  walletBreakdownRows.push({
+                    asset: 'UM_USDT',
+                    free: Number(umWalletVal.toFixed(2)),
+                    locked: 0,
+                    unitPriceUsd: 1,
+                    usdValue: Number(umWalletVal.toFixed(2)),
+                    category: 'FUTURES',
+                  });
+                }
+                if (crossMarginVal > 0) {
+                  walletBreakdownRows.push({
+                    asset: 'PM_MARGIN',
+                    free: Number(crossMarginVal.toFixed(2)),
+                    locked: 0,
+                    unitPriceUsd: 1,
+                    usdValue: Number(crossMarginVal.toFixed(2)),
+                    category: 'FUTURES',
+                  });
+                }
+                if (cmWalletVal > 0) {
+                  walletBreakdownRows.push({
+                    asset: 'CM_FUTURES',
+                    free: Number(cmWalletVal.toFixed(2)),
+                    locked: 0,
+                    unitPriceUsd: 1,
+                    usdValue: Number(cmWalletVal.toFixed(2)),
+                    category: 'FUTURES',
+                  });
+                }
+              }
+            }
+          } catch {
+            // Ignore malformed wallet/balance JSON
+          }
+        }
+
+        if (pmEquityFromSapi > 0) {
+          futuresAccountMode = detectedPmViaSapi ? 'PORTFOLIO_MARGIN' : 'CLASSIC_FUTURES';
+          detectedBinanceAccountModeCache.set(keyFp, futuresAccountMode);
+          futuresSyncStatus = 'OK';
+          futuresAvailableUsd = Number(Math.max(0, pmAvailFromSapi).toFixed(2));
+          futuresWalletBalanceUsd = Number(Math.max(0, pmEquityFromSapi).toFixed(2));
+          futuresUnrealizedPnlUsd = 0;
+          futuresBalances =
+            walletBreakdownRows.length > 0
+              ? walletBreakdownRows
+              : [
+                  {
+                    asset: 'USDT',
+                    free: futuresAvailableUsd,
+                    locked: Number(Math.max(0, pmEquityFromSapi - pmAvailFromSapi).toFixed(2)),
+                    unitPriceUsd: 1,
+                    usdValue: futuresWalletBalanceUsd,
+                    category: 'FUTURES',
+                  },
+                ];
+          equityAcc += pmEquityFromSapi;
+          futuresSyncNote =
+            futuresAccountMode === 'PORTFOLIO_MARGIN'
+              ? `已通过币安主站 SAPI 同步统一账户权益 $${futuresWalletBalanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}；如需实时读取统一账户合约逐笔持仓并直接发合约单，请在 Secrets 配置 BINANCE_PAPI_BASE_URL 指向 papi.binance.com 固定 IP 反代（并在 API 管理勾选统一账户权限）。`
+              : `已通过币安主站 SAPI 同步合约钱包余额 $${futuresWalletBalanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}；如需直接发合约单与同步持仓明细，请配置 BINANCE_FUTURES_BASE_URL。`;
         }
       }
     } catch {
-      // Optional Futures sync (e.g. key without Futures permission or IP restriction on fapi)
+      // Optional Futures / Portfolio Margin sync (never blocks Spot sync)
     }
 
     positions.sort((a, b) => (b.marketValue ?? 0) - (a.marketValue ?? 0));
@@ -1980,6 +2451,9 @@ export async function fetchLiveAccountSnapshot(
     futuresBalances,
     futuresSyncStatus,
     futuresSyncNote,
+    futuresAccountMode,
+    portfolioMarginUniMMR,
+    portfolioMarginStatus,
     earnUsd,
     balances,
     positions,
@@ -2265,86 +2739,128 @@ export async function executeUnifiedOrder(
 
       if (effectiveMarketType === 'FUTURES') {
         const futuresCfg = resolveBinanceFuturesConfig(env);
-        // Best-effort leverage alignment on Binance USDT-M Futures
-        try {
-          const levReq = buildBinanceSignedRequest({
-            method: 'POST',
-            path: '/fapi/v1/leverage',
-            queryParams: {
-              symbol: normalized.nativeSymbol,
-              leverage: effectiveLeverage,
-            },
-            apiKey,
-            apiSecret,
-            useTestnet: futuresCfg.useTestnet,
-            baseUrlOverride: futuresCfg.baseUrl,
-            proxyToken: futuresCfg.proxyToken,
-          });
-          await sendSignedRequest(levReq, fetchImpl);
-        } catch {
-          // Non-fatal if leverage already matches
-        }
+        const papiCfg = resolveBinancePapiConfig(env);
+        const preferredMode = getPreferredBinanceAccountMode(env, apiKey);
+        const preferPapi =
+          preferredMode === 'PORTFOLIO_MARGIN' && futuresCfg.environment === 'MAINNET';
 
-        const baseQuery: Record<string, string | number> = {
-          symbol: normalized.nativeSymbol,
-          side: effectiveSide,
-          type: params.type,
-          quantity: finalQty,
-          newClientOrderId: clientOrderId,
-        };
-        if (params.type === 'LIMIT') {
-          baseQuery.price = params.price.toFixed(meta.precision);
-          baseQuery.timeInForce = 'GTC';
-        }
-        if (effectiveReduceOnly) {
-          baseQuery.reduceOnly = 'true';
-        }
+        const submitBinanceFuturesOnChannel = async (usePapi: boolean) => {
+          const cfg = usePapi ? papiCfg : futuresCfg;
+          const levPath = usePapi ? '/papi/v1/um/leverage' : '/fapi/v1/leverage';
+          const orderPath = usePapi ? '/papi/v1/um/order' : '/fapi/v1/order';
 
-        let res = await sendSignedRequest(
-          buildBinanceSignedRequest({
-            method: 'POST',
-            path: '/fapi/v1/order',
-            queryParams: baseQuery,
-            apiKey,
-            apiSecret,
-            useTestnet: futuresCfg.useTestnet,
-            baseUrlOverride: futuresCfg.baseUrl,
-            proxyToken: futuresCfg.proxyToken,
-          }),
-          fetchImpl
-        );
-
-        // Auto-retry in Hedge Mode (双向持仓) when Binance returns -4061 ("Order's position side does not match user's setting")
-        if (!res.ok && Number(res.data.code) === -4061) {
-          const hedgeQuery: Record<string, string | number> = { ...baseQuery };
-          delete hedgeQuery.reduceOnly;
-          hedgeQuery.positionSide =
-            effectiveFuturesAction === 'OPEN_SHORT' || effectiveFuturesAction === 'CLOSE_SHORT'
-              ? 'SHORT'
-              : 'LONG';
-          res = await sendSignedRequest(
-            buildBinanceSignedRequest({
+          // Best-effort leverage alignment
+          try {
+            const levReq = buildBinanceSignedRequest({
               method: 'POST',
-              path: '/fapi/v1/order',
-              queryParams: hedgeQuery,
+              path: levPath,
+              queryParams: {
+                symbol: normalized.nativeSymbol,
+                leverage: effectiveLeverage,
+              },
               apiKey,
               apiSecret,
-              useTestnet: futuresCfg.useTestnet,
-              baseUrlOverride: futuresCfg.baseUrl,
-              proxyToken: futuresCfg.proxyToken,
+              useTestnet: cfg.useTestnet,
+              baseUrlOverride: cfg.baseUrl,
+              proxyToken: cfg.proxyToken,
+            });
+            await sendSignedRequest(levReq, fetchImpl);
+          } catch {
+            // Non-fatal if leverage already matches
+          }
+
+          const baseQuery: Record<string, string | number> = {
+            symbol: normalized.nativeSymbol,
+            side: effectiveSide,
+            type: params.type,
+            quantity: finalQty,
+            newClientOrderId: clientOrderId,
+          };
+          if (params.type === 'LIMIT') {
+            baseQuery.price = params.price.toFixed(meta.precision);
+            baseQuery.timeInForce = 'GTC';
+          }
+          if (effectiveReduceOnly) {
+            baseQuery.reduceOnly = 'true';
+          }
+
+          let orderRes = await sendSignedRequest(
+            buildBinanceSignedRequest({
+              method: 'POST',
+              path: orderPath,
+              queryParams: baseQuery,
+              apiKey,
+              apiSecret,
+              useTestnet: cfg.useTestnet,
+              baseUrlOverride: cfg.baseUrl,
+              proxyToken: cfg.proxyToken,
             }),
             fetchImpl
           );
+
+          // Auto-retry in Hedge Mode (双向持仓) when Binance returns -4061
+          if (!orderRes.ok && Number(orderRes.data.code) === -4061) {
+            const hedgeQuery: Record<string, string | number> = { ...baseQuery };
+            delete hedgeQuery.reduceOnly;
+            hedgeQuery.positionSide =
+              effectiveFuturesAction === 'OPEN_SHORT' || effectiveFuturesAction === 'CLOSE_SHORT'
+                ? 'SHORT'
+                : 'LONG';
+            orderRes = await sendSignedRequest(
+              buildBinanceSignedRequest({
+                method: 'POST',
+                path: orderPath,
+                queryParams: hedgeQuery,
+                apiKey,
+                apiSecret,
+                useTestnet: cfg.useTestnet,
+                baseUrlOverride: cfg.baseUrl,
+                proxyToken: cfg.proxyToken,
+              }),
+              fetchImpl
+            );
+          }
+
+          return { res: orderRes, cfg, usedPapi: usePapi };
+        };
+
+        let attempt = await submitBinanceFuturesOnChannel(preferPapi);
+
+        // Automatic fallback from Classic FAPI -> Portfolio Margin PAPI on Mainnet
+        // when Binance indicates Portfolio Margin / unified account or permission mismatch on FAPI.
+        if (!attempt.res.ok && !preferPapi && futuresCfg.environment === 'MAINNET') {
+          const errCode = attempt.res.data.code !== undefined ? Number(attempt.res.data.code) : null;
+          const errMsg = String(attempt.res.data.msg ?? '').toLowerCase();
+          const shouldTryPapi =
+            errMsg.includes('portfolio') ||
+            errMsg.includes('unified') ||
+            errCode === -2015 ||
+            errCode === -4003 ||
+            errCode === -4059;
+          if (shouldTryPapi) {
+            const papiAttempt = await submitBinanceFuturesOnChannel(true);
+            if (papiAttempt.res.ok) {
+              attempt = papiAttempt;
+              detectedBinanceAccountModeCache.set(
+                getBinanceKeyFingerprint(apiKey),
+                'PORTFOLIO_MARGIN'
+              );
+            }
+          }
         }
+
+        const { res, cfg: activeFuturesCfg, usedPapi } = attempt;
 
         if (!res.ok) {
           const code = res.data.code !== undefined ? Number(res.data.code) : null;
           const rawMsg = String(res.data.msg ?? '').toLowerCase();
           const hint =
             code === -2015 || res.status === 401 || res.status === 403
-              ? '（请确认币安 API 已勾选「允许合约」权限；若开启了 IP 白名单，请在 Secrets 配置 BINANCE_FUTURES_BASE_URL 指向 fapi.binance.com 的固定 IP 反代）'
+              ? usedPapi
+                ? '（统一账户 PAPI 鉴权受阻：请在币安 API 管理中勾选「允许统一账户 / 允许合约」权限；若开启了 IP 白名单，请在 Secrets 配置 BINANCE_PAPI_BASE_URL 指向 papi.binance.com 的固定 IP 反代）'
+                : '（请确认币安 API 已勾选「允许合约 / 统一账户」权限；若开启了 IP 白名单，请在 Secrets 配置 BINANCE_PAPI_BASE_URL（统一账户）或 BINANCE_FUTURES_BASE_URL（普通合约）指向固定 IP 反代）'
               : code === -2019 || rawMsg.includes('margin is insufficient') || rawMsg.includes('insufficient')
-                ? '（U本位合约钱包可用保证金不足：请调小数量/调高杠杆，或在币安将现货/理财 USDT 划转至「U本位合约账户」）'
+                ? '（合约可用保证金不足：请调小数量/调高杠杆，或在「账户资产」页将现货资金划转至统一账户/合约钱包）'
                 : code === -4164 || rawMsg.includes('notional')
                   ? '（低于币安 U本位合约最小名义下单额，例如 BTCUSDT 永续最低需 100 USDT 名义价值，可调高数量或切换现货下单）'
                   : code === -1111 || rawMsg.includes('precision')
@@ -2364,7 +2880,7 @@ export async function executeUnifiedOrder(
             marketType: 'FUTURES',
             futuresAction: effectiveFuturesAction,
             leverage: effectiveLeverage,
-            message: `${extractExchangeError(res.data, res.status, 'Binance U本位合约下单被拒绝')}${hint}`,
+            message: `${extractExchangeError(res.data, res.status, usedPapi ? 'Binance 统一账户合约下单被拒绝' : 'Binance U本位合约下单被拒绝')}${hint}`,
           };
         }
 
@@ -2386,7 +2902,8 @@ export async function executeUnifiedOrder(
               ? cumQuote / executedQty
               : params.price;
 
-        // Attach protective Binance USDT-M Futures TAKE_PROFIT_MARKET / STOP_MARKET conditional orders
+        // Attach protective TAKE_PROFIT_MARKET / STOP_MARKET conditional orders
+        // (PAPI uses /papi/v1/um/conditional/order with strategyType; FAPI uses /fapi/v1/order with type)
         let takeProfitOrderId: string | undefined;
         let stopLossOrderId: string | undefined;
         const tpSlWarnings: string[] = [];
@@ -2396,24 +2913,34 @@ export async function executeUnifiedOrder(
             kind: 'TAKE_PROFIT_MARKET' | 'STOP_MARKET',
             stopPriceVal: number
           ): Promise<string | null> => {
-            const condQuery: Record<string, string | number> = {
-              symbol: normalized.nativeSymbol,
-              side: closeSide,
-              type: kind,
-              stopPrice: stopPriceVal.toFixed(meta.precision),
-              closePosition: 'true',
-              workingType: 'MARK_PRICE',
-            };
+            const condPath = usedPapi ? '/papi/v1/um/conditional/order' : '/fapi/v1/order';
+            const condQuery: Record<string, string | number> = usedPapi
+              ? {
+                  symbol: normalized.nativeSymbol,
+                  side: closeSide,
+                  strategyType: kind,
+                  stopPrice: stopPriceVal.toFixed(meta.precision),
+                  closePosition: 'true',
+                  workingType: 'MARK_PRICE',
+                }
+              : {
+                  symbol: normalized.nativeSymbol,
+                  side: closeSide,
+                  type: kind,
+                  stopPrice: stopPriceVal.toFixed(meta.precision),
+                  closePosition: 'true',
+                  workingType: 'MARK_PRICE',
+                };
             let condRes = await sendSignedRequest(
               buildBinanceSignedRequest({
                 method: 'POST',
-                path: '/fapi/v1/order',
+                path: condPath,
                 queryParams: condQuery,
                 apiKey,
                 apiSecret,
-                useTestnet: futuresCfg.useTestnet,
-                baseUrlOverride: futuresCfg.baseUrl,
-                proxyToken: futuresCfg.proxyToken,
+                useTestnet: activeFuturesCfg.useTestnet,
+                baseUrlOverride: activeFuturesCfg.baseUrl,
+                proxyToken: activeFuturesCfg.proxyToken,
               }),
               fetchImpl
             );
@@ -2421,13 +2948,13 @@ export async function executeUnifiedOrder(
               condRes = await sendSignedRequest(
                 buildBinanceSignedRequest({
                   method: 'POST',
-                  path: '/fapi/v1/order',
+                  path: condPath,
                   queryParams: { ...condQuery, positionSide: openingDir },
                   apiKey,
                   apiSecret,
-                  useTestnet: futuresCfg.useTestnet,
-                  baseUrlOverride: futuresCfg.baseUrl,
-                  proxyToken: futuresCfg.proxyToken,
+                  useTestnet: activeFuturesCfg.useTestnet,
+                  baseUrlOverride: activeFuturesCfg.baseUrl,
+                  proxyToken: activeFuturesCfg.proxyToken,
                 }),
                 fetchImpl
               );
@@ -2438,7 +2965,7 @@ export async function executeUnifiedOrder(
               );
               return null;
             }
-            return String(condRes.data.orderId ?? '');
+            return String(condRes.data.orderId ?? condRes.data.strategyId ?? '');
           };
 
           if (safeTp !== undefined) {
@@ -2477,7 +3004,7 @@ export async function executeUnifiedOrder(
           takeProfitOrderId,
           stopLossOrderId,
           tpSlWarning: tpSlWarnings.length > 0 ? tpSlWarnings.join('；') : undefined,
-          message: `[Binance U本位合约 ${effectiveLeverage}x · ${actionLabel}] 委托成功 · 单号 #${exOrderId} (${rawStatus})${tpSlNote}`,
+          message: `[Binance ${usedPapi ? '统一账户合约' : 'U本位合约'} ${effectiveLeverage}x · ${actionLabel}] 委托成功 · 单号 #${exOrderId} (${rawStatus})${tpSlNote}`,
         };
       }
 
@@ -2884,23 +3411,35 @@ export async function cancelUnifiedOrder(
 
   try {
     if (params.venueId === 'binance') {
+      const apiKey = sanitizeSecret(env.BINANCE_API_KEY);
+      const apiSecret = sanitizeSecret(env.BINANCE_API_SECRET);
+      const usePapiCancel =
+        effectiveMarketType === 'FUTURES' &&
+        getPreferredBinanceAccountMode(env, apiKey) === 'PORTFOLIO_MARGIN';
       const binanceCfg =
         effectiveMarketType === 'FUTURES'
-          ? resolveBinanceFuturesConfig(env)
+          ? usePapiCancel
+            ? resolveBinancePapiConfig(env)
+            : resolveBinanceFuturesConfig(env)
           : resolveBinanceConfig(env);
       const req = buildBinanceSignedRequest({
         method: 'DELETE',
-        path: effectiveMarketType === 'FUTURES' ? '/fapi/v1/order' : '/api/v3/order',
+        path:
+          effectiveMarketType === 'FUTURES'
+            ? usePapiCancel
+              ? '/papi/v1/um/order'
+              : '/fapi/v1/order'
+            : '/api/v3/order',
         queryParams: { symbol: normalized.nativeSymbol, orderId: params.exchangeOrderId },
-        apiKey: sanitizeSecret(env.BINANCE_API_KEY),
-        apiSecret: sanitizeSecret(env.BINANCE_API_SECRET),
+        apiKey,
+        apiSecret,
         useTestnet: binanceCfg.useTestnet,
         baseUrlOverride: binanceCfg.baseUrl,
         proxyToken: binanceCfg.proxyToken,
       });
       const res = await sendSignedRequest(req, fetchImpl);
       return res.ok
-        ? { ok: true, message: `Binance ${effectiveMarketType === 'FUTURES' ? '合约' : '现货'}委托 #${params.exchangeOrderId} 已撤销。` }
+        ? { ok: true, message: `Binance ${effectiveMarketType === 'FUTURES' ? (usePapiCancel ? '统一账户合约' : '合约') : '现货'}委托 #${params.exchangeOrderId} 已撤销。` }
         : { ok: false, message: extractExchangeError(res.data, res.status, 'Binance 撤单失败') };
     }
 
@@ -3162,7 +3701,12 @@ export async function fetchVenueTransferHistory(
 
   const apiKey = sanitizeSecret(env.BINANCE_API_KEY);
   const apiSecret = sanitizeSecret(env.BINANCE_API_SECRET);
-  const directions: WalletTransferDirection[] = ['MAIN_UMFUTURE', 'UMFUTURE_MAIN'];
+  const directions: WalletTransferDirection[] = [
+    'MAIN_PORTFOLIO_MARGIN',
+    'PORTFOLIO_MARGIN_MAIN',
+    'MAIN_UMFUTURE',
+    'UMFUTURE_MAIN',
+  ];
 
   try {
     const settled = await Promise.allSettled(
@@ -3221,3 +3765,545 @@ export async function fetchVenueTransferHistory(
     return { ok: false, records: [], message: '拉取 Binance 划转历史失败。' };
   }
 }
+
+const binancePnlLedgerCache = new Map<
+  string,
+  { expiresAt: number; payload: UnifiedPnlLedgerPayload }
+>();
+
+const CURATED_BINANCE_SPOT_PROBE_ASSETS = [
+  'GOOGLB',
+  'SOXLB',
+  'AAPLB',
+  'TSLAB',
+  'NVDAB',
+  'MSFTB',
+  'AMZNB',
+  'METAB',
+  'COINB',
+  'MSTRB',
+  'BTC',
+  'ETH',
+  'SOL',
+  'BNB',
+  'PEPE',
+  'DOGE',
+  'XRP',
+  'SUI',
+];
+
+export async function fetchUnifiedVenuePnlLedger(params: {
+  venueId: ExchangeId;
+  lookbackDays?: number;
+  extraSymbols?: string[];
+  bypassCache?: boolean;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+}): Promise<UnifiedPnlLedgerPayload> {
+  const env = params.env ?? process.env;
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const lookbackDays = Math.max(7, Math.min(365, Math.floor(params.lookbackDays ?? 90)));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cutoffSec = nowSec - lookbackDays * 86400;
+
+  const execStatus = evaluateExecutionStatus(env);
+  const info = execStatus.venues[params.venueId];
+
+  if (params.venueId !== 'binance' || !info?.configured) {
+    return aggregateUnifiedPnlLedger({
+      venueId: params.venueId,
+      environment: info?.environment ?? 'SIMULATED',
+      lookbackDays,
+      totalEquityUsd: 0,
+      futuresSyncMode: 'UNAVAILABLE',
+      spotAssets: [],
+      diagnostics: ['当前通道暂未配置实盘历史盈亏自动拉取，请确认已完成币安 API 密钥配置或切换至模拟账户查看。'],
+      nowSec,
+    });
+  }
+
+  const extraClean = (params.extraSymbols ?? [])
+    .map((s) => s.trim().toUpperCase())
+    .filter((s) => s.length > 0 && s.length <= 24)
+    .slice(0, 20);
+  const cacheKey = `${params.venueId}:${lookbackDays}:${extraClean.sort().join(',')}`;
+  const useCache = fetchImpl === fetch && !params.bypassCache;
+  if (useCache) {
+    const hit = binancePnlLedgerCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.payload;
+    }
+  }
+
+  const binanceCfg = resolveBinanceConfig(env);
+  const papiCfg = resolveBinancePapiConfig(env);
+  const futuresCfg = resolveBinanceFuturesConfig(env);
+  const apiKey = sanitizeSecret(env.BINANCE_API_KEY);
+  const apiSecret = sanitizeSecret(env.BINANCE_API_SECRET);
+  const diagnostics: string[] = [];
+
+  // 1. Fetch live account snapshot, spot priceMap, and Convert history in parallel
+  const [snapshot, priceMap, convertRows] = await Promise.all([
+    fetchLiveAccountSnapshot('binance', env, fetchImpl),
+    fetchBinancePriceMap(binanceCfg.baseUrl, binanceCfg.proxyToken, fetchImpl),
+    binanceCfg.useTestnet
+      ? Promise.resolve([])
+      : fetchBinanceConvertRows({ apiKey, apiSecret, binanceCfg, fetchImpl }),
+  ]);
+
+  if (!snapshot.ok) {
+    return aggregateUnifiedPnlLedger({
+      venueId: 'binance',
+      environment: binanceCfg.environment,
+      lookbackDays,
+      totalEquityUsd: 0,
+      futuresSyncMode: 'UNAVAILABLE',
+      spotAssets: [],
+      diagnostics: [`同步账户快照失败：${snapshot.message}`],
+      nowSec,
+    });
+  }
+
+  // 2. Discover ALL traded Spot & Tokenized Stock assets (current balances + dust + Convert history + curated active pairs + extraSymbols)
+  const assetQtyMap = new Map<string, number>();
+  const assetPriceMap = new Map<string, number>();
+  const candidateAssets = new Set<string>();
+
+  for (const bal of snapshot.balances) {
+    const meta = resolveAssetUsdPrice(bal.asset, priceMap);
+    if (meta.isStable) continue;
+    const underlying = meta.underlying.toUpperCase();
+    const qty = (bal.free ?? 0) + (bal.locked ?? 0);
+    // Only count real spot holdings (non-Earn) as active trading position qty,
+    // while still discovering historical trades for LD* Earn underlyings (e.g. LDBTC -> BTC)!
+    if (!meta.isEarn && qty > 0) {
+      assetQtyMap.set(underlying, (assetQtyMap.get(underlying) ?? 0) + qty);
+    }
+    if (meta.unitPriceUsd > 0) {
+      assetPriceMap.set(underlying, meta.unitPriceUsd);
+    }
+    candidateAssets.add(underlying);
+  }
+
+  for (const row of convertRows) {
+    const fromA = (row.fromAsset ?? '').trim().toUpperCase();
+    const toA = (row.toAsset ?? '').trim().toUpperCase();
+    if (fromA && !STABLECOIN_ASSETS.has(fromA)) candidateAssets.add(fromA);
+    if (toA && !STABLECOIN_ASSETS.has(toA)) candidateAssets.add(toA);
+  }
+
+  const pairExistsOnBinance = (asset: string): boolean =>
+    priceMap.has(`${asset}USDT`) || priceMap.has(`${asset}FDUSD`) || priceMap.has(`${asset}USDC`);
+
+  for (const probeAsset of CURATED_BINANCE_SPOT_PROBE_ASSETS) {
+    if (pairExistsOnBinance(probeAsset)) {
+      candidateAssets.add(probeAsset);
+    }
+  }
+  for (const sym of extraClean) {
+    if (sym.includes(':PERP') || sym.endsWith('.US') || sym.endsWith('.HK') || sym.endsWith('.SH') || sym.endsWith('.SZ')) {
+      continue;
+    }
+    const base = sym.includes('/') ? sym.split('/')[0] : sym;
+    const cleanBase = base.startsWith('LD') && base.length > 2 ? base.slice(2) : base;
+    if (cleanBase && !STABLECOIN_ASSETS.has(cleanBase) && pairExistsOnBinance(cleanBase)) {
+      candidateAssets.add(cleanBase);
+    }
+  }
+
+  const orderedAssets = Array.from(candidateAssets).slice(0, 28);
+  const spotAssets: SpotAssetLedgerInput[] = [];
+
+  for (let i = 0; i < orderedAssets.length; i += 5) {
+    const batch = orderedAssets.slice(i, i + 5);
+    const settled = await Promise.all(
+      batch.map(async (asset) => {
+        const currentQty = assetQtyMap.get(asset) ?? 0;
+        const unitPrice =
+          assetPriceMap.get(asset) ??
+          priceMap.get(`${asset}USDT`) ??
+          priceMap.get(`${asset}FDUSD`) ??
+          priceMap.get(`${asset}USDC`) ??
+          0;
+        const hist = await fetchVenueSymbolTrades({
+          venueId: 'binance',
+          symbol: `${asset}/USDT` as SymbolId,
+          limit: 500,
+          currentQty,
+          currentPrice: unitPrice > 0 ? unitPrice : undefined,
+          env,
+          fetchImpl,
+        });
+        return { asset, currentQty, unitPrice, hist };
+      })
+    );
+
+    for (const { asset, currentQty, unitPrice, hist } of settled) {
+      const fillsInWindow = hist.fills.filter((f) => f.timestamp >= cutoffSec);
+      const realizedWindow = fillsInWindow.reduce((sum, f) => sum + (f.realizedPnlUsd ?? 0), 0);
+      const marketValue = currentQty * unitPrice;
+      const avgCost = hist.avgCostPrice;
+      const unrealized =
+        currentQty > 0 && unitPrice > 0 && avgCost !== null && avgCost > 0
+          ? (unitPrice - avgCost) * currentQty
+          : 0;
+
+      if (fillsInWindow.length === 0 && marketValue < 1) {
+        continue;
+      }
+
+      // Compute exact USD fees using live priceMap for BNB/quote/base fee assets
+      let commissionUsd = 0;
+      for (const f of fillsInWindow) {
+        if (!Number.isFinite(f.fee) || f.fee <= 0) continue;
+        const fa = (f.feeAsset ?? '').toUpperCase();
+        if (STABLECOIN_ASSETS.has(fa) || fa === 'USD') {
+          commissionUsd += f.fee;
+        } else if (fa === asset) {
+          commissionUsd += f.fee * f.price;
+        } else if (fa && priceMap.has(`${fa}USDT`)) {
+          commissionUsd += f.fee * (priceMap.get(`${fa}USDT`) ?? 0);
+        }
+      }
+
+      spotAssets.push({
+        asset,
+        symbol: `${asset}/USDT`,
+        marketBucket: classifySpotMarketBucket(asset),
+        fills: fillsInWindow,
+        currentQty,
+        currentPriceUsd: unitPrice > 0 ? unitPrice : null,
+        avgCostUsd: avgCost,
+        realizedPnlUsd: realizedWindow,
+        unrealizedPnlUsd: unrealized,
+        commissionUsd,
+        costSource: hist.costSource,
+      });
+    }
+  }
+
+  // 3. Collect Futures / Portfolio Margin History (Tier 1: PAPI -> Tier 2: FAPI -> Tier 3: SAPI Capital Flow)
+  const futuresIncomes: FuturesIncomeLedgerInput[] = [];
+  const futuresTrades: FuturesTradeLedgerInput[] = [];
+  const futuresOpenPositions: FuturesOpenPositionInput[] = snapshot.positions
+    .filter((p) => p.marketType === 'FUTURES' && Math.abs(p.quantity) > 0)
+    .map((p) => {
+      const mark =
+        p.marketValue && Math.abs(p.quantity) > 0
+          ? Math.abs(p.marketValue) / Math.abs(p.quantity)
+          : p.avgEntryPrice;
+      return {
+        symbol: p.symbol,
+        side: p.side === 'SHORT' ? 'SHORT' : 'LONG',
+        quantity: Math.abs(p.quantity),
+        avgEntryPrice: p.avgEntryPrice,
+        markPrice: mark,
+        marketValueUsd: Math.abs(p.marketValue ?? p.quantity * mark),
+        unrealizedPnlUsd: p.unrealizedPnl ?? 0,
+      };
+    });
+
+  let futuresSyncMode: UnifiedPnlLedgerPayload['futuresSyncMode'] = 'UNAVAILABLE';
+  let futuresCapitalFlow: UnifiedPnlCapitalFlowSummary | undefined;
+
+  const parseIncomeRows = (
+    rawList: unknown,
+    channelNote: string
+  ): { incomes: FuturesIncomeLedgerInput[]; symbols: Set<string> } => {
+    const out: FuturesIncomeLedgerInput[] = [];
+    const symbols = new Set<string>();
+    if (!Array.isArray(rawList)) return { incomes: out, symbols };
+    for (const row of rawList as Array<Record<string, unknown>>) {
+      const incomeTypeRaw = String(row.incomeType ?? '').toUpperCase();
+      const incomeUsd = Number(row.income ?? 0);
+      const tsMs = Number(row.time ?? 0);
+      const tsSec = Math.floor(tsMs / 1000);
+      const sym = String(row.symbol ?? '').trim().toUpperCase();
+      if (!Number.isFinite(incomeUsd) || tsSec < cutoffSec) continue;
+      if (
+        incomeTypeRaw !== 'REALIZED_PNL' &&
+        incomeTypeRaw !== 'FUNDING_FEE' &&
+        incomeTypeRaw !== 'COMMISSION' &&
+        incomeTypeRaw !== 'INSURANCE_CLEAR'
+      ) {
+        continue;
+      }
+      if (sym) symbols.add(sym);
+      out.push({
+        id: `bn-inc-${String(row.tranId ?? `${tsMs}-${sym}-${incomeTypeRaw}`)}`,
+        symbol: sym || 'UM_ACCOUNT',
+        incomeType: incomeTypeRaw,
+        incomeUsd,
+        timestamp: tsSec,
+        channelNote,
+      });
+    }
+    return { incomes: out, symbols };
+  };
+
+  const parseFuturesTrades = (
+    rawList: unknown,
+    fallbackSym: string,
+    channelNote: string
+  ): FuturesTradeLedgerInput[] => {
+    if (!Array.isArray(rawList)) return [];
+    const out: FuturesTradeLedgerInput[] = [];
+    for (const row of rawList as Array<Record<string, unknown>>) {
+      const price = Number(row.price ?? 0);
+      const qty = Number(row.qty ?? 0);
+      const quoteQty = Number(row.quoteQty ?? price * qty);
+      const realizedPnlUsd = Number(row.realizedPnl ?? 0);
+      const commission = Math.abs(Number(row.commission ?? 0));
+      const commAsset = String(row.commissionAsset ?? 'USDT').toUpperCase();
+      const commissionUsd =
+        STABLECOIN_ASSETS.has(commAsset) || commAsset === 'USD'
+          ? commission
+          : priceMap.has(`${commAsset}USDT`)
+            ? commission * (priceMap.get(`${commAsset}USDT`) ?? 0)
+            : commission;
+      const tsMs = Number(row.time ?? 0);
+      const tsSec = Math.floor(tsMs / 1000);
+      if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(qty) || qty <= 0 || tsSec < cutoffSec) {
+        continue;
+      }
+      const sideRaw = String(row.side ?? (row.buyer ? 'BUY' : 'SELL')).toUpperCase();
+      out.push({
+        id: `bn-ft-${String(row.id ?? `${tsMs}-${fallbackSym}`)}`,
+        symbol: String(row.symbol ?? fallbackSym).toUpperCase(),
+        side: sideRaw === 'SELL' ? 'SELL' : 'BUY',
+        price,
+        quantity: qty,
+        quoteQty: Number.isFinite(quoteQty) && quoteQty > 0 ? quoteQty : price * qty,
+        realizedPnlUsd: Number.isFinite(realizedPnlUsd) ? realizedPnlUsd : 0,
+        commissionUsd: Number.isFinite(commissionUsd) ? commissionUsd : 0,
+        timestamp: tsSec,
+        channelNote,
+      });
+    }
+    return out;
+  };
+
+  // Tier 1: Portfolio Margin PAPI (/papi/v1/um/income + /papi/v1/um/userTrades)
+  if (binanceCfg.environment === 'MAINNET') {
+    const papiTargets: Array<{ baseUrl: string; proxyToken?: string }> = [
+      { baseUrl: papiCfg.baseUrl, proxyToken: papiCfg.proxyToken },
+    ];
+    if (
+      binanceCfg.usingStaticProxy &&
+      binanceCfg.baseUrl !== papiCfg.baseUrl &&
+      !papiCfg.usingStaticProxy
+    ) {
+      papiTargets.push({ baseUrl: binanceCfg.baseUrl, proxyToken: binanceCfg.proxyToken });
+    }
+
+    for (const target of papiTargets) {
+      try {
+        const incRes = await sendSignedRequest(
+          buildBinanceSignedRequest({
+            method: 'GET',
+            path: '/papi/v1/um/income',
+            queryParams: { startTime: cutoffSec * 1000, limit: 1000 },
+            apiKey,
+            apiSecret,
+            useTestnet: false,
+            baseUrlOverride: target.baseUrl,
+            proxyToken: target.proxyToken,
+          }),
+          fetchImpl
+        );
+        if (incRes.ok) {
+          const parsed = JSON.parse(incRes.text) as unknown;
+          const { incomes, symbols } = parseIncomeRows(parsed, '统一账户合约');
+          futuresIncomes.push(...incomes);
+          for (const op of futuresOpenPositions) {
+            const rawSym = op.symbol.replace(':PERP', '').replace('/', '').toUpperCase();
+            if (rawSym) symbols.add(rawSym);
+          }
+
+          const symList = Array.from(symbols).slice(0, 15);
+          for (let i = 0; i < symList.length; i += 4) {
+            const batch = symList.slice(i, i + 4);
+            const tradeSettled = await Promise.allSettled(
+              batch.map((sym) =>
+                sendSignedRequest(
+                  buildBinanceSignedRequest({
+                    method: 'GET',
+                    path: '/papi/v1/um/userTrades',
+                    queryParams: { symbol: sym, limit: 500 },
+                    apiKey,
+                    apiSecret,
+                    useTestnet: false,
+                    baseUrlOverride: target.baseUrl,
+                    proxyToken: target.proxyToken,
+                  }),
+                  fetchImpl
+                ).then((r) => ({ sym, r }))
+              )
+            );
+            for (const item of tradeSettled) {
+              if (item.status === 'fulfilled' && item.value.r.ok) {
+                try {
+                  const rawTrades = JSON.parse(item.value.r.text) as unknown;
+                  futuresTrades.push(
+                    ...parseFuturesTrades(rawTrades, item.value.sym, '统一账户合约')
+                  );
+                } catch {
+                  // ignore malformed JSON
+                }
+              }
+            }
+          }
+
+          futuresSyncMode = 'PAPI_EXACT';
+          diagnostics.push(
+            `已通过统一账户 PAPI 同步近 ${lookbackDays} 天 ${futuresTrades.length} 笔合约逐笔成交与 ${futuresIncomes.length} 条资金费率/盈亏流水。`
+          );
+          break;
+        }
+      } catch {
+        // try next target
+      }
+    }
+  }
+
+  // Tier 2: Classic USD-M Futures FAPI (/fapi/v1/income + /fapi/v1/userTrades)
+  if (futuresSyncMode === 'UNAVAILABLE') {
+    try {
+      const incRes = await sendSignedRequest(
+        buildBinanceSignedRequest({
+          method: 'GET',
+          path: '/fapi/v1/income',
+          queryParams: { startTime: cutoffSec * 1000, limit: 1000 },
+          apiKey,
+          apiSecret,
+          useTestnet: futuresCfg.useTestnet,
+          baseUrlOverride: futuresCfg.baseUrl,
+          proxyToken: futuresCfg.proxyToken,
+        }),
+        fetchImpl
+      );
+      if (incRes.ok) {
+        const parsed = JSON.parse(incRes.text) as unknown;
+        const { incomes, symbols } = parseIncomeRows(parsed, 'U本位合约');
+        futuresIncomes.push(...incomes);
+        for (const op of futuresOpenPositions) {
+          const rawSym = op.symbol.replace(':PERP', '').replace('/', '').toUpperCase();
+          if (rawSym) symbols.add(rawSym);
+        }
+
+        const symList = Array.from(symbols).slice(0, 15);
+        for (let i = 0; i < symList.length; i += 4) {
+          const batch = symList.slice(i, i + 4);
+          const tradeSettled = await Promise.allSettled(
+            batch.map((sym) =>
+              sendSignedRequest(
+                buildBinanceSignedRequest({
+                  method: 'GET',
+                  path: '/fapi/v1/userTrades',
+                  queryParams: { symbol: sym, limit: 500 },
+                  apiKey,
+                  apiSecret,
+                  useTestnet: futuresCfg.useTestnet,
+                  baseUrlOverride: futuresCfg.baseUrl,
+                  proxyToken: futuresCfg.proxyToken,
+                }),
+                fetchImpl
+              ).then((r) => ({ sym, r }))
+            )
+          );
+          for (const item of tradeSettled) {
+            if (item.status === 'fulfilled' && item.value.r.ok) {
+              try {
+                const rawTrades = JSON.parse(item.value.r.text) as unknown;
+                futuresTrades.push(...parseFuturesTrades(rawTrades, item.value.sym, 'U本位合约'));
+              } catch {
+                // ignore malformed JSON
+              }
+            }
+          }
+        }
+
+        futuresSyncMode = 'FAPI_EXACT';
+        diagnostics.push(
+          `已通过 U 本位合约 FAPI 同步近 ${lookbackDays} 天 ${futuresTrades.length} 笔合约成交与 ${futuresIncomes.length} 条流水。`
+        );
+      }
+    } catch {
+      // fall through to Tier 3
+    }
+  }
+
+  // Tier 3: SAPI Capital-Flow Fallback on Spot host/proxy (when PAPI/FAPI are blocked by IP whitelist)
+  if (futuresSyncMode === 'UNAVAILABLE' && binanceCfg.environment === 'MAINNET') {
+    const transferHist = await fetchVenueTransferHistory('binance', env, fetchImpl);
+    const pmEquity = snapshot.futuresWalletBalanceUsd ?? snapshot.futuresAvailableUsd ?? 0;
+    if (transferHist.ok && (transferHist.records.length > 0 || pmEquity > 0)) {
+      let inUsd = 0;
+      let outUsd = 0;
+      let earliest: number | null = null;
+      let count = 0;
+
+      for (const tr of transferHist.records) {
+        if (tr.status !== 'CONFIRMED') continue;
+        const unitPx =
+          STABLECOIN_ASSETS.has(tr.asset.toUpperCase())
+            ? 1
+            : priceMap.get(`${tr.asset.toUpperCase()}USDT`) ?? 0;
+        const usd = tr.amount * unitPx;
+        if (!Number.isFinite(usd) || usd <= 0) continue;
+
+        if (tr.direction === 'MAIN_PORTFOLIO_MARGIN' || tr.direction === 'MAIN_UMFUTURE') {
+          inUsd += usd;
+          count += 1;
+          if (earliest === null || tr.timestamp < earliest) earliest = tr.timestamp;
+        } else if (tr.direction === 'PORTFOLIO_MARGIN_MAIN' || tr.direction === 'UMFUTURE_MAIN') {
+          outUsd += usd;
+          count += 1;
+          if (earliest === null || tr.timestamp < earliest) earliest = tr.timestamp;
+        }
+      }
+
+      const netTransferred = inUsd - outUsd;
+      if (count > 0 || pmEquity > 0) {
+        futuresSyncMode = 'SAPI_CAPITAL_FLOW';
+        futuresCapitalFlow = {
+          transferredInUsd: Number(inUsd.toFixed(2)),
+          transferredOutUsd: Number(outUsd.toFixed(2)),
+          netTransferredUsd: Number(netTransferred.toFixed(2)),
+          currentEquityUsd: Number(pmEquity.toFixed(2)),
+          impliedNetPnlUsd: Number((pmEquity - netTransferred).toFixed(2)),
+          transferCount: count,
+          earliestTransferTime: earliest,
+        };
+        diagnostics.push(
+          `统一账户当前已通过币安主站 SAPI 划转资金流推算净盈亏（累计净转入 $${netTransferred.toFixed(2)}，当前实时权益 $${pmEquity.toFixed(2)}）；配置 BINANCE_PAPI_BASE_URL 反代 papi.binance.com 后可自动升级为逐笔合约成交与资金费率明细。`
+        );
+      }
+    }
+  }
+
+  diagnostics.unshift(
+    `现货与股票代币已扫描 ${orderedAssets.length} 个候选标的，命中 ${spotAssets.length} 个有历史成交或活跃持仓的标的（含币安闪兑记录）。`
+  );
+
+  const payload = aggregateUnifiedPnlLedger({
+    venueId: 'binance',
+    environment: binanceCfg.environment,
+    lookbackDays,
+    totalEquityUsd: snapshot.totalEquityUsd ?? 0,
+    futuresSyncMode,
+    spotAssets,
+    futuresIncomes,
+    futuresTrades,
+    futuresOpenPositions,
+    futuresCapitalFlow,
+    diagnostics,
+    nowSec,
+  });
+
+  if (useCache) {
+    binancePnlLedgerCache.set(cacheKey, { expiresAt: Date.now() + 60_000, payload });
+  }
+  return payload;
+}
+

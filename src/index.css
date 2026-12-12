@@ -5,18 +5,139 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+/* ==========================================================================
+   QuantDesk Semantic Design Tokens (4 Curated Institutional Themes)
+   ========================================================================== */
+:root,
+html[data-theme="tv-midnight"] {
+  --qd-bg: #0d111a;
+  --qd-surface: #131722;
+  --qd-surface-alt: #171b26;
+  --qd-surface-elevated: #1c2230;
+  --qd-surface-hover: #22293a;
+  --qd-input-bg: #0e121b;
+  --qd-border: #222736;
+  --qd-border-strong: #2e3547;
+  --qd-text: #e6e9f0;
+  --qd-text-secondary: #a4abbb;
+  --qd-text-muted: #707788;
+  --qd-accent: #2962ff;
+  --qd-accent-hover: #3b71ff;
+  --qd-accent-soft: rgba(41, 98, 255, 0.16);
+  --qd-accent-text: #7aa2ff;
+  --qd-up: #26a69a;
+  --qd-up-soft: rgba(38, 166, 154, 0.16);
+  --qd-down: #ef5350;
+  --qd-down-soft: rgba(239, 83, 80, 0.16);
+  --qd-warn: #f59e0b;
+  --qd-warn-soft: rgba(245, 158, 11, 0.15);
+  --qd-scrollbar-track: #0d111a;
+  --qd-scrollbar-thumb: #272e3f;
+  --qd-scrollbar-hover: #39425a;
+  --qd-overlay: rgba(6, 8, 14, 0.74);
+  --qd-shadow-popover: 0 18px 44px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--qd-border-strong);
+}
+
+html[data-theme="obsidian-gold"] {
+  --qd-bg: #09090b;
+  --qd-surface: #111115;
+  --qd-surface-alt: #16161b;
+  --qd-surface-elevated: #1d1d23;
+  --qd-surface-hover: #24242b;
+  --qd-input-bg: #0c0c10;
+  --qd-border: #232229;
+  --qd-border-strong: #34323b;
+  --qd-text: #f2efe9;
+  --qd-text-secondary: #b5afa4;
+  --qd-text-muted: #7a766e;
+  --qd-accent: #d9a441;
+  --qd-accent-hover: #e5b454;
+  --qd-accent-soft: rgba(217, 164, 65, 0.16);
+  --qd-accent-text: #f3ca74;
+  --qd-up: #10b981;
+  --qd-up-soft: rgba(16, 185, 129, 0.16);
+  --qd-down: #f43f5e;
+  --qd-down-soft: rgba(244, 63, 94, 0.16);
+  --qd-warn: #f59e0b;
+  --qd-warn-soft: rgba(245, 158, 11, 0.15);
+  --qd-scrollbar-track: #09090b;
+  --qd-scrollbar-thumb: #2b2930;
+  --qd-scrollbar-hover: #3f3c46;
+  --qd-overlay: rgba(5, 5, 7, 0.78);
+  --qd-shadow-popover: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px var(--qd-border-strong);
+}
+
+html[data-theme="slate-nord"] {
+  --qd-bg: #0f141c;
+  --qd-surface: #151c26;
+  --qd-surface-alt: #1b2431;
+  --qd-surface-elevated: #222d3d;
+  --qd-surface-hover: #29364a;
+  --qd-input-bg: #111720;
+  --qd-border: #253143;
+  --qd-border-strong: #35455d;
+  --qd-text: #e8eef7;
+  --qd-text-secondary: #9fb0c7;
+  --qd-text-muted: #6c7f99;
+  --qd-accent: #3b82f6;
+  --qd-accent-hover: #60a5fa;
+  --qd-accent-soft: rgba(59, 130, 246, 0.17);
+  --qd-accent-text: #7cc0ff;
+  --qd-up: #34d399;
+  --qd-up-soft: rgba(52, 211, 153, 0.16);
+  --qd-down: #fb7185;
+  --qd-down-soft: rgba(251, 113, 133, 0.16);
+  --qd-warn: #fbbf24;
+  --qd-warn-soft: rgba(251, 191, 36, 0.15);
+  --qd-scrollbar-track: #0f141c;
+  --qd-scrollbar-thumb: #2c3a4f;
+  --qd-scrollbar-hover: #3e506b;
+  --qd-overlay: rgba(9, 13, 20, 0.72);
+  --qd-shadow-popover: 0 18px 44px -12px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--qd-border-strong);
+}
+
+html[data-theme="daylight-paper"] {
+  --qd-bg: #f1f4f9;
+  --qd-surface: #ffffff;
+  --qd-surface-alt: #f7f9fc;
+  --qd-surface-elevated: #eef2f7;
+  --qd-surface-hover: #e4eaf3;
+  --qd-input-bg: #f8fafd;
+  --qd-border: #dce3ee;
+  --qd-border-strong: #c4cfdf;
+  --qd-text: #0f172a;
+  --qd-text-secondary: #475569;
+  --qd-text-muted: #64748b;
+  --qd-accent: #2563eb;
+  --qd-accent-hover: #1d4ed8;
+  --qd-accent-soft: rgba(37, 99, 235, 0.10);
+  --qd-accent-text: #1d4ed8;
+  --qd-up: #0d9488;
+  --qd-up-soft: rgba(13, 148, 136, 0.12);
+  --qd-down: #dc2626;
+  --qd-down-soft: rgba(220, 38, 38, 0.11);
+  --qd-warn: #d97706;
+  --qd-warn-soft: rgba(217, 119, 6, 0.12);
+  --qd-scrollbar-track: #f1f4f9;
+  --qd-scrollbar-thumb: #cbd5e1;
+  --qd-scrollbar-hover: #94a3b8;
+  --qd-overlay: rgba(15, 23, 42, 0.42);
+  --qd-shadow-popover: 0 18px 42px -12px rgba(15, 23, 42, 0.18), 0 0 0 1px var(--qd-border-strong);
+}
+
 @layer base {
   html,
   body,
   #root {
     height: 100%;
-    background-color: #090a0d;
-    color: #f3f4f6;
+    background-color: var(--qd-bg);
+    color: var(--qd-text);
     font-family: var(--font-sans);
+    transition: background-color 180ms ease, color 180ms ease;
   }
 
   * {
-    border-color: #20242e;
+    border-color: var(--qd-border);
   }
 
   ::-webkit-scrollbar {
@@ -25,17 +146,108 @@
   }
 
   ::-webkit-scrollbar-track {
-    background: #090a0d;
+    background: var(--qd-scrollbar-track);
   }
 
   ::-webkit-scrollbar-thumb {
-    background: #272c38;
+    background: var(--qd-scrollbar-thumb);
     border-radius: 3px;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: #384052;
+    background: var(--qd-scrollbar-hover);
   }
+}
+
+/* Harmonize legacy dark utility classes inside secondary views when Daylight Paper theme is active */
+html[data-theme="daylight-paper"] [class*="bg-[#0"]:not([class*="bg-[#0ECB81"]):not([class*="bg-[#00B37E"]) {
+  background-color: var(--qd-surface-alt) !important;
+}
+
+html[data-theme="daylight-paper"] [class*="bg-[#1"]:not([class*="bg-[#10dc8c"]):not([class*="bg-[#12dc8e"]):not([class*="bg-[#1D4ED8"]) {
+  background-color: var(--qd-surface) !important;
+}
+
+html[data-theme="daylight-paper"] [class*="bg-[#20"],
+html[data-theme="daylight-paper"] [class*="bg-[#21"],
+html[data-theme="daylight-paper"] [class*="bg-[#222"],
+html[data-theme="daylight-paper"] [class*="bg-[#2A2E39"] {
+  background-color: var(--qd-surface-elevated) !important;
+}
+
+html[data-theme="daylight-paper"] [class*="bg-[#221116"] {
+  background-color: rgba(220, 38, 38, 0.08) !important;
+}
+
+html[data-theme="daylight-paper"] [class*="bg-[#161510"] {
+  background-color: rgba(217, 119, 6, 0.09) !important;
+}
+
+html[data-theme="daylight-paper"] [class*="border-[#1"],
+html[data-theme="daylight-paper"] [class*="border-[#2"]:not([class*="border-[#2962FF"]):not([class*="border-[#2563EB"]) {
+  border-color: var(--qd-border) !important;
+}
+
+html[data-theme="daylight-paper"] .text-white,
+html[data-theme="daylight-paper"] .text-\[\#F3F4F6\],
+html[data-theme="daylight-paper"] .text-\[\#D1D4DC\],
+html[data-theme="daylight-paper"] .text-neutral-100,
+html[data-theme="daylight-paper"] .text-neutral-200 {
+  color: var(--qd-text) !important;
+}
+
+html[data-theme="daylight-paper"] .text-neutral-300,
+html[data-theme="daylight-paper"] .text-neutral-400,
+html[data-theme="daylight-paper"] .text-\[\#9598A1\],
+html[data-theme="daylight-paper"] .text-\[\#B2B5BE\] {
+  color: var(--qd-text-secondary) !important;
+}
+
+html[data-theme="daylight-paper"] .text-neutral-500,
+html[data-theme="daylight-paper"] .text-\[\#787B86\] {
+  color: var(--qd-text-muted) !important;
+}
+
+/* Keep solid accent buttons legible white text in Daylight Paper */
+html[data-theme="daylight-paper"] .bg-\[\#2563EB\],
+html[data-theme="daylight-paper"] .bg-\[\#2962FF\],
+html[data-theme="daylight-paper"] .bg-blue-600,
+html[data-theme="daylight-paper"] .bg-emerald-600,
+html[data-theme="daylight-paper"] .bg-rose-600,
+html[data-theme="daylight-paper"] .bg-\[\#00B37E\],
+html[data-theme="daylight-paper"] .bg-\[\#0ECB81\],
+html[data-theme="daylight-paper"] .bg-\[\#F6465D\],
+html[data-theme="daylight-paper"] [data-solid-cta="true"] {
+  color: #ffffff !important;
+}
+
+html[data-theme="daylight-paper"] .bg-emerald-500\/10,
+html[data-theme="daylight-paper"] .text-emerald-200,
+html[data-theme="daylight-paper"] .text-emerald-300,
+html[data-theme="daylight-paper"] .text-emerald-400 {
+  color: #0f766e !important;
+}
+
+html[data-theme="daylight-paper"] .text-rose-100,
+html[data-theme="daylight-paper"] .text-rose-200,
+html[data-theme="daylight-paper"] .text-rose-300,
+html[data-theme="daylight-paper"] .text-rose-400 {
+  color: #be123c !important;
+}
+
+html[data-theme="daylight-paper"] .text-amber-100,
+html[data-theme="daylight-paper"] .text-amber-200,
+html[data-theme="daylight-paper"] .text-amber-300,
+html[data-theme="daylight-paper"] .text-amber-400 {
+  color: #b45309 !important;
+}
+
+html[data-theme="daylight-paper"] .text-sky-200,
+html[data-theme="daylight-paper"] .text-sky-300,
+html[data-theme="daylight-paper"] .text-sky-400,
+html[data-theme="daylight-paper"] .text-blue-300,
+html[data-theme="daylight-paper"] .text-blue-400 {
+  color: #1d4ed8 !important;
 }
 
 .tabular-nums {

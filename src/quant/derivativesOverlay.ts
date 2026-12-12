@@ -23,6 +23,8 @@ export interface OverlayEvaluationInput {
   derivatives?: DerivativesSentimentSnapshot | null;
   saCompositeScore?: number | null; // -100..+100
   latestAnchoredEvent?: AnchoredSentimentEvent | null;
+  /** Index of the latest candle in the active chart series for event freshness checks */
+  latestBarIndex?: number | null;
   macroBlackoutActive?: boolean;
   macroEventLabel?: string | null;
 }
@@ -44,11 +46,13 @@ export function evaluateDerivativesAndNewsOverlay(
     derivatives = null,
     saCompositeScore = null,
     latestAnchoredEvent = null,
+    latestBarIndex = null,
     macroBlackoutActive = false,
     macroEventLabel = null,
   } = input;
 
-  const isIntraday = timeframe === '1m' || timeframe === '5m' || timeframe === '15m';
+  const isIntraday =
+    timeframe === '1m' || timeframe === '5m' || timeframe === '15m' || timeframe === '1h';
   const signals: string[] = [];
 
   let vetoShort = false;
@@ -96,6 +100,15 @@ export function evaluateDerivativesAndNewsOverlay(
       latestAnchoredEvent.aiAnalysis?.polarity ?? latestAnchoredEvent.baselinePolarity;
     const post1 = latestAnchoredEvent.post1BarReturnPct ?? 0;
 
+    const barsSinceEvent =
+      latestBarIndex !== null &&
+      latestBarIndex !== undefined &&
+      latestAnchoredEvent.anchoredCandleIndex !== null &&
+      latestAnchoredEvent.anchoredCandleIndex !== undefined
+        ? latestBarIndex - latestAnchoredEvent.anchoredCandleIndex
+        : null;
+    const isRecentNewsFadeWindow = barsSinceEvent === null || (barsSinceEvent >= 0 && barsSinceEvent <= 8);
+
     if (Math.abs(devAtr) >= 2.0) {
       pricedInStatus = 'PRICED_IN_LOCK';
       if (devAtr >= 2.0) {
@@ -109,6 +122,7 @@ export function evaluateDerivativesAndNewsOverlay(
       }
       signals.push(pricedInNote);
     } else if (
+      isRecentNewsFadeWindow &&
       eventPolarity === 'BEARISH' &&
       post1 < -0.25 &&
       currentPrice > latestAnchoredEvent.eventBarPrice

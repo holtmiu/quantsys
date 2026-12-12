@@ -9,6 +9,7 @@ import {
   Layers,
   Plug,
   RefreshCw,
+  Settings2,
   ShieldCheck,
   Wallet,
 } from 'lucide-react';
@@ -18,13 +19,20 @@ import {
   validateWalletTransfer,
 } from '../quant/walletTransfer';
 import { getSymbolMeta } from '../quant/marketGenerator';
+import { buildPaperUnifiedPnlLedger } from '../quant/pnlLedger';
+import { UnifiedPnlLedgerPanel } from './UnifiedPnlLedgerPanel';
+import { Button } from './ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import type {
   ExchangeId,
   ExecutionMode,
   ExecutionStatusPayload,
   LiveAccountSnapshot,
+  OrderRecord,
   PositionRecord,
+  RiskConfig,
   SymbolId,
+  UnifiedPnlLedgerPayload,
   VenueBalanceItem,
   WalletTransferDirection,
   WalletTransferRecord,
@@ -40,11 +48,18 @@ interface AccountAssetsViewProps {
   paperFuturesCashUsdt: number;
   paperTotalEquityUsdt: number;
   paperPositions: PositionRecord[];
+  paperOrders?: OrderRecord[];
   prices: Record<SymbolId, number>;
   transferHistory: WalletTransferRecord[];
   liveTransferHistory: WalletTransferRecord[];
   loadingTransferHistory: boolean;
+  livePnlLedger: UnifiedPnlLedgerPayload | null;
+  loadingPnlLedger: boolean;
+  pnlLookbackDays: 30 | 90 | 180;
+  onChangePnlLookbackDays: (days: 30 | 90 | 180) => void;
+  onRefreshPnlLedger: (venueId?: ExchangeId, days?: 30 | 90 | 180, forceRefresh?: boolean) => void;
   presetDirection?: WalletTransferDirection | null;
+  initialSection?: 'pnl' | 'wallet' | 'settings';
   onSyncLiveAccount: (venueId?: ExchangeId) => void;
   onRefreshTransferHistory: (venueId?: ExchangeId) => void;
   onExecuteTransfer: (params: {
@@ -56,9 +71,12 @@ interface AccountAssetsViewProps {
   }) => Promise<WalletTransferResponse>;
   onJumpToSymbol: (symbol: SymbolId, marketType?: 'SPOT' | 'FUTURES') => void;
   onOpenGateway: () => void;
+  riskConfig?: RiskConfig;
+  onSaveRiskConfig?: (cfg: RiskConfig) => void;
 }
 
 type DetailTab = 'spot' | 'futures' | 'history';
+type AccountSectionTab = 'pnl' | 'wallet' | 'settings';
 
 const fmtUsd = (v: number) =>
   v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -79,16 +97,25 @@ export function AccountAssetsView({
   paperFuturesCashUsdt,
   paperTotalEquityUsdt,
   paperPositions,
+  paperOrders = [],
   prices,
   transferHistory,
   liveTransferHistory,
   loadingTransferHistory,
+  livePnlLedger,
+  loadingPnlLedger,
+  pnlLookbackDays,
+  onChangePnlLookbackDays,
+  onRefreshPnlLedger,
   presetDirection,
+  initialSection,
   onSyncLiveAccount,
   onRefreshTransferHistory,
   onExecuteTransfer,
   onJumpToSymbol,
   onOpenGateway,
+  riskConfig,
+  onSaveRiskConfig,
 }: AccountAssetsViewProps) {
   const hasLiveAccount = Boolean(liveAccountSnapshot?.ok);
   const firstConfiguredVenue = useMemo<ExchangeId | null>(() => {
@@ -100,6 +127,9 @@ export function AccountAssetsView({
   const [viewMode, setViewMode] = useState<'LIVE' | 'PAPER'>(() =>
     hasLiveAccount ? 'LIVE' : executionMode
   );
+  const [sectionTab, setSectionTab] = useState<AccountSectionTab>(() =>
+    initialSection ?? (presetDirection ? 'wallet' : 'pnl')
+  );
   const [detailTab, setDetailTab] = useState<DetailTab>('spot');
   const [direction, setDirection] = useState<WalletTransferDirection>(
     presetDirection ?? 'MAIN_UMFUTURE'
@@ -108,9 +138,26 @@ export function AccountAssetsView({
   const [amountInput, setAmountInput] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [riskDraft, setRiskDraft] = useState<RiskConfig | null>(() =>
+    riskConfig ? { ...riskConfig } : null
+  );
+  const [riskSavedMsg, setRiskSavedMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (riskConfig) {
+      setRiskDraft({ ...riskConfig });
+    }
+  }, [riskConfig]);
+
+  useEffect(() => {
+    if (initialSection) {
+      setSectionTab(initialSection);
+    }
+  }, [initialSection]);
 
   useEffect(() => {
     if (presetDirection) {
+      setSectionTab('wallet');
       setDirection(presetDirection);
       setFeedback(null);
     }
@@ -123,21 +170,34 @@ export function AccountAssetsView({
   }, [viewMode, hasLiveAccount, firstConfiguredVenue]);
 
   const isLiveView = viewMode === 'LIVE' && hasLiveAccount && liveAccountSnapshot !== null;
+  const isPortfolioMargin =
+    isLiveView && liveAccountSnapshot?.futuresAccountMode === 'PORTFOLIO_MARGIN';
   const activeVenueId: ExchangeId = isLiveView
     ? liveAccountSnapshot.venueId
     : firstConfiguredVenue ?? 'paper';
 
-  // Ensure Paper mode only uses supported Spot <-> Futures directions and USDT
+  // Auto-align transfer direction with Portfolio Margin vs Paper mode
   useEffect(() => {
     if (!isLiveView) {
-      if (direction === 'MAIN_FUNDING' || direction === 'FUNDING_MAIN') {
+      if (
+        direction === 'MAIN_FUNDING' ||
+        direction === 'FUNDING_MAIN' ||
+        direction === 'MAIN_PORTFOLIO_MARGIN' ||
+        direction === 'PORTFOLIO_MARGIN_MAIN'
+      ) {
         setDirection('MAIN_UMFUTURE');
       }
       if (asset !== 'USDT') {
         setAsset('USDT');
       }
+    } else if (isPortfolioMargin && !presetDirection) {
+      if (direction === 'MAIN_UMFUTURE') {
+        setDirection('MAIN_PORTFOLIO_MARGIN');
+      } else if (direction === 'UMFUTURE_MAIN') {
+        setDirection('PORTFOLIO_MARGIN_MAIN');
+      }
     }
-  }, [isLiveView, direction, asset]);
+  }, [isLiveView, isPortfolioMargin, presetDirection, direction, asset]);
 
   const liveSpotUsdt = useMemo(() => {
     if (!liveAccountSnapshot) return 0;
@@ -190,15 +250,16 @@ export function AccountAssetsView({
     if (!isLiveView) {
       return [{ asset: 'USDT', available: direction === 'MAIN_UMFUTURE' ? paperSpotCashUsdt : paperFuturesCashUsdt }];
     }
-    const baseList =
-      direction === 'UMFUTURE_MAIN'
-        ? liveAccountSnapshot.futuresBalances ?? []
-        : liveAccountSnapshot.balances.filter((b) => !b.isEarn);
+    const isFromFuturesOrPm =
+      direction === 'UMFUTURE_MAIN' || direction === 'PORTFOLIO_MARGIN_MAIN';
+    const baseList = isFromFuturesOrPm
+      ? liveAccountSnapshot.futuresBalances ?? []
+      : liveAccountSnapshot.balances.filter((b) => !b.isEarn);
 
     const map = new Map<string, number>();
     map.set(
       'USDT',
-      direction === 'UMFUTURE_MAIN'
+      isFromFuturesOrPm
         ? (liveAccountSnapshot.futuresBalances?.find((b) => b.asset.toUpperCase() === 'USDT')?.free ??
             liveAccountSnapshot.futuresAvailableUsd ??
             0)
@@ -207,6 +268,13 @@ export function AccountAssetsView({
 
     for (const row of baseList) {
       const code = row.asset.toUpperCase();
+      if (
+        code === 'UM_USDT' ||
+        code === 'PM_MARGIN' ||
+        code === 'CM_FUTURES'
+      ) {
+        continue;
+      }
       if (row.free > 0 || code === 'USDT' || code === 'USDC' || code === 'BNB' || code === 'BTC' || code === 'ETH') {
         map.set(code, row.free);
       }
@@ -401,29 +469,56 @@ export function AccountAssetsView({
     return deduped;
   }, [isLiveView, liveTransferHistory, transferHistory]);
 
+  const paperPnlLedger = useMemo(() => {
+    const filledHistory = paperOrders
+      .filter((o) => o.status === 'FILLED')
+      .map((o) => ({
+        id: o.id,
+        symbol: o.symbol,
+        venueId: o.exchange,
+        side: o.side,
+        action: o.side === 'BUY' ? ('OPEN' as const) : ('REDUCE' as const),
+        price: o.price,
+        quantity: o.quantity,
+        quoteQty: o.notionalUsdt,
+        fee: o.feeUsdt,
+        feeAsset: 'USDT',
+        timestamp: o.timestamp,
+        source: 'PAPER_SIM' as const,
+      }));
+    return buildPaperUnifiedPnlLedger({
+      positions: paperPositions,
+      tradeHistory: filledHistory,
+      prices,
+      totalEquityUsd: paperTotalEquityUsdt,
+      lookbackDays: pnlLookbackDays,
+    });
+  }, [paperOrders, paperPositions, prices, paperTotalEquityUsdt, pnlLookbackDays]);
+
+  const activePnlLedger = isLiveView ? livePnlLedger : paperPnlLedger;
+
   return (
     <div className="max-w-[1440px] w-full mx-auto px-4 lg:px-6 py-5 space-y-5">
       {/* Top Account Mode & Live Sync Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1D2029] pb-4">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E222D] pb-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2.5">
-            <Wallet className="h-5 w-5 text-sky-400" />
-            <h1 className="text-lg font-semibold text-white tracking-tight">账户资产与资金划转</h1>
+            <Wallet className="h-5 w-5 text-[#5B8DEF]" />
+            <h1 className="text-lg font-semibold text-white tracking-tight">账户资产与统一盈亏总账</h1>
             <span
               data-testid="account-mode-badge"
-              className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
-                isLiveView
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                  : 'border-sky-500/40 bg-sky-500/10 text-sky-300'
+              className={`text-[11px] font-mono ${
+                isLiveView ? 'text-[#26A69A]' : 'text-[#5B8DEF]'
               }`}
             >
+              ·{' '}
               {isLiveView
                 ? `${liveAccountSnapshot.venueId.toUpperCase()} ${liveAccountSnapshot.environment === 'MAINNET' ? '实盘主网' : '测试网'}`
-                : '模拟保证金账户 (Paper)'}
+                : '模拟保证金账户'}
             </span>
           </div>
-          <p className="text-xs text-neutral-400">
-            统一监控现货钱包、U本位合约保证金与理财资产，支持现货与合约双向即时划转并在划转/成交后自动刷新余额。
+          <p className="text-xs text-[#787B86]">
+            汇总历史合约、代币化美股现货、加密现货与当前持仓的真实盈亏，同时支持现货与统一账户/合约双向划转。
           </p>
         </div>
 
@@ -585,13 +680,13 @@ export function AccountAssetsView({
             <button
               type="button"
               onClick={() => {
-                setDirection('MAIN_UMFUTURE');
+                setDirection(isPortfolioMargin ? 'MAIN_PORTFOLIO_MARGIN' : 'MAIN_UMFUTURE');
                 setAsset('USDT');
                 setFeedback(null);
               }}
               className="text-sky-400 hover:text-sky-300 font-medium inline-flex items-center gap-0.5"
             >
-              <span>划转至合约</span>
+              <span>{isPortfolioMargin ? '划转至统一账户' : '划转至合约'}</span>
               <ArrowRight className="h-3 w-3" />
             </button>
           </div>
@@ -599,7 +694,16 @@ export function AccountAssetsView({
 
         <div className="rounded-lg border border-[#1E222C] bg-[#0F1117] p-4 flex flex-col justify-between gap-2">
           <div className="flex items-center justify-between text-xs text-neutral-400">
-            <span>U本位合约可用保证金</span>
+            <span className="inline-flex items-center gap-1.5">
+              <span>{isPortfolioMargin ? '统一账户可用保证金 (PM)' : 'U本位合约可用保证金'}</span>
+              {isPortfolioMargin && liveAccountSnapshot?.portfolioMarginUniMMR !== undefined && (
+                <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-[10px] font-mono text-sky-300">
+                  {liveAccountSnapshot.portfolioMarginUniMMR >= 1000
+                    ? 'MMR ∞'
+                    : `MMR ${liveAccountSnapshot.portfolioMarginUniMMR}`}
+                </span>
+              )}
+            </span>
             <span className="h-2 w-2 rounded-full bg-sky-400" />
           </div>
           <div
@@ -610,7 +714,7 @@ export function AccountAssetsView({
           </div>
           <div className="flex items-center justify-between pt-1 border-t border-[#181C25] text-[11px]">
             <span className="font-mono text-neutral-400">
-              钱包 ${fmtUsd(futuresWalletBalanceUsd)} · 浮盈{' '}
+              {isPortfolioMargin ? '总权益' : '钱包'} ${fmtUsd(futuresWalletBalanceUsd)} · 浮盈{' '}
               <span
                 className={
                   futuresUnrealizedPnlUsd >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
@@ -622,7 +726,7 @@ export function AccountAssetsView({
             <button
               type="button"
               onClick={() => {
-                setDirection('UMFUTURE_MAIN');
+                setDirection(isPortfolioMargin ? 'PORTFOLIO_MARGIN_MAIN' : 'UMFUTURE_MAIN');
                 setAsset('USDT');
                 setFeedback(null);
               }}
@@ -651,8 +755,256 @@ export function AccountAssetsView({
         </div>
       </section>
 
+      {/* Primary Section Switcher: 统一盈亏总账 vs 资金划转与资产明细 vs 账号与下单设置 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--qd-border)]">
+        <div role="tablist" aria-label="账户页面视图切换" className="flex items-center gap-6">
+          <button
+            type="button"
+            role="tab"
+            data-testid="account-section-pnl"
+            aria-selected={sectionTab === 'pnl'}
+            onClick={() => setSectionTab('pnl')}
+            className={`py-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+              sectionTab === 'pnl'
+                ? 'border-[var(--qd-accent)] text-[var(--qd-text)]'
+                : 'border-transparent text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+            }`}
+          >
+            盈亏总账（合约 + 股票 + 现货）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="account-section-wallet"
+            aria-selected={sectionTab === 'wallet'}
+            onClick={() => setSectionTab('wallet')}
+            className={`py-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+              sectionTab === 'wallet'
+                ? 'border-[var(--qd-accent)] text-[var(--qd-text)]'
+                : 'border-transparent text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+            }`}
+          >
+            资金划转与钱包明细
+          </button>
+          {riskConfig && onSaveRiskConfig && (
+            <button
+              type="button"
+              role="tab"
+              data-testid="account-section-settings"
+              aria-selected={sectionTab === 'settings'}
+              onClick={() => {
+                setSectionTab('settings');
+                setRiskSavedMsg(null);
+              }}
+              className={`py-2.5 text-sm font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
+                sectionTab === 'settings'
+                  ? 'border-[var(--qd-accent)] text-[var(--qd-text)]'
+                  : 'border-transparent text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+              }`}
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              <span>账号与下单设置</span>
+            </button>
+          )}
+        </div>
+
+        {activePnlLedger && (
+          <div className="pb-2 flex items-center gap-4 text-xs font-mono tabular-nums">
+            <span className="text-[var(--qd-text-muted)] font-sans">全账户总净盈亏</span>
+            <span
+              className="font-semibold"
+              style={{
+                color:
+                  activePnlLedger.grandTotal.totalNetPnlUsd >= 0
+                    ? 'var(--qd-up)'
+                    : 'var(--qd-down)',
+              }}
+            >
+              {activePnlLedger.grandTotal.totalNetPnlUsd >= 0 ? '+' : '-'}$
+              {fmtUsd(Math.abs(activePnlLedger.grandTotal.totalNetPnlUsd))}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {sectionTab === 'pnl' && (
+        <UnifiedPnlLedgerPanel
+          ledger={activePnlLedger}
+          loading={isLiveView ? loadingPnlLedger : false}
+          isLiveView={isLiveView}
+          lookbackDays={pnlLookbackDays}
+          onChangeLookbackDays={(d) => {
+            onChangePnlLookbackDays(d);
+            if (isLiveView) {
+              onRefreshPnlLedger(activeVenueId, d, false);
+            }
+          }}
+          onRefresh={(force) => onRefreshPnlLedger(activeVenueId, pnlLookbackDays, force)}
+          onJumpToSymbol={onJumpToSymbol}
+        />
+      )}
+
+      {sectionTab === 'settings' && riskDraft && onSaveRiskConfig && (
+        <Card data-testid="account-risk-settings-panel" className="max-w-3xl">
+          <CardHeader>
+            <div>
+              <CardTitle className="text-sm">账号下单与仓位风控偏好</CardTitle>
+              <CardDescription className="mt-0.5">
+                默认不限制最大并发持仓数；如需自行约束仓位或单笔金额上限，可在此随时调整。
+              </CardDescription>
+            </div>
+            <span className="text-[11px] font-mono text-[var(--qd-text-muted)]">
+              当前并发上限：{riskDraft.maxOpenPositions > 0 ? `${riskDraft.maxOpenPositions} 个标的` : '不限制'}
+            </span>
+          </CardHeader>
+          <CardContent className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-[var(--qd-border)] bg-[var(--qd-surface-alt)] px-4 py-3">
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-[var(--qd-text)]">
+                  最大并发持仓标的数上限
+                </div>
+                <p className="text-[11px] text-[var(--qd-text-muted)]">
+                  设为 0 表示完全不限制同时持有的标的个数，不再拦截新开仓委托。
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant={riskDraft.maxOpenPositions === 0 ? 'primary' : 'secondary'}
+                  size="sm"
+                  onClick={() => {
+                    setRiskDraft((d) => (d ? { ...d, maxOpenPositions: 0 } : d));
+                    setRiskSavedMsg(null);
+                  }}
+                >
+                  不限制
+                </Button>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  aria-label="最大并发持仓上限"
+                  value={riskDraft.maxOpenPositions}
+                  onChange={(e) => {
+                    const val = Math.max(0, Math.floor(Number(e.target.value) || 0));
+                    setRiskDraft((d) => (d ? { ...d, maxOpenPositions: val } : d));
+                    setRiskSavedMsg(null);
+                  }}
+                  className="w-24 px-2.5 py-1.5 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              <label className="space-y-1.5">
+                <span className="block text-xs text-[var(--qd-text-secondary)]">单笔下单上限 (USDT)</span>
+                <input
+                  type="number"
+                  min={100}
+                  step={100}
+                  value={riskDraft.maxOrderNotionalUsdt}
+                  onChange={(e) => {
+                    setRiskDraft((d) =>
+                      d ? { ...d, maxOrderNotionalUsdt: Math.max(100, Number(e.target.value) || 100) } : d
+                    );
+                    setRiskSavedMsg(null);
+                  }}
+                  className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                />
+              </label>
+
+              <label className="space-y-1.5">
+                <span className="block text-xs text-[var(--qd-text-secondary)]">单标的最高仓位占比 (%)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={riskDraft.maxPositionPct}
+                  onChange={(e) => {
+                    setRiskDraft((d) =>
+                      d ? { ...d, maxPositionPct: Math.min(100, Math.max(1, Number(e.target.value) || 1)) } : d
+                    );
+                    setRiskSavedMsg(null);
+                  }}
+                  className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                />
+              </label>
+
+              <label className="space-y-1.5">
+                <span className="block text-xs text-[var(--qd-text-secondary)]">单日回撤熔断阈值 (%)</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0.5}
+                  max={50}
+                  value={riskDraft.maxDailyDrawdownPct}
+                  onChange={(e) => {
+                    setRiskDraft((d) =>
+                      d ? { ...d, maxDailyDrawdownPct: Math.max(0.5, Number(e.target.value) || 0.5) } : d
+                    );
+                    setRiskSavedMsg(null);
+                  }}
+                  className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                />
+              </label>
+
+              <label className="space-y-1.5">
+                <span className="block text-xs text-[var(--qd-text-secondary)]">默认止损比例 (%)</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0.5}
+                  max={50}
+                  value={riskDraft.defaultStopLossPct}
+                  onChange={(e) => {
+                    setRiskDraft((d) =>
+                      d ? { ...d, defaultStopLossPct: Math.max(0.5, Number(e.target.value) || 0.5) } : d
+                    );
+                    setRiskSavedMsg(null);
+                  }}
+                  className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                />
+              </label>
+
+              <label className="space-y-1.5">
+                <span className="block text-xs text-[var(--qd-text-secondary)]">默认止盈比例 (%)</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={1}
+                  max={200}
+                  value={riskDraft.defaultTakeProfitPct}
+                  onChange={(e) => {
+                    setRiskDraft((d) =>
+                      d ? { ...d, defaultTakeProfitPct: Math.max(1, Number(e.target.value) || 1) } : d
+                    );
+                    setRiskSavedMsg(null);
+                  }}
+                  className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                />
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-[var(--qd-border)]">
+              <span className="text-xs text-[var(--qd-up)]">
+                {riskSavedMsg ?? ''}
+              </span>
+              <Button
+                variant="primary"
+                size="md"
+                onClick={() => {
+                  onSaveRiskConfig({ ...riskDraft });
+                  setRiskSavedMsg('已保存并即时生效至所有下单面板。');
+                }}
+              >
+                保存账号下单设置
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       {/* Main Two-Column Workbench: Transfer Form + Wallet Assets / History */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <div className={sectionTab === 'wallet' ? 'grid grid-cols-1 lg:grid-cols-12 gap-5 items-start' : 'hidden'}>
         {/* Left: Internal Fund Transfer Workbench */}
         <section
           data-testid="transfer-workbench"
@@ -672,34 +1024,69 @@ export function AccountAssetsView({
 
           {/* Direction Preset Selector */}
           <div className="grid grid-cols-2 gap-1.5 p-1 rounded bg-[#090A0D] border border-[#1F2430]">
-            <button
-              type="button"
-              onClick={() => {
-                setDirection('MAIN_UMFUTURE');
-                setFeedback(null);
-              }}
-              className={`py-1.5 text-xs font-medium rounded transition-colors ${
-                direction === 'MAIN_UMFUTURE'
-                  ? 'bg-sky-500/20 text-sky-200 border border-sky-500/45'
-                  : 'text-neutral-400 hover:text-white'
-              }`}
-            >
-              现货 → U本位合约
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDirection('UMFUTURE_MAIN');
-                setFeedback(null);
-              }}
-              className={`py-1.5 text-xs font-medium rounded transition-colors ${
-                direction === 'UMFUTURE_MAIN'
-                  ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/45'
-                  : 'text-neutral-400 hover:text-white'
-              }`}
-            >
-              U本位合约 → 现货
-            </button>
+            {isPortfolioMargin ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDirection('MAIN_PORTFOLIO_MARGIN');
+                    setFeedback(null);
+                  }}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                    direction === 'MAIN_PORTFOLIO_MARGIN'
+                      ? 'bg-sky-500/20 text-sky-200 border border-sky-500/45'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  现货 → 统一账户
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDirection('PORTFOLIO_MARGIN_MAIN');
+                    setFeedback(null);
+                  }}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                    direction === 'PORTFOLIO_MARGIN_MAIN'
+                      ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/45'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  统一账户 → 现货
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDirection('MAIN_UMFUTURE');
+                    setFeedback(null);
+                  }}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                    direction === 'MAIN_UMFUTURE'
+                      ? 'bg-sky-500/20 text-sky-200 border border-sky-500/45'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  现货 → U本位合约
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDirection('UMFUTURE_MAIN');
+                    setFeedback(null);
+                  }}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                    direction === 'UMFUTURE_MAIN'
+                      ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/45'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  U本位合约 → 现货
+                </button>
+              </>
+            )}
             {isLiveView && (
               <>
                 <button

@@ -15,7 +15,7 @@ export const DialogOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      'fixed inset-0 z-50 bg-[var(--qd-overlay)] backdrop-blur-[2px] transition-opacity duration-150',
+      'qd-animate-overlay fixed inset-0 z-50 bg-[var(--qd-overlay)] backdrop-blur-sm',
       className
     )}
     {...props}
@@ -33,8 +33,9 @@ export const DialogContent = React.forwardRef<
     <DialogOverlay />
     <DialogPrimitive.Content
       ref={ref}
+      style={{ boxShadow: 'var(--qd-shadow-popover)' }}
       className={cn(
-        'fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-[640px] max-h-[85vh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-xl border border-[var(--qd-border-strong)] bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-2xl overflow-hidden focus:outline-none',
+        'qd-animate-dialog fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-[640px] max-h-[85vh] -translate-x-1/2 -translate-y-1/2 flex flex-col rounded-2xl border border-[var(--qd-border-strong)] bg-[var(--qd-surface)] text-[var(--qd-text)] overflow-hidden focus:outline-none',
         className
       )}
       {...props}
@@ -43,7 +44,7 @@ export const DialogContent = React.forwardRef<
       {!hideClose && (
         <DialogPrimitive.Close
           aria-label="关闭弹窗"
-          className="absolute right-3.5 top-3.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
+          className="absolute right-3.5 top-3.5 inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
         >
           <X className="h-4 w-4" />
         </DialogPrimitive.Close>
@@ -59,7 +60,7 @@ export const DialogHeader = ({
 }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
     className={cn(
-      'px-5 py-3.5 border-b border-[var(--qd-border)] bg-[var(--qd-surface-alt)] flex flex-col gap-0.5',
+      'px-5 py-4 border-b border-[var(--qd-border)] bg-[var(--qd-surface-alt)] flex flex-col gap-0.5',
       className
     )}
     {...props}
@@ -96,7 +97,7 @@ export const DialogFooter = ({
 }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
     className={cn(
-      'px-5 py-3 border-t border-[var(--qd-border)] bg-[var(--qd-surface-alt)] flex items-center justify-between gap-3',
+      'px-5 py-3.5 border-t border-[var(--qd-border)] bg-[var(--qd-surface-alt)] flex items-center justify-between gap-3',
       className
     )}
     {...props}

@@ -99,6 +99,10 @@ export interface SpotAssetLedgerInput {
   unrealizedPnlUsd: number;
   commissionUsd?: number;
   costSource?: 'EXCHANGE_TRADES' | 'PAPER_SIM' | 'UNAVAILABLE';
+  unmatchedSellQty?: number;
+  untrackedOutflowQty?: number;
+  hasReconciliationGap?: boolean;
+  reconciliationNote?: string;
 }
 
 export interface FuturesIncomeLedgerInput {
@@ -312,6 +316,10 @@ export function aggregateUnifiedPnlLedger(input: AggregateUnifiedPnlInput): Unif
       roiPct,
       lastTradeTime,
       costSource: item.costSource ?? (fills.length > 0 ? 'EXCHANGE_TRADES' : 'UNAVAILABLE'),
+      unmatchedSellQty: item.unmatchedSellQty,
+      untrackedOutflowQty: item.untrackedOutflowQty,
+      hasReconciliationGap: item.hasReconciliationGap,
+      reconciliationNote: item.reconciliationNote,
     });
   }
 
@@ -518,42 +526,22 @@ export function aggregateUnifiedPnlLedger(input: AggregateUnifiedPnlInput): Unif
     });
   }
 
-  // Tier 3 SAPI Capital Flow fallback for Futures/Portfolio Margin when exact PAPI/FAPI trades aren't accessible
+  // Tier 3 SAPI Capital Flow fallback for Futures/Portfolio Margin when exact PAPI/FAPI trades aren't accessible.
+  // CRITICAL ACCOUNTING RULE: Never mix an incomplete transfer-balance difference (equity - partial transfers)
+  // into grandTotal.totalNetPnlUsd or realizedPnlUsd, because missing Funding/C2C/Margin transfers or collateral
+  // haircuts would falsely turn deposits/transfers into fake profit or loss.
   const useCapitalFlowFutures =
     input.futuresSyncMode === 'SAPI_CAPITAL_FLOW' &&
     futuresBySym.size === 0 &&
     Boolean(input.futuresCapitalFlow) &&
     (input.futuresCapitalFlow!.netTransferredUsd > 0 || input.futuresCapitalFlow!.currentEquityUsd > 0);
 
-  if (useCapitalFlowFutures && input.futuresCapitalFlow) {
-    const cf = input.futuresCapitalFlow;
-    const impliedPnl = cf.impliedNetPnlUsd;
-    assetSummaries.push({
-      symbol: 'PM_UNIFIED/USDT:PERP',
-      asset: '统一账户汇总',
-      marketBucket: 'FUTURES',
-      tradeCount: cf.transferCount,
-      buyCount: 0,
-      sellCount: 0,
-      winCount: 0,
-      lossCount: 0,
-      currentQty: 1,
-      avgCostUsd: cf.netTransferredUsd > 0 ? r2(cf.netTransferredUsd) : null,
-      currentPriceUsd: r2(cf.currentEquityUsd),
-      marketValueUsd: r2(cf.currentEquityUsd),
-      totalBuyNotionalUsd: r2(cf.transferredInUsd),
-      totalSellNotionalUsd: r2(cf.transferredOutUsd),
-      realizedPnlUsd: r2(impliedPnl),
-      unrealizedPnlUsd: 0,
-      fundingFeeUsd: 0,
-      commissionUsd: 0,
-      totalPnlUsd: r2(impliedPnl),
-      roiPct: cf.netTransferredUsd > 1 ? r2((impliedPnl / cf.netTransferredUsd) * 100) : null,
-      lastTradeTime: cf.earliestTransferTime ?? nowSec,
-      costSource: 'CAPITAL_FLOW',
-    });
-    addDaily(nowSec, 'FUTURES', impliedPnl);
-  }
+  const normalizedCapitalFlow: UnifiedPnlCapitalFlowSummary | undefined = input.futuresCapitalFlow
+    ? {
+        ...input.futuresCapitalFlow,
+        excludedFromTotalPnl: useCapitalFlowFutures,
+      }
+    : undefined;
 
   // Sort asset summaries by absolute impact
   assetSummaries.sort((a, b) => Math.abs(b.totalPnlUsd) - Math.abs(a.totalPnlUsd));
@@ -612,12 +600,15 @@ export function aggregateUnifiedPnlLedger(input: AggregateUnifiedPnlInput): Unif
       : input.futuresSyncMode === 'FAPI_EXACT'
         ? '基于 U 本位合约逐笔成交、资金费率与当前持仓精确计算'
         : input.futuresSyncMode === 'SAPI_CAPITAL_FLOW'
-          ? '通过统一账户净划入资金与当前实时权益差额推算（配置 BINANCE_PAPI_BASE_URL 可解锁逐笔合约成交）'
+          ? '统一账户暂仅同步实时权益与划转记录；为防止把转账/充值或抵押率折算误算成盈亏，未计入总盈亏（配置 BINANCE_PAPI_BASE_URL 后自动按逐笔成交计入）'
           : input.futuresSyncMode === 'PAPER_SIM'
             ? '基于本地模拟合约成交与当前持仓实时计算'
             : '暂未拉取到合约历史数据';
 
   const futuresBucket = buildBucket('FUTURES', '历史合约 / 统一账户', futuresNote);
+  if (useCapitalFlowFutures && normalizedCapitalFlow) {
+    futuresBucket.marketValueUsd = r2(normalizedCapitalFlow.currentEquityUsd);
+  }
 
   const totalRealized = stockSpotBucket.realizedPnlUsd + cryptoSpotBucket.realizedPnlUsd + futuresBucket.realizedPnlUsd;
   const totalUnrealized =
@@ -695,9 +686,9 @@ export function aggregateUnifiedPnlLedger(input: AggregateUnifiedPnlInput): Unif
     byAsset: assetSummaries,
     recentTrades: allTrades.slice(0, 300),
     dailyPnlCurve,
-    futuresCapitalFlow: input.futuresCapitalFlow,
+    futuresCapitalFlow: normalizedCapitalFlow,
     diagnostics: input.diagnostics ?? [],
-    message: `已汇总近 ${input.lookbackDays} 天 ${assetSummaries.length} 个标的的股票现货、加密现货与合约盈亏总账。`,
+    message: `已汇总近 ${input.lookbackDays} 天 ${assetSummaries.length} 个标的的可核验成交盈亏总账（已排除充值、提现与账户间划转）。`,
   };
 }
 

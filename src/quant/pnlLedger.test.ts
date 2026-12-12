@@ -169,7 +169,7 @@ test('aggregateUnifiedPnlLedger unifies tokenized stocks, crypto spot, and exact
   assert.equal(ledger.recentTrades.length, 6);
 });
 
-test('aggregateUnifiedPnlLedger computes SAPI capital-flow implied futures PnL when PAPI/FAPI are unreachable', () => {
+test('aggregateUnifiedPnlLedger excludes unverified SAPI capital-flow transfer differences from grandTotal PnL', () => {
   const ledger = aggregateUnifiedPnlLedger({
     venueId: 'binance',
     environment: 'MAINNET',
@@ -194,6 +194,7 @@ test('aggregateUnifiedPnlLedger computes SAPI capital-flow implied futures PnL w
       transferredOutUsd: 0,
       netTransferredUsd: 3738.49,
       currentEquityUsd: 3529.76,
+      walletBalanceUsd: 3892.18,
       impliedNetPnlUsd: -208.73,
       transferCount: 2,
       earliestTransferTime: 1_797_005_809,
@@ -201,9 +202,12 @@ test('aggregateUnifiedPnlLedger computes SAPI capital-flow implied futures PnL w
   });
 
   assert.equal(ledger.buckets.futures.isEstimatedFromCapitalFlow, true);
-  assert.equal(ledger.buckets.futures.netPnlUsd, -208.73);
+  assert.equal(ledger.buckets.futures.netPnlUsd, 0);
+  assert.equal(ledger.buckets.futures.marketValueUsd, 3529.76);
+  assert.equal(ledger.futuresCapitalFlow?.excludedFromTotalPnl, true);
   assert.equal(ledger.buckets.stockSpot.netPnlUsd, -232.08);
-  assert.equal(ledger.grandTotal.totalNetPnlUsd, -440.81);
+  // Grand total ONLY includes verified trade PnL (-232.08), NOT the transfer difference (-208.73)!
+  assert.equal(ledger.grandTotal.totalNetPnlUsd, -232.08);
 });
 
 test('buildPaperUnifiedPnlLedger aggregates local paper spot + futures holdings and trades', () => {

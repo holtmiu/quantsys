@@ -4,7 +4,7 @@ import {
   evaluateDerivativesAndNewsOverlay,
   formatFundingRatePct,
 } from './derivativesOverlay.ts';
-import type { AnchoredSentimentEvent, DerivativesSentimentSnapshot } from './types.ts';
+import type { AnchoredSentimentEvent, Candle, DerivativesSentimentSnapshot } from './types.ts';
 
 function makeDeriv(overrides: Partial<DerivativesSentimentSnapshot> = {}): DerivativesSentimentSnapshot {
   return {
@@ -182,4 +182,111 @@ test('1h timeframe obeys intraday macro blackout and stale >8 bar bearish news d
   });
   assert.notEqual(staleNews.pricedInStatus, 'NEWS_FADE_RECLAIM');
 });
+
+test('US ETF active session, Weekend Vacuum + Friday dump penalty, and CME Friday 21:00 UTC close anchor work deterministically', () => {
+  // Friday 2026-03-06 21:00:00 UTC = 1772830800
+  const fri21Utc = Date.UTC(2026, 2, 6, 21, 0, 0) / 1000;
+  // Build 1h candles from Thu 21:00 UTC through Sat 10:00 UTC showing a -4.8% Friday dump then Saturday bounce
+  const candles: Candle[] = [];
+  const start = fri21Utc - 24 * 3600;
+  for (let h = 0; h <= 37; h++) {
+    const t = start + h * 3600;
+    let close: number;
+    if (h <= 24) {
+      // Friday drop: 50000 -> 47600 (-4.8%)
+      close = 50000 - (h / 24) * 2400;
+    } else {
+      // Saturday slow short-covering bounce: 47600 -> 48500 (+1.89% above CME close)
+      close = 47600 + ((h - 24) / 13) * 900;
+    }
+    const open = h === 0 ? 50000 : candles[h - 1].close;
+    candles.push({
+      time: t,
+      open,
+      high: Math.max(open, close) + 40,
+      low: Math.min(open, close) - 40,
+      close,
+      volume: 100,
+    });
+  }
+
+  // 1) Saturday 10:00 UTC (Weekend Vacuum)
+  const satVerdict = evaluateDerivativesAndNewsOverlay({
+    timeframe: '1h',
+    currentPrice: 48500,
+    atr: 220,
+    dealingPct: 88,
+    volumeSpikeRatio: 0.75,
+    candles,
+    nowSec: fri21Utc + 13 * 3600,
+    derivatives: makeDeriv({
+      fundingRate: 0.00002, // neutral/low funding
+      bidDepth1PctUsd: 4_800_000,
+      askDepth1PctUsd: 2_900_000,
+      totalDepth1PctUsd: 7_700_000,
+      orderbookImbalanceRatio: 1.66,
+    }),
+  });
+
+  assert.equal(satVerdict.sessionRegime, 'WEEKEND_VACUUM');
+  assert.equal(satVerdict.cmeReferencePrice, 47600, 'Must anchor CME reference price to Friday 21:00 UTC close');
+  assert.ok((satVerdict.cmeGapPct ?? 0) > 1.5, 'Must compute positive weekend CME gap %');
+  assert.ok(satVerdict.cmeGapNote && satVerdict.cmeGapNote.includes('CME 周末基准价'));
+  assert.ok(satVerdict.shortScoreDelta <= -15, `Friday dump + thin asks must heavily penalize shorts, got ${satVerdict.shortScoreDelta}`);
+  assert.ok(satVerdict.orderbookTag && satVerdict.orderbookTag.includes('盘口上方卖压极薄'));
+
+  // 2) Monday 15:00 UTC (US ETF Active Session)
+  const mon15Utc = Date.UTC(2026, 2, 9, 15, 0, 0) / 1000;
+  const etfVerdict = evaluateDerivativesAndNewsOverlay({
+    timeframe: '1h',
+    currentPrice: 48200,
+    atr: 220,
+    nowSec: mon15Utc,
+    derivatives: makeDeriv(),
+  });
+  assert.equal(etfVerdict.sessionRegime, 'US_ETF_ACTIVE');
+  assert.equal(etfVerdict.sessionWeightMultiplier, 1.15);
+});
+
+test('in-progress slow short-covering grind vetoes shorts while strictly keeping 90%-premium anti-chase intact', () => {
+  const verdict = evaluateDerivativesAndNewsOverlay({
+    timeframe: '15m',
+    currentPrice: 47900,
+    atr: 180,
+    dealingPct: 90,
+    recent4hReturnPct: 2.1,
+    volumeSpikeRatio: 0.8,
+    derivatives: makeDeriv({
+      fundingRate: 0.00001, // non-overheated funding
+      orderbookImbalanceRatio: 1.48,
+    }),
+  });
+
+  assert.equal(verdict.shortCoveringGrind, true);
+  assert.equal(verdict.vetoShort, true, 'Must veto counter-trend shorts during slow short-covering grind');
+  assert.equal(verdict.vetoChaseLong, true, 'Must STILL block chasing longs at 90% premium!');
+  assert.ok(verdict.label.includes('空头回补慢逼空中'));
+});
+
+test('computeOrderbookDepth1Pct sums strictly within ±1% of mid price and flags thin ask walls', async () => {
+  const { computeOrderbookDepth1Pct } = await import('../server/derivativesData.ts');
+  // Mid = 50000 -> ±1% band is [49500, 50500]
+  const bids: Array<[string, string]> = [
+    ['49990', '20'], // inside: 999,800
+    ['49600', '30'], // inside: 1,488,000
+    ['49000', '500'], // OUTSIDE (-2%): must be excluded
+  ];
+  const asks: Array<[string, string]> = [
+    ['50010', '10'], // inside: 500,100
+    ['50400', '15'], // inside: 756,000
+    ['51200', '800'], // OUTSIDE (+2.4%): must be excluded
+  ];
+  const depth = computeOrderbookDepth1Pct(bids, asks);
+  assert.equal(depth.bidDepth1PctUsd, 2487800);
+  assert.equal(depth.askDepth1PctUsd, 1256100);
+  assert.equal(depth.totalDepth1PctUsd, 3743900);
+  assert.equal(depth.orderbookImbalanceRatio, 1.98);
+});
+
+
 

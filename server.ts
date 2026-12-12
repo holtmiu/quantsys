@@ -935,7 +935,7 @@ async function startServer() {
     };
 
     const higherTimeframe = getHigherTimeframe(timeframe);
-    const [tickerBatch, klineResults, htfKlineResults] = await Promise.all([
+    const [tickerBatch, klineResults, htfKlineResults, derivResults] = await Promise.all([
       fetchRealMultiAssetTickers(targetSymbols).catch(() => ({
         source: 'simulated-feed' as const,
         tickers: {} as Record<string, { price: number; change24hPct: number }>,
@@ -950,6 +950,9 @@ async function startServer() {
             )
           )
         : Promise.resolve([] as PromiseSettledResult<Awaited<ReturnType<typeof fetchRealKlines>>>[]),
+      Promise.allSettled(
+        targetSymbols.map((sym) => fetchBinanceDerivativesSentiment(sym, fetch, false))
+      ),
     ]);
 
     const patchLiveTick = (rawCandles: Candle[], livePrice: number | undefined): Candle[] => {
@@ -984,6 +987,11 @@ async function startServer() {
           htfRes && htfRes.status === 'fulfilled' && htfRes.value && htfRes.value.candles.length >= 25
             ? patchLiveTick(htfRes.value.candles, liveTicker?.price)
             : undefined;
+        const derivRes = derivResults[idx];
+        const derivatives =
+          derivRes && derivRes.status === 'fulfilled' && derivRes.value?.supported
+            ? derivRes.value
+            : null;
         return {
           symbol: sym,
           candles: syncedCandles,
@@ -991,6 +999,7 @@ async function startServer() {
           higherTimeframeCandles,
           livePrice: liveTicker?.price ?? r.value.quote?.price,
           change24hPct: liveTicker?.change24hPct ?? r.value.quote?.change24hPct,
+          derivatives,
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);

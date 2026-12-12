@@ -32,6 +32,8 @@ export interface CostBasisResult {
   unrealizedPnlUsd: number | null;
   unrealizedPnlPct: number | null;
   hasUntrackedQtyGap: boolean;
+  unmatchedSellQty: number;
+  untrackedOutflowQty: number;
 }
 
 function extractBaseAssetFromSymbol(symbol: string): string {
@@ -55,6 +57,7 @@ function extractBaseAssetFromSymbol(symbol: string): string {
  * - Weighted average cost price after every trade and at current state (handling both quote-asset and base-asset fees)
  * - Breakeven (diluted) cost price factoring in realized PnL
  * - Realized PnL, unrealized PnL ($ and %), and wallet-vs-trade coverage gap detection
+ * - Strictly excludes deposits/transfers with no prior buy cost from realized PnL (matchedQty = min(sell, runningQty))
  */
 export function computePositionCostBasis(
   rawFills: Array<Omit<PositionTradeFill, 'action'> & { action?: PositionTradeAction }>,
@@ -82,6 +85,7 @@ export function computePositionCostBasis(
   let buyCount = 0;
   let sellCount = 0;
   let realizedPnlUsd = 0;
+  let unmatchedSellQty = 0;
 
   const enriched: PositionTradeFill[] = [];
 
@@ -126,9 +130,16 @@ export function computePositionCostBasis(
       const qtyBefore = runningQty;
       const priorCost = avgCost > 0 ? avgCost : lastPositiveAvgCost;
       const matchedQty = Math.min(fill.quantity, qtyBefore);
+      if (fill.quantity > qtyBefore + 1e-8) {
+        unmatchedSellQty += fill.quantity - qtyBefore;
+      }
+      // Prorate sell commission to only the matched portion so deposits/untracked transfers
+      // never distort realized PnL with full-order fees.
+      const matchedFeeUsd =
+        fill.quantity > 0 && matchedQty > 0 ? feeUsd * (matchedQty / fill.quantity) : 0;
       const tradeRealized =
         priorCost > 0 && matchedQty > 0
-          ? (fill.price - priorCost) * matchedQty - feeUsd
+          ? (fill.price - priorCost) * matchedQty - matchedFeeUsd
           : 0;
       realizedPnlUsd += tradeRealized;
       runningQty = Math.max(0, runningQty - fill.quantity);
@@ -171,11 +182,17 @@ export function computePositionCostBasis(
     breakevenCostPrice = rawBreakeven > 0 ? Number(rawBreakeven.toFixed(8)) : 0;
   }
 
+  const untrackedOutflowQty =
+    options?.currentQty !== undefined && Number.isFinite(options.currentQty)
+      ? Math.max(0, runningQty - options.currentQty)
+      : 0;
+
+  const qtyScale = Math.max(options?.currentQty ?? 0, totalBuyQty, totalSellQty, 1e-9);
   const hasUntrackedQtyGap =
-    options?.currentQty !== undefined &&
-    Number.isFinite(options.currentQty) &&
-    options.currentQty > 1e-6 &&
-    Math.abs(options.currentQty - runningQty) / options.currentQty > 0.03;
+    (options?.currentQty !== undefined &&
+      Number.isFinite(options.currentQty) &&
+      Math.abs(options.currentQty - runningQty) / qtyScale > 0.03) ||
+    unmatchedSellQty / qtyScale > 0.03;
 
   let unrealizedPnlUsd: number | null = null;
   let unrealizedPnlPct: number | null = null;
@@ -206,6 +223,8 @@ export function computePositionCostBasis(
     unrealizedPnlUsd,
     unrealizedPnlPct,
     hasUntrackedQtyGap,
+    unmatchedSellQty: Number(unmatchedSellQty.toFixed(8)),
+    untrackedOutflowQty: Number(untrackedOutflowQty.toFixed(8)),
   };
 }
 

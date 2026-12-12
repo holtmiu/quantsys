@@ -401,6 +401,36 @@ export function StrategyRadarPanel({
             >
               {overlayVerdict.label}
             </span>
+            {overlayVerdict.sessionLabel && (
+              <span
+                data-testid="radar-session-badge"
+                className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                  overlayVerdict.sessionRegime === 'US_ETF_ACTIVE'
+                    ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-200'
+                    : overlayVerdict.sessionRegime === 'WEEKEND_VACUUM'
+                      ? 'border-purple-500/40 bg-purple-500/15 text-purple-200'
+                      : 'border-[#252A38] bg-[#12151E] text-neutral-400'
+                }`}
+              >
+                {overlayVerdict.sessionLabel}
+              </span>
+            )}
+            {overlayVerdict.cmeReferencePrice !== null &&
+              overlayVerdict.cmeReferencePrice !== undefined && (
+                <span
+                  data-testid="radar-cme-badge"
+                  className="px-1.5 py-0.5 rounded border border-purple-500/35 bg-purple-500/10 text-purple-200 font-mono text-[10px] tabular-nums"
+                  title={overlayVerdict.cmeGapNote ?? undefined}
+                >
+                  CME基准{' '}
+                  {overlayVerdict.cmeReferencePrice >= 100
+                    ? overlayVerdict.cmeReferencePrice.toFixed(2)
+                    : overlayVerdict.cmeReferencePrice.toFixed(4)}
+                  {overlayVerdict.cmeGapPct !== null && overlayVerdict.cmeGapPct !== undefined
+                    ? ` (${overlayVerdict.cmeGapPct >= 0 ? '+' : ''}${overlayVerdict.cmeGapPct.toFixed(2)}%)`
+                    : ''}
+                </span>
+              )}
             {derivatives?.supported && derivatives.fundingRate !== null && (
               <span className="font-mono tabular-nums text-neutral-400">
                 {derivatives.futuresPair} 费率{' '}
@@ -421,6 +451,36 @@ export function StrategyRadarPanel({
                     {' '}· 多空比 <strong className="text-neutral-200">{derivatives.globalLongShortRatio.toFixed(2)}</strong>
                   </>
                 )}
+                {derivatives.orderbookImbalanceRatio !== null &&
+                  derivatives.orderbookImbalanceRatio !== undefined && (
+                    <>
+                      {' '}· ±1%盘口 Bid/Ask{' '}
+                      <strong
+                        className={
+                          derivatives.orderbookImbalanceRatio >= 1.35
+                            ? 'text-[#0ECB81]'
+                            : derivatives.orderbookImbalanceRatio <= 0.72
+                              ? 'text-[#F6465D]'
+                              : 'text-neutral-200'
+                        }
+                        title={overlayVerdict.orderbookTag ?? undefined}
+                      >
+                        {derivatives.orderbookImbalanceRatio.toFixed(2)}x
+                      </strong>
+                    </>
+                  )}
+              </span>
+            )}
+            {overlayVerdict.orderbookTag && (
+              <span
+                data-testid="radar-orderbook-tag"
+                className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                  (overlayVerdict.orderbookImbalanceRatio ?? 1) >= 1.35
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                }`}
+              >
+                {overlayVerdict.orderbookTag}
               </span>
             )}
             <span className="text-neutral-400">
@@ -577,6 +637,8 @@ export function StrategyRadarPanel({
                           : 'bg-sky-500/20 text-sky-300 border-sky-500/40';
 
                   const isPullbackLong = isLong && sig.tradeSetup?.entryMode === 'PULLBACK_LIMIT';
+                  const isHighAcceptanceLong =
+                    isPullbackLong && sig.tradeSetup?.acceptanceState === 'HIGH_ACCEPTANCE';
 
                   const badgeText = isReduce
                     ? '持仓减仓预警'
@@ -584,11 +646,13 @@ export function StrategyRadarPanel({
                       ? '反抽短空观察'
                       : isAdd
                         ? '现货/波段补仓区'
-                        : isPullbackLong
-                          ? '强势回调挂单'
-                          : isLong
-                            ? '顺势做多机会'
-                            : '放量异动';
+                        : isHighAcceptanceLong
+                          ? '高位强势蓄力（以横代跌）'
+                          : isPullbackLong
+                            ? '强势回调挂单'
+                            : isLong
+                              ? '顺势做多机会'
+                              : '放量异动';
 
                   return (
                     <div
@@ -825,6 +889,35 @@ export function StrategyRadarPanel({
                         ))}
                       </div>
 
+                      {/* VPVR Stepping Anchor / LVN Vacuum & Orderbook Microstructure Chips */}
+                      {(sig.tradeSetup?.vpvrContext?.steppingAnchorActive ||
+                        sig.tradeSetup?.vpvrContext?.overheadLvnVacuum ||
+                        sig.tradeSetup?.orderbookTag ||
+                        sig.tradeSetup?.sessionTag) && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                          {sig.tradeSetup.vpvrContext?.steppingAnchorActive && (
+                            <span className="px-1.5 py-0.5 rounded border border-teal-500/35 bg-teal-500/10 text-teal-200 font-mono">
+                              VPVR 动态上移买点 · POC {fmtNum(sig.tradeSetup.vpvrContext.pocPrice, sig.precision)}
+                            </span>
+                          )}
+                          {sig.tradeSetup.vpvrContext?.overheadLvnVacuum && (
+                            <span className="px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-amber-200 font-mono">
+                              上方筹码真空 → VAH {fmtNum(sig.tradeSetup.vpvrContext.vahPrice, sig.precision)}
+                            </span>
+                          )}
+                          {sig.tradeSetup.orderbookTag && (
+                            <span className="px-1.5 py-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-300">
+                              {sig.tradeSetup.orderbookTag}
+                            </span>
+                          )}
+                          {sig.tradeSetup.sessionTag && (
+                            <span className="px-1.5 py-0.5 rounded border border-indigo-500/35 bg-indigo-500/10 text-indigo-200">
+                              {sig.tradeSetup.sessionTag}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                       {/* Structured Execution Matrix (TP1/TP2 + Split Entries + TTL Invalidation) on Long/Short Signals */}
                       {(isLong || isShort) && sig.tradeSetup && (
                         <div className="space-y-2 pt-2 border-t border-white/5 text-[11px]">
@@ -1036,9 +1129,12 @@ export function StrategyRadarPanel({
                                       >
                                         {cand.direction === 'SHORT'
                                           ? '反抽短空对冲'
-                                          : cand.entryMode === 'PULLBACK_LIMIT'
-                                            ? '强势回调挂单'
-                                            : '强势轮动做多'}
+                                          : cand.entryMode === 'PULLBACK_LIMIT' &&
+                                              cand.acceptanceState === 'HIGH_ACCEPTANCE'
+                                            ? '高位强势蓄力（以横代跌）'
+                                            : cand.entryMode === 'PULLBACK_LIMIT'
+                                              ? '强势回调挂单'
+                                              : '强势轮动做多'}
                                       </span>
                                       <span className="font-mono font-bold text-xs text-white">
                                         {cand.targetSymbol}
@@ -1209,6 +1305,8 @@ export function StrategyRadarPanel({
                 <div className="space-y-2">
                   {longCandidates.map((cand) => {
                     const isPullback = cand.entryMode === 'PULLBACK_LIMIT';
+                    const isHighAcceptance =
+                      isPullback && cand.acceptanceState === 'HIGH_ACCEPTANCE';
                     return (
                       <div
                         key={cand.id}
@@ -1223,8 +1321,16 @@ export function StrategyRadarPanel({
                               {cand.targetName}
                             </span>
                             {isPullback && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300 border border-teal-500/30 whitespace-nowrap">
-                                等回踩挂单 · 溢价 {cand.premiumPct ?? 80}%
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap ${
+                                  isHighAcceptance
+                                    ? 'bg-amber-500/20 text-amber-200 border-amber-500/40 font-semibold'
+                                    : 'bg-teal-500/20 text-teal-300 border-teal-500/30'
+                                }`}
+                              >
+                                {isHighAcceptance
+                                  ? `高位强势蓄力（以横代跌）· 溢价 ${cand.premiumPct ?? 85}%`
+                                  : `等回踩挂单 · 溢价 ${cand.premiumPct ?? 80}%`}
                               </span>
                             )}
                             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 whitespace-nowrap">
@@ -1299,6 +1405,27 @@ export function StrategyRadarPanel({
                                 分批{tr.tranche} ({tr.ratioPct}%): {fmtNum(tr.price, cand.precision)}
                               </span>
                             ))}
+                          </div>
+                        )}
+                        {(cand.vpvrContext?.steppingAnchorActive ||
+                          cand.vpvrContext?.overheadLvnVacuum ||
+                          cand.orderbookTag) && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                            {cand.vpvrContext?.steppingAnchorActive && (
+                              <span className="px-1.5 py-0.5 rounded border border-teal-500/35 bg-teal-500/10 text-teal-200 font-mono">
+                                动态上移买点 · POC {fmtNum(cand.vpvrContext.pocPrice, cand.precision)}
+                              </span>
+                            )}
+                            {cand.vpvrContext?.overheadLvnVacuum && (
+                              <span className="px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-amber-200 font-mono">
+                                筹码真空 → VAH {fmtNum(cand.vpvrContext.vahPrice, cand.precision)}
+                              </span>
+                            )}
+                            {cand.orderbookTag && (
+                              <span className="px-1.5 py-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-300">
+                                {cand.orderbookTag}
+                              </span>
+                            )}
                           </div>
                         )}
                         {cand.mtfConstraint && (

@@ -868,6 +868,92 @@ test('evaluateSymbolRadar filters out already-broken historical highs from TP1 a
   }
 });
 
+test('radarEngine steps pullback anchor up above POC/EMA200, flags HIGH_ACCEPTANCE (以横代跌), and NEVER chases at 90% premium', () => {
+  const candles: Candle[] = [];
+  const startTime = Date.UTC(2026, 2, 9, 14, 0, 0) / 1000; // Mon 14:00 UTC (US ETF Active)
+  // Heavy base cluster around 47000–47250 establishing POC around 47150
+  for (let i = 0; i < 45; i++) {
+    const close = 47080 + Math.sin(i * 0.45) * 90;
+    const open = i === 0 ? 47080 : candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 900,
+      open,
+      high: Math.max(open, close) + 50,
+      low: Math.min(open, close) - 50,
+      close,
+      volume: 420,
+    });
+  }
+  // Clean breakout leg from 47120 up to 47620 (forming proximal bullish OB around 47350)
+  for (let i = 45; i < 62; i++) {
+    const t = (i - 45) / 16;
+    const close = 47120 + t * 500;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 900,
+      open,
+      high: Math.max(open, close) + 45,
+      low: Math.min(open, close) - 35,
+      close,
+      volume: 160,
+    });
+  }
+  // High-level tight consolidation (以横代跌) hugging EMA9 above 47620 for 9 consecutive bars
+  for (let i = 62; i < 72; i++) {
+    const close = 47625 + (i - 62) * 12;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 900,
+      open,
+      high: close + 22,
+      low: open - 18,
+      close,
+      volume: 95,
+    });
+  }
+
+  const lastBar = candles[candles.length - 1];
+  const res = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '15m',
+    candles,
+    livePrice: lastBar.close,
+    change24hPct: 1.8,
+    strategyConfig: TEST_STRATEGY,
+    nowSec: Date.UTC(2026, 2, 9, 16, 0, 0) / 1000, // US ETF active session
+    derivatives: {
+      symbol: 'BTC/USDT',
+      futuresPair: 'BTCUSDT',
+      supported: true,
+      source: 'live-binance-fapi',
+      fetchedAt: lastBar.time,
+      markPrice: lastBar.close,
+      fundingRate: 0.00003,
+      nextFundingTime: lastBar.time + 3600,
+      openInterestContracts: 80000,
+      openInterestUsd: 3_800_000_000,
+      oiChangePct24h: 1.5,
+      globalLongShortRatio: 1.1,
+      topTraderLongShortRatio: 1.2,
+      bidDepth1PctUsd: 5_200_000,
+      askDepth1PctUsd: 3_100_000,
+      totalDepth1PctUsd: 8_300_000,
+      orderbookImbalanceRatio: 1.68,
+    },
+  });
+
+  const cand = res.longCandidate;
+  assert.ok(cand, 'Expected bullish high-acceptance candidate');
+  assert.equal(cand.entryMode, 'PULLBACK_LIMIT', 'Must NEVER chase at 90% premium — keep PULLBACK_LIMIT!');
+  assert.equal(cand.acceptanceState, 'HIGH_ACCEPTANCE', 'Expected HIGH_ACCEPTANCE state');
+  assert.ok(cand.headline.includes('高位强势蓄力（以横代跌'), `Headline should reflect 以横代跌, got: ${cand.headline}`);
+  assert.ok(cand.vpvrContext?.steppingAnchorActive, 'Expected VPVR steppingAnchorActive = true after >= 4 closes above POC');
+  assert.ok(cand.orderbookTag && cand.orderbookTag.includes('盘口上方卖压极薄'), 'Expected thin overhead ask orderbook tag');
+  assert.ok(cand.sessionTag && cand.sessionTag.includes('美股/ETF'), 'Expected US ETF session tag');
+  assert.equal(res.shortCandidate, null, 'Must block premature top-calling shorts during HIGH_ACCEPTANCE');
+});
+
+
 
 
 

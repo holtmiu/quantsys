@@ -166,6 +166,8 @@ export interface IctDealingRange {
   inOteZone: boolean;
 }
 
+export type IctAcceptanceState = 'HIGH_ACCEPTANCE' | 'HIGH_REJECTION' | 'NEUTRAL';
+
 export interface IctAnalysisResult {
   bias: 'BULLISH' | 'BEARISH' | 'RANGING';
   swings: IctSwingPoint[];
@@ -178,6 +180,11 @@ export interface IctAnalysisResult {
   activeBearishFvgs: IctFvgZone[];
   activeBullishObs: IctOrderBlock[];
   activeBearishObs: IctOrderBlock[];
+  /** Number of consecutive recent bars consolidating in upper premium hugging EMA9/EMA26 */
+  highConsolidationBars?: number;
+  /** Distinguishes high-level acceptance (以横代跌) vs genuine top rejection (真见顶) */
+  acceptanceState?: IctAcceptanceState;
+  acceptanceNote?: string | null;
 }
 
 export interface ChartAiPriceLevel {
@@ -444,6 +451,9 @@ export interface SymbolTradeHistoryPayload {
   sellCount: number;
   realizedPnlUsd: number;
   convertFillCount?: number;
+  hasUntrackedQtyGap?: boolean;
+  unmatchedSellQty?: number;
+  untrackedOutflowQty?: number;
   costSource: 'EXCHANGE_TRADES' | 'UNAVAILABLE';
   message?: string;
 }
@@ -567,6 +577,13 @@ export interface UnifiedPnlAssetSummary {
   roiPct: number | null;
   lastTradeTime: number | null;
   costSource: 'EXCHANGE_TRADES' | 'CAPITAL_FLOW' | 'PAPER_SIM' | 'UNAVAILABLE';
+  /** Reconstructed net qty from visible trades minus real wallet qty (>0 means untracked transfer/swap out). */
+  untrackedOutflowQty?: number;
+  /** Sell qty that had no prior tracked buy in visible history (e.g. deposit/transfer in — excluded from PnL). */
+  unmatchedSellQty?: number;
+  /** True when visible buy/sell history does not fully reconcile with current wallet balance. */
+  hasReconciliationGap?: boolean;
+  reconciliationNote?: string;
 }
 
 export interface UnifiedPnlBucketSummary {
@@ -601,9 +618,13 @@ export interface UnifiedPnlCapitalFlowSummary {
   transferredOutUsd: number;
   netTransferredUsd: number;
   currentEquityUsd: number;
+  /** Raw cross-margin / futures wallet balance before collateral haircut or margin debt adjustments. */
+  walletBalanceUsd?: number;
   impliedNetPnlUsd: number;
   transferCount: number;
   earliestTransferTime: number | null;
+  /** True when capital-flow estimate is intentionally excluded from grandTotal PnL to avoid counting transfers/deposits as PnL. */
+  excludedFromTotalPnl?: boolean;
 }
 
 export interface UnifiedPnlLedgerPayload {
@@ -994,6 +1015,16 @@ export interface RadarMtfConstraint {
   warning: string;
 }
 
+export interface RadarVpvrContext {
+  pocPrice: number;
+  vahPrice: number;
+  valPrice: number;
+  steppingAnchorActive: boolean;
+  overheadLvnVacuum: boolean;
+  overheadDensityRatio: number;
+  vacuumNote?: string;
+}
+
 export interface RadarRotationCandidate {
   id: string;
   targetSymbol: SymbolId;
@@ -1028,6 +1059,11 @@ export interface RadarRotationCandidate {
   splitEntries?: RadarSplitEntry[];
   lowVolumeWarning?: string;
   mtfConstraint?: RadarMtfConstraint;
+  vpvrContext?: RadarVpvrContext;
+  acceptanceState?: IctAcceptanceState;
+  acceptanceNote?: string | null;
+  sessionTag?: string | null;
+  orderbookTag?: string | null;
 }
 
 export interface RadarSignalItem {
@@ -1080,6 +1116,11 @@ export interface RadarSignalItem {
     splitEntries?: RadarSplitEntry[];
     lowVolumeWarning?: string;
     mtfConstraint?: RadarMtfConstraint;
+    vpvrContext?: RadarVpvrContext;
+    acceptanceState?: IctAcceptanceState;
+    acceptanceNote?: string | null;
+    sessionTag?: string | null;
+    orderbookTag?: string | null;
   };
   addPlan?: AddPositionPlan;
   rotationCandidates?: RadarRotationCandidate[];
@@ -1136,6 +1177,14 @@ export interface DerivativesSentimentSnapshot {
   oiChangePct24h: number | null;
   globalLongShortRatio: number | null;
   topTraderLongShortRatio: number | null;
+  /** Total bid-side orderbook depth within -1% of mid/mark price (USD) */
+  bidDepth1PctUsd?: number | null;
+  /** Total ask-side orderbook depth within +1% of mid/mark price (USD) */
+  askDepth1PctUsd?: number | null;
+  /** Combined ±1% orderbook liquidity depth (USD) */
+  totalDepth1PctUsd?: number | null;
+  /** bidDepth1PctUsd / askDepth1PctUsd (>1.35 => thin overhead ask wall) */
+  orderbookImbalanceRatio?: number | null;
   message?: string;
 }
 
@@ -1144,6 +1193,11 @@ export type CrowdingRegime =
   | 'LONG_OVERHEAT_RISK'
   | 'MACRO_BLACKOUT'
   | 'BALANCED';
+
+export type MarketSessionRegime =
+  | 'US_ETF_ACTIVE'
+  | 'WEEKEND_VACUUM'
+  | 'ASIA_EU_STANDARD';
 
 export interface OverlayModulationVerdict {
   regime: CrowdingRegime;
@@ -1159,6 +1213,22 @@ export interface OverlayModulationVerdict {
   pricedInNote: string | null;
   eventDeviationAtr: number | null;
   signals: string[];
+  /** Calendar session classification derived from UTC timestamp */
+  sessionRegime?: MarketSessionRegime;
+  sessionLabel?: string;
+  sessionWeightMultiplier?: number;
+  /** Friday 21:00 UTC reference close price (CME weekend gap magnet) */
+  cmeReferencePrice?: number | null;
+  /** Percentage gap from cmeReferencePrice to currentPrice */
+  cmeGapPct?: number | null;
+  cmeGapNote?: string | null;
+  /** True when market is in an active slow short-covering grind (rising price + non-overheated funding + moderate volume) */
+  shortCoveringGrind?: boolean;
+  /** Highlight tag for ±1% Binance futures orderbook depth imbalance */
+  orderbookTag?: string | null;
+  orderbookImbalanceRatio?: number | null;
+  bidDepth1PctUsd?: number | null;
+  askDepth1PctUsd?: number | null;
 }
 
 

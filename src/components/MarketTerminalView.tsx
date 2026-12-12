@@ -635,17 +635,36 @@ export function MarketTerminalView({
       sentimentEvents.find((e) => e.inChartWindow && e.eventBarPrice !== null) ??
       sentimentEvents.find((e) => e.eventBarPrice !== null) ??
       null;
+    let volumeSpikeRatio: number | null = null;
+    if (candles.length >= 6) {
+      const avgVol20 =
+        candles
+          .slice(-21, -1)
+          .reduce((acc, c) => acc + c.volume, 0) / Math.max(1, Math.min(20, candles.length - 1));
+      const lastBar = candles[candles.length - 1];
+      const prevBar = candles[candles.length - 2];
+      const effVol =
+        prevBar.volume > 0 && lastBar.volume < prevBar.volume * 0.35
+          ? prevBar.volume
+          : lastBar.volume;
+      if (avgVol20 > 0) {
+        volumeSpikeRatio = Number((effVol / avgVol20).toFixed(2));
+      }
+    }
     return evaluateDerivativesAndNewsOverlay({
       timeframe: activeTimeframe,
       currentPrice,
       atr: latestAtr,
       dealingPct: backtestPreview.ictAnalysis?.dealingRange?.currentPricePct ?? null,
+      volumeSpikeRatio,
       derivatives: derivativesSnapshot,
       saCompositeScore: saSummary.totalCount > 0 ? saSummary.compositeScore : null,
       latestAnchoredEvent: latestAnchored,
       latestBarIndex: Math.max(0, candles.length - 1),
       macroBlackoutActive,
       macroEventLabel: macroBlackoutActive ? 'CPI/FOMC 高波事件窗口' : null,
+      candles,
+      isCrypto: meta.assetClass === 'CRYPTO',
     });
   }, [
     activeTimeframe,
@@ -655,6 +674,7 @@ export function MarketTerminalView({
     derivativesSnapshot,
     sentimentEvents,
     macroBlackoutActive,
+    meta.assetClass,
   ]);
 
   const walletBalancesContext = useMemo<WalletBalancesContext>(() => {
@@ -2581,6 +2601,7 @@ export function MarketTerminalView({
             showSentimentLayer={showSentimentLayer}
             selectedEventId={selectedEventId}
             aiPinnedLevel={pinnedPriceLevel}
+            cmeReferencePrice={overlayVerdict.cmeReferencePrice ?? null}
             brushMode={brushMode}
             selectedRegion={selectedRegion}
             inspectedCandleTime={inspectedCandleTime}

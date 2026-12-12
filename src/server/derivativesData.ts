@@ -48,6 +48,93 @@ async function fetchJsonSafe<T>(
   }
 }
 
+export interface OrderbookDepth1PctSummary {
+  bidDepth1PctUsd: number | null;
+  askDepth1PctUsd: number | null;
+  totalDepth1PctUsd: number | null;
+  orderbookImbalanceRatio: number | null;
+}
+
+/**
+ * Computes total bid & ask liquidity (in USD) sitting within ±1% of mid/mark price
+ * from a Binance orderbook depth snapshot (`bids: [price, qty][]`, `asks: [price, qty][]`).
+ */
+export function computeOrderbookDepth1Pct(
+  bids: Array<[string, string]> | undefined,
+  asks: Array<[string, string]> | undefined,
+  fallbackRefPrice?: number | null
+): OrderbookDepth1PctSummary {
+  if (!Array.isArray(bids) || !Array.isArray(asks) || bids.length === 0 || asks.length === 0) {
+    return {
+      bidDepth1PctUsd: null,
+      askDepth1PctUsd: null,
+      totalDepth1PctUsd: null,
+      orderbookImbalanceRatio: null,
+    };
+  }
+
+  const bestBid = Number(bids[0]?.[0]);
+  const bestAsk = Number(asks[0]?.[0]);
+  const midPrice =
+    Number.isFinite(bestBid) && bestBid > 0 && Number.isFinite(bestAsk) && bestAsk > 0
+      ? (bestBid + bestAsk) / 2
+      : fallbackRefPrice && Number.isFinite(fallbackRefPrice) && fallbackRefPrice > 0
+        ? fallbackRefPrice
+        : null;
+
+  if (!midPrice || midPrice <= 0) {
+    return {
+      bidDepth1PctUsd: null,
+      askDepth1PctUsd: null,
+      totalDepth1PctUsd: null,
+      orderbookImbalanceRatio: null,
+    };
+  }
+
+  const lowerBound = midPrice * 0.99;
+  const upperBound = midPrice * 1.01;
+
+  let bidUsd = 0;
+  for (const level of bids) {
+    const p = Number(level[0]);
+    const q = Number(level[1]);
+    if (!Number.isFinite(p) || !Number.isFinite(q) || p <= 0 || q <= 0) continue;
+    if (p < lowerBound) break;
+    bidUsd += p * q;
+  }
+
+  let askUsd = 0;
+  for (const level of asks) {
+    const p = Number(level[0]);
+    const q = Number(level[1]);
+    if (!Number.isFinite(p) || !Number.isFinite(q) || p <= 0 || q <= 0) continue;
+    if (p > upperBound) break;
+    askUsd += p * q;
+  }
+
+  if (bidUsd <= 0 && askUsd <= 0) {
+    return {
+      bidDepth1PctUsd: null,
+      askDepth1PctUsd: null,
+      totalDepth1PctUsd: null,
+      orderbookImbalanceRatio: null,
+    };
+  }
+
+  const roundedBid = Number(bidUsd.toFixed(0));
+  const roundedAsk = Number(askUsd.toFixed(0));
+  const totalDepth1PctUsd = Number((bidUsd + askUsd).toFixed(0));
+  const orderbookImbalanceRatio =
+    askUsd > 0 ? Number((bidUsd / askUsd).toFixed(2)) : null;
+
+  return {
+    bidDepth1PctUsd: roundedBid,
+    askDepth1PctUsd: roundedAsk,
+    totalDepth1PctUsd,
+    orderbookImbalanceRatio,
+  };
+}
+
 /**
  * Fetches free public Binance USD-M Futures derivatives sentiment metrics:
  * 1) Funding Rate & Mark Price (/fapi/v1/premiumIndex)
@@ -55,6 +142,7 @@ async function fetchJsonSafe<T>(
  * 3) 24h Open Interest Delta (/futures/data/openInterestHist)
  * 4) Global Retail Long/Short Account Ratio (/futures/data/globalLongShortAccountRatio)
  * 5) Top Trader Long/Short Position Ratio (/futures/data/topLongShortPositionRatio)
+ * 6) ±1% Orderbook Depth Imbalance (/fapi/v1/depth?limit=100)
  */
 export async function fetchBinanceDerivativesSentiment(
   symbol: SymbolId,
@@ -80,6 +168,10 @@ export async function fetchBinanceDerivativesSentiment(
       oiChangePct24h: null,
       globalLongShortRatio: null,
       topTraderLongShortRatio: null,
+      bidDepth1PctUsd: null,
+      askDepth1PctUsd: null,
+      totalDepth1PctUsd: null,
+      orderbookImbalanceRatio: null,
       message: `${canonical} 为非加密合约标的，不适用币安永续资金费率与 OI 指标（仍适用 SA 事件价与宏观静默闸门）`,
     };
   }
@@ -90,7 +182,7 @@ export async function fetchBinanceDerivativesSentiment(
   }
 
   const base = 'https://fapi.binance.com';
-  const [premRes, oiRes, oiHistRes, globalLsRes, topLsRes] = await Promise.all([
+  const [premRes, oiRes, oiHistRes, globalLsRes, topLsRes, depthRes] = await Promise.all([
     fetchJsonSafe<{
       markPrice?: string;
       lastFundingRate?: string;
@@ -110,6 +202,10 @@ export async function fetchBinanceDerivativesSentiment(
     ),
     fetchJsonSafe<Array<{ longShortRatio?: string }>>(
       `${base}/futures/data/topLongShortPositionRatio?symbol=${encodeURIComponent(futuresPair)}&period=1h&limit=2`,
+      fetchImpl
+    ),
+    fetchJsonSafe<{ bids?: Array<[string, string]>; asks?: Array<[string, string]> }>(
+      `${base}/fapi/v1/depth?symbol=${encodeURIComponent(futuresPair)}&limit=100`,
       fetchImpl
     ),
   ]);
@@ -150,10 +246,17 @@ export async function fetchBinanceDerivativesSentiment(
       ? Number(topLsRes[topLsRes.length - 1]?.longShortRatio)
       : null;
 
+  const depthSummary = computeOrderbookDepth1Pct(
+    depthRes?.bids,
+    depthRes?.asks,
+    markPrice
+  );
+
   const hasAnyLiveMetric =
     (fundingRate !== null && Number.isFinite(fundingRate)) ||
     (openInterestContracts !== null && Number.isFinite(openInterestContracts)) ||
-    (globalLongShortRatio !== null && Number.isFinite(globalLongShortRatio));
+    (globalLongShortRatio !== null && Number.isFinite(globalLongShortRatio)) ||
+    depthSummary.orderbookImbalanceRatio !== null;
 
   const snapshot: DerivativesSentimentSnapshot = {
     symbol: canonical,
@@ -179,6 +282,10 @@ export async function fetchBinanceDerivativesSentiment(
       topTraderLongShortRatio !== null && Number.isFinite(topTraderLongShortRatio)
         ? Number(topTraderLongShortRatio.toFixed(2))
         : null,
+    bidDepth1PctUsd: depthSummary.bidDepth1PctUsd,
+    askDepth1PctUsd: depthSummary.askDepth1PctUsd,
+    totalDepth1PctUsd: depthSummary.totalDepth1PctUsd,
+    orderbookImbalanceRatio: depthSummary.orderbookImbalanceRatio,
     message: hasAnyLiveMetric
       ? `已直连币安 U 本位永续公开数据 (${futuresPair})`
       : `${futuresPair} 暂无永续合约衍生品数据或上游限流`,

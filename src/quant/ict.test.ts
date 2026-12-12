@@ -107,3 +107,110 @@ test('runMaTrendBacktest executes both ICT_PRICE_ACTION and MA_ICT_CONFLUENCE mo
     confluence.metrics.maxDrawdownPct >= 0 && confluence.metrics.maxDrawdownPct <= 100
   );
 });
+
+test('analyzeIctPriceAction distinguishes HIGH_ACCEPTANCE (以横代跌) from HIGH_REJECTION (真见顶)', () => {
+  // 1) HIGH_ACCEPTANCE: rally from 46000 to 47600, then hold 9 consecutive tight bars hugging EMA9 at >= 85% premium
+  const accCandles: Candle[] = [];
+  const t0 = 1_730_000_000;
+  for (let i = 0; i < 25; i++) {
+    const close = 46000 + (i / 24) * 1550;
+    const open = i === 0 ? 46000 : accCandles[i - 1].close;
+    accCandles.push({
+      time: t0 + i * 900,
+      open,
+      high: Math.max(open, close) + 95,
+      low: Math.min(open, close) - 95,
+      close,
+      volume: 140,
+    });
+  }
+  for (let i = 25; i < 36; i++) {
+    const close = 47560 + (i - 25) * 14;
+    const open = accCandles[i - 1].close;
+    accCandles.push({
+      time: t0 + i * 900,
+      open,
+      high: close + 28,
+      low: open - 22,
+      close,
+      volume: 85,
+    });
+  }
+
+  const accRes = analyzeIctPriceAction(accCandles, { swingLookback: 3 });
+  assert.equal(accRes.acceptanceState, 'HIGH_ACCEPTANCE', 'expected HIGH_ACCEPTANCE for tight upper-premium EMA9 consolidation');
+  assert.ok((accRes.highConsolidationBars ?? 0) >= 6, `expected >= 6 consolidation bars, got ${accRes.highConsolidationBars}`);
+  assert.ok(accRes.acceptanceNote && accRes.acceptanceNote.includes('严禁摸顶做空'));
+
+  // 2) HIGH_REJECTION: create a confirmed swing high at bar 15 (47600), pull back, sweep above 47600 with BSL wick, then dump below EMA9 with volume
+  const rejCandles: Candle[] = [];
+  for (let i = 0; i < 15; i++) {
+    const close = 46200 + (i / 14) * 1300;
+    const open = i === 0 ? 46200 : rejCandles[i - 1].close;
+    rejCandles.push({
+      time: t0 + i * 900,
+      open,
+      high: close + 40,
+      low: open - 40,
+      close,
+      volume: 100,
+    });
+  }
+  // Peak swing high at index 15 (high = 47650)
+  rejCandles.push({
+    time: t0 + 15 * 900,
+    open: 47500,
+    high: 47650,
+    low: 47420,
+    close: 47560,
+    volume: 110,
+  });
+  // Pullback for 6 bars to confirm swing high
+  for (let i = 16; i < 22; i++) {
+    const close = 47500 - (i - 15) * 55;
+    const open = rejCandles[i - 1].close;
+    rejCandles.push({
+      time: t0 + i * 900,
+      open,
+      high: open + 30,
+      low: close - 30,
+      close,
+      volume: 95,
+    });
+  }
+  // Rally back up to sweep 47650 (BSL_SWEEP: high > 47650, close <= 47650)
+  for (let i = 22; i < 27; i++) {
+    const close = 47170 + (i - 21) * 90;
+    const open = rejCandles[i - 1].close;
+    rejCandles.push({
+      time: t0 + i * 900,
+      open,
+      high: close + 25,
+      low: open - 20,
+      close,
+      volume: 105,
+    });
+  }
+  // Bar 27: BSL sweep bar piercing 47650 up to 47740 and closing back under 47650
+  rejCandles.push({
+    time: t0 + 27 * 900,
+    open: 47620,
+    high: 47740,
+    low: 47560,
+    close: 47600,
+    volume: 130,
+  });
+  // Bar 28: High-volume bearish rejection candle breaking cleanly below EMA9
+  rejCandles.push({
+    time: t0 + 28 * 900,
+    open: 47600,
+    high: 47610,
+    low: 47120,
+    close: 47160,
+    volume: 260,
+  });
+
+  const rejRes = analyzeIctPriceAction(rejCandles, { swingLookback: 3 });
+  assert.equal(rejRes.acceptanceState, 'HIGH_REJECTION', 'expected HIGH_REJECTION after BSL sweep + heavy bearish break below EMA9');
+});
+

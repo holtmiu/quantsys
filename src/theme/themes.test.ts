@@ -3,8 +3,8 @@ import test from 'node:test';
 import { DEFAULT_THEME_ID, THEMES, THEME_ORDER, isValidThemeId } from './themes.ts';
 import { DEFAULT_RISK_CONFIG, validateOrderRisk } from '../quant/risk.ts';
 
-test('curated theme registry exposes 4 valid institutional themes with complete chart palettes', () => {
-  assert.equal(THEME_ORDER.length, 4);
+test('curated theme registry exposes 5 valid institutional themes with complete chart palettes', () => {
+  assert.equal(THEME_ORDER.length, 5);
   assert.equal(isValidThemeId(DEFAULT_THEME_ID), true);
   assert.equal(isValidThemeId('nonexistent'), false);
 
@@ -22,6 +22,7 @@ test('curated theme registry exposes 4 valid institutional themes with complete 
   assert.equal(THEMES['daylight-paper'].isDark, false);
   assert.equal(THEMES['tv-midnight'].isDark, true);
   assert.equal(THEMES['obsidian-gold'].isDark, true);
+  assert.equal(THEMES['emerald-private'].isDark, true);
   assert.equal(THEMES['slate-nord'].isDark, true);
 });
 

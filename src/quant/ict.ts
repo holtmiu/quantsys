@@ -1,5 +1,7 @@
+import { calculateATR, calculateEMA } from './indicators.ts';
 import type {
   Candle,
+  IctAcceptanceState,
   IctAnalysisResult,
   IctDealingRange,
   IctDirection,
@@ -44,6 +46,9 @@ export function analyzeIctPriceAction(
       activeBearishFvgs: [],
       activeBullishObs: [],
       activeBearishObs: [],
+      highConsolidationBars: 0,
+      acceptanceState: 'NEUTRAL',
+      acceptanceNote: null,
     };
   }
 
@@ -304,6 +309,14 @@ export function analyzeIctPriceAction(
   const activeBullishObs = orderBlocks.filter((o) => o.direction === 'BULLISH' && !o.mitigated);
   const activeBearishObs = orderBlocks.filter((o) => o.direction === 'BEARISH' && !o.mitigated);
 
+  // 4. Compute High-Level Acceptance (以横代跌) vs True Top Rejection (真见顶)
+  const acceptance = computeHighAcceptanceState(
+    candles,
+    dealingRange,
+    liquiditySweeps,
+    structureEvents
+  );
+
   return {
     bias,
     swings,
@@ -316,6 +329,154 @@ export function analyzeIctPriceAction(
     activeBearishFvgs,
     activeBullishObs,
     activeBearishObs,
+    highConsolidationBars: acceptance.highConsolidationBars,
+    acceptanceState: acceptance.acceptanceState,
+    acceptanceNote: acceptance.acceptanceNote,
+  };
+}
+
+/**
+ * Causal High-Level Acceptance vs. Rejection detector:
+ * - HIGH_REJECTION: After a recent BSL sweep (within 3 bars), prints a high-volume bearish
+ *   breakdown below EMA(9) or triggers a bearish CHoCH↓.
+ * - HIGH_ACCEPTANCE (以横代跌 / 高位强势蓄力): Price sits in upper premium (>= 80% dealing range)
+ *   and holds >= 6 consecutive closes hugging/above EMA(9) or EMA(26) while keeping pullback
+ *   depth tight (< 0.6 × ATR on closes).
+ */
+function computeHighAcceptanceState(
+  candles: Candle[],
+  dealingRange: IctDealingRange | null,
+  liquiditySweeps: IctLiquiditySweep[],
+  structureEvents: IctStructureEvent[]
+): {
+  highConsolidationBars: number;
+  acceptanceState: IctAcceptanceState;
+  acceptanceNote: string | null;
+} {
+  const len = candles.length;
+  if (len < 15 || !dealingRange) {
+    return { highConsolidationBars: 0, acceptanceState: 'NEUTRAL', acceptanceNote: null };
+  }
+
+  const lastIdx = len - 1;
+  const closes = candles.map((c) => c.close);
+  const ema9Arr = calculateEMA(closes, 9);
+  const ema26Arr = calculateEMA(closes, 26);
+  const atrArr = calculateATR(candles, 14);
+  const lastClose = candles[lastIdx].close;
+  const safeAtr =
+    atrArr[lastIdx] !== null && atrArr[lastIdx]! > 0
+      ? atrArr[lastIdx]!
+      : Math.max(lastClose * 0.006, 1e-8);
+
+  // 20-bar mean volume (excluding latest bar if len > 20)
+  const volSlice = candles.slice(Math.max(0, lastIdx - 20), lastIdx);
+  const avgVol20 =
+    volSlice.length > 0
+      ? volSlice.reduce((s, c) => s + Math.max(0, c.volume), 0) / volSlice.length
+      : 0;
+
+  // A) Check True Top Rejection (真见顶): recent BSL_SWEEP within 3 bars + breakdown
+  const latestBsl = [...liquiditySweeps]
+    .reverse()
+    .find((s) => s.kind === 'BSL_SWEEP' && lastIdx - s.index <= 3);
+
+  if (latestBsl) {
+    const hasBearishChochAfter = structureEvents.some(
+      (ev) =>
+        ev.index >= latestBsl.index &&
+        ev.index <= lastIdx &&
+        ev.direction === 'BEARISH' &&
+        ev.type === 'CHOCH'
+    );
+    let hasBearishBreakdownBelowEma9 = false;
+    for (let k = latestBsl.index; k <= lastIdx; k++) {
+      const bar = candles[k];
+      const e9 = ema9Arr[k];
+      if (e9 === null) continue;
+      const isBearishBody = bar.close < bar.open;
+      const volConfirm = avgVol20 <= 0 || bar.volume >= avgVol20 * 1.18;
+      if (isBearishBody && bar.close < e9 && volConfirm) {
+        hasBearishBreakdownBelowEma9 = true;
+        break;
+      }
+    }
+    if (hasBearishChochAfter || hasBearishBreakdownBelowEma9) {
+      return {
+        highConsolidationBars: 0,
+        acceptanceState: 'HIGH_REJECTION',
+        acceptanceNote: hasBearishChochAfter
+          ? '上方 BSL 扫荡后 3 根 K 线内触发看跌 CHoCH↓，确认高位见顶拒绝信号。'
+          : '上方 BSL 扫荡后 3 根 K 线内放量阴线砸穿 EMA(9)，确认高位见顶拒绝。',
+      };
+    }
+  }
+
+  // B) Count consecutive bars hugging EMA9 / EMA26 in upper premium (>= 80% dealing range)
+  const dealingPct = dealingRange.currentPricePct;
+  const maxCheckWindow = Math.min(24, len - 1);
+  let highConsolidationBars = 0;
+
+  if (dealingPct >= 80) {
+    const rangeLow = dealingRange.rangeLow;
+    const span = Math.max(dealingRange.rangeHigh - dealingRange.rangeLow, 1e-8);
+
+    // Find the longest trailing suffix [start..lastIdx] where every bar holds above EMA9/EMA26,
+    // stays in upper range (>= 74% while building up to >= 80%), and never suffers a pullback >= 0.6 × ATR
+    for (let length = maxCheckWindow; length >= 1; length--) {
+      const start = len - length;
+      let valid = true;
+      let runningPeakClose = -Infinity;
+      let runningPeakHigh = -Infinity;
+
+      for (let k = start; k <= lastIdx; k++) {
+        const bar = candles[k];
+        const e9 = ema9Arr[k];
+        const e26 = ema26Arr[k];
+        const barPct = ((bar.close - rangeLow) / span) * 100;
+
+        // Close must hold tightly on/above EMA9 or EMA26 (0.15% micro tolerance)
+        const holdsEma =
+          (e9 !== null && bar.close >= e9 * 0.9985) ||
+          (e26 !== null && bar.close >= e26 * 0.9985);
+        if (!holdsEma || barPct < 72) {
+          valid = false;
+          break;
+        }
+
+        if (bar.close > runningPeakClose) runningPeakClose = bar.close;
+        if (bar.high > runningPeakHigh) runningPeakHigh = bar.high;
+
+        // Tight pullback check: close drawdown from running peak < 0.6 × ATR
+        // and intrabar wick drawdown < 0.9 × ATR
+        if (
+          runningPeakClose - bar.close > safeAtr * 0.6 ||
+          runningPeakHigh - bar.low > safeAtr * 0.95
+        ) {
+          valid = false;
+          break;
+        }
+      }
+
+      if (valid) {
+        highConsolidationBars = length;
+        break;
+      }
+    }
+  }
+
+  if (dealingPct >= 80 && highConsolidationBars >= 6) {
+    return {
+      highConsolidationBars,
+      acceptanceState: 'HIGH_ACCEPTANCE',
+      acceptanceNote: `高位贴 EMA9 缩量蓄力不跌（连续 ${highConsolidationBars} 根承接，回调 < 0.6×ATR），深回调挂单易踏空；未触及上方大级别空OB前严禁摸顶做空！`,
+    };
+  }
+
+  return {
+    highConsolidationBars,
+    acceptanceState: 'NEUTRAL',
+    acceptanceNote: null,
   };
 }
 

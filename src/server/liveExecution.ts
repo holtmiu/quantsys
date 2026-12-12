@@ -1350,26 +1350,84 @@ interface BinanceConvertRow {
   createTime?: number;
 }
 
-let binanceConvertCache: { expiresAt: number; rows: BinanceConvertRow[] } | null = null;
+const binanceConvertCache = new Map<number, { expiresAt: number; rows: BinanceConvertRow[] }>();
+const historicalSpotPriceCache = new Map<string, number>();
+
+async function lookupBinanceHistoricalUsdPrice(params: {
+  asset: string;
+  tsSec: number;
+  priceMap: Map<string, number>;
+  baseUrl: string;
+  proxyToken?: string;
+  fetchImpl: typeof fetch;
+}): Promise<number> {
+  const upper = params.asset.trim().toUpperCase();
+  if (STABLECOIN_ASSETS.has(upper) || upper === 'USD') return 1;
+  const hourBucket = Math.floor(params.tsSec / 3600);
+  const cacheKey = `${upper}:${hourBucket}`;
+  const cached = historicalSpotPriceCache.get(cacheKey);
+  if (cached !== undefined && cached > 0) return cached;
+
+  // Try public 1h kline at exact swap timestamp (fast, unauthenticated, exact to the hour)
+  const quoteCandidates = [`${upper}USDT`, `${upper}USDC`, `${upper}FDUSD`].filter((pair) =>
+    params.priceMap.size === 0 || params.priceMap.has(pair)
+  );
+  for (const pair of quoteCandidates) {
+    try {
+      const startMs = hourBucket * 3600 * 1000;
+      const url = `${params.baseUrl}/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=1h&startTime=${startMs}&limit=1`;
+      const headers: Record<string, string> = {};
+      if (params.proxyToken) headers['X-Proxy-Token'] = params.proxyToken;
+      const res = await params.fetchImpl(url, { headers });
+      if (res.ok) {
+        const rows = (await res.json()) as unknown;
+        if (Array.isArray(rows) && Array.isArray(rows[0])) {
+          const closePx = Number(rows[0][4]);
+          if (Number.isFinite(closePx) && closePx > 0) {
+            historicalSpotPriceCache.set(cacheKey, closePx);
+            return closePx;
+          }
+        }
+      }
+    } catch {
+      // Fall back to spot priceMap below
+    }
+  }
+
+  const fallback =
+    params.priceMap.get(`${upper}USDT`) ??
+    params.priceMap.get(`${upper}USDC`) ??
+    params.priceMap.get(`${upper}FDUSD`) ??
+    0;
+  if (fallback > 0) {
+    historicalSpotPriceCache.set(cacheKey, fallback);
+  }
+  return fallback;
+}
 
 async function fetchBinanceConvertRows(params: {
   apiKey: string;
   apiSecret: string;
   binanceCfg: ReturnType<typeof resolveBinanceConfig>;
   fetchImpl: typeof fetch;
+  lookbackDays?: number;
 }): Promise<BinanceConvertRow[]> {
   const useCache = params.fetchImpl === fetch;
   const nowMs = Date.now();
-  if (useCache && binanceConvertCache && binanceConvertCache.expiresAt > nowMs) {
-    return binanceConvertCache.rows;
+  const windowCount = Math.max(3, Math.min(6, Math.ceil((params.lookbackDays ?? 90) / 29)));
+  if (useCache) {
+    const hit = binanceConvertCache.get(windowCount);
+    if (hit && hit.expiresAt > nowMs) {
+      return hit.rows;
+    }
   }
 
-  // Binance Convert API allows max 30-day window per query; scan 3 consecutive 30-day windows (90 days total)
+  // Binance Convert API allows max 30-day window per query; scan consecutive 29-day windows up to lookbackDays
   const WINDOW_MS = 29 * 24 * 60 * 60 * 1000;
   const allRows: BinanceConvertRow[] = [];
   const seenIds = new Set<string>();
 
-  for (let w = 0; w < 3; w++) {
+  for (let w = 0; w < windowCount; w++) {
     const endTime = nowMs - w * WINDOW_MS;
     const startTime = endTime - WINDOW_MS;
     try {
@@ -1403,7 +1461,7 @@ async function fetchBinanceConvertRows(params: {
   }
 
   if (useCache) {
-    binanceConvertCache = { expiresAt: nowMs + 180_000, rows: allRows };
+    binanceConvertCache.set(windowCount, { expiresAt: nowMs + 180_000, rows: allRows });
   }
   return allRows;
 }
@@ -1414,6 +1472,9 @@ export async function fetchVenueSymbolTrades(params: {
   limit?: number;
   currentQty?: number;
   currentPrice?: number;
+  lookbackDays?: number;
+  convertRowsOverride?: BinanceConvertRow[];
+  priceMapOverride?: Map<string, number>;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
 }): Promise<SymbolTradeHistoryPayload> {
@@ -1543,15 +1604,20 @@ export async function fetchVenueSymbolTrades(params: {
     }
   }
 
-  // Also merge Binance Convert (闪兑) orders if /sapi/v1/convert/tradeFlow is accessible
+  // Also merge Binance Convert (闪兑) orders — BOTH stablecoin swaps AND cross-asset swaps (e.g. NVDAB->GOOGLB, SOXLB->SOXSB)
   let convertFillCount = 0;
   if (!binanceCfg.useTestnet) {
-    const convertRows = await fetchBinanceConvertRows({
-      apiKey,
-      apiSecret,
-      binanceCfg,
-      fetchImpl,
-    });
+    const convertRows =
+      params.convertRowsOverride ??
+      (await fetchBinanceConvertRows({
+        apiKey,
+        apiSecret,
+        binanceCfg,
+        fetchImpl,
+        lookbackDays: params.lookbackDays,
+      }));
+    const priceMap = params.priceMapOverride ?? new Map<string, number>();
+
     for (const row of convertRows) {
       const fromA = (row.fromAsset ?? '').toUpperCase();
       const toA = (row.toAsset ?? '').toUpperCase();
@@ -1597,6 +1663,62 @@ export async function fetchVenueSymbolTrades(params: {
         });
         convertFillCount += 1;
         if (!matchedNativePair) matchedNativePair = `${baseUnderlying}${toA}`;
+      } else if (toA === baseUnderlying && fromA !== baseUnderlying) {
+        // Cross-asset Convert BUY (e.g. NVDAB -> GOOGLB): value in USD at historical 1h kline price
+        const unitPx = await lookupBinanceHistoricalUsdPrice({
+          asset: baseUnderlying,
+          tsSec,
+          priceMap,
+          baseUrl: binanceCfg.baseUrl,
+          proxyToken: binanceCfg.proxyToken,
+          fetchImpl,
+        });
+        if (unitPx > 0) {
+          mergedRawFills.push({
+            id: `bn-conv-x-${String(row.orderId ?? row.quoteId ?? tsSec)}-buy`,
+            symbol: params.symbol,
+            nativeSymbol: `CONVERT(${fromA}->${toA})`,
+            venueId: 'binance',
+            side: 'BUY',
+            price: unitPx,
+            quantity: toAmt,
+            quoteQty: unitPx * toAmt,
+            fee: 0,
+            feeAsset: 'USDT',
+            timestamp: tsSec,
+            source: 'LIVE_EXCHANGE',
+          });
+          convertFillCount += 1;
+          if (!matchedNativePair) matchedNativePair = `CONVERT(${fromA}->${toA})`;
+        }
+      } else if (fromA === baseUnderlying && toA !== baseUnderlying) {
+        // Cross-asset Convert SELL (e.g. SOXLB -> SOXSB): value in USD at historical 1h kline price
+        const unitPx = await lookupBinanceHistoricalUsdPrice({
+          asset: baseUnderlying,
+          tsSec,
+          priceMap,
+          baseUrl: binanceCfg.baseUrl,
+          proxyToken: binanceCfg.proxyToken,
+          fetchImpl,
+        });
+        if (unitPx > 0) {
+          mergedRawFills.push({
+            id: `bn-conv-x-${String(row.orderId ?? row.quoteId ?? tsSec)}-sell`,
+            symbol: params.symbol,
+            nativeSymbol: `CONVERT(${fromA}->${toA})`,
+            venueId: 'binance',
+            side: 'SELL',
+            price: unitPx,
+            quantity: fromAmt,
+            quoteQty: unitPx * fromAmt,
+            fee: 0,
+            feeAsset: 'USDT',
+            timestamp: tsSec,
+            source: 'LIVE_EXCHANGE',
+          });
+          convertFillCount += 1;
+          if (!matchedNativePair) matchedNativePair = `CONVERT(${fromA}->${toA})`;
+        }
       }
     }
   }
@@ -1631,6 +1753,9 @@ export async function fetchVenueSymbolTrades(params: {
     sellCount: computed.sellCount,
     realizedPnlUsd: computed.realizedPnlUsd,
     convertFillCount,
+    hasUntrackedQtyGap: computed.hasUntrackedQtyGap,
+    unmatchedSellQty: computed.unmatchedSellQty,
+    untrackedOutflowQty: computed.untrackedOutflowQty,
     costSource: computed.avgCostPrice !== null ? 'EXCHANGE_TRADES' : 'UNAVAILABLE',
     message: `已同步 ${computed.fills.length} 笔币安历史成交 (${matchedNativePair}${convertFillCount > 0 ? ` · 含 ${convertFillCount} 笔闪兑` : ''})`,
   };
@@ -3706,7 +3831,11 @@ export async function fetchVenueTransferHistory(
     'PORTFOLIO_MARGIN_MAIN',
     'MAIN_UMFUTURE',
     'UMFUTURE_MAIN',
+    'MAIN_FUNDING',
+    'FUNDING_MAIN',
   ];
+  // Query up to 175 days (within Binance's 6-month Universal Transfer history limit) with size=100
+  const startTimeMs = Date.now() - 175 * 24 * 60 * 60 * 1000;
 
   try {
     const settled = await Promise.allSettled(
@@ -3715,7 +3844,7 @@ export async function fetchVenueTransferHistory(
           buildBinanceSignedRequest({
             method: 'GET',
             path: '/sapi/v1/asset/transfer',
-            queryParams: { type: dir, size: 15 },
+            queryParams: { type: dir, size: 100, startTime: startTimeMs },
             apiKey,
             apiSecret,
             useTestnet: false,
@@ -3728,6 +3857,7 @@ export async function fetchVenueTransferHistory(
     );
 
     const records: WalletTransferRecord[] = [];
+    const seenTranIds = new Set<string>();
     for (let i = 0; i < directions.length; i++) {
       const dir = directions[i];
       const item = settled[i];
@@ -3737,6 +3867,9 @@ export async function fetchVenueTransferHistory(
         : [];
       for (const row of rows) {
         const tranId = row.tranId !== undefined ? String(row.tranId) : `${dir}_${row.timestamp ?? Date.now()}`;
+        const dedupeKey = `${dir}:${tranId}`;
+        if (seenTranIds.has(dedupeKey)) continue;
+        seenTranIds.add(dedupeKey);
         const rawStatus = String(row.status ?? 'CONFIRMED').toUpperCase();
         const status: WalletTransferRecord['status'] =
           rawStatus === 'CONFIRMED'
@@ -3760,7 +3893,7 @@ export async function fetchVenueTransferHistory(
     }
 
     records.sort((a, b) => b.timestamp - a.timestamp);
-    return { ok: true, records: records.slice(0, 30) };
+    return { ok: true, records: records.slice(0, 100) };
   } catch {
     return { ok: false, records: [], message: '拉取 Binance 划转历史失败。' };
   }
@@ -3848,7 +3981,7 @@ export async function fetchUnifiedVenuePnlLedger(params: {
     fetchBinancePriceMap(binanceCfg.baseUrl, binanceCfg.proxyToken, fetchImpl),
     binanceCfg.useTestnet
       ? Promise.resolve([])
-      : fetchBinanceConvertRows({ apiKey, apiSecret, binanceCfg, fetchImpl }),
+      : fetchBinanceConvertRows({ apiKey, apiSecret, binanceCfg, fetchImpl, lookbackDays }),
   ]);
 
   if (!snapshot.ok) {
@@ -3931,6 +4064,9 @@ export async function fetchUnifiedVenuePnlLedger(params: {
           limit: 500,
           currentQty,
           currentPrice: unitPrice > 0 ? unitPrice : undefined,
+          lookbackDays,
+          convertRowsOverride: convertRows,
+          priceMapOverride: priceMap,
           env,
           fetchImpl,
         });
@@ -3966,6 +4102,24 @@ export async function fetchUnifiedVenuePnlLedger(params: {
         }
       }
 
+      const unmatchedSellQty = hist.unmatchedSellQty ?? 0;
+      const untrackedOutflowQty = hist.untrackedOutflowQty ?? 0;
+      const hasGap = Boolean(hist.hasUntrackedQtyGap);
+      let reconciliationNote: string | undefined;
+      if (hasGap) {
+        const parts: string[] = [];
+        if (unmatchedSellQty > 1e-4) {
+          parts.push(`存在 ${unmatchedSellQty.toFixed(4)} 份卖出无前置现货买入成本（可能来自站外转入/划转/其它通道），已按 $0 盈亏排除`);
+        }
+        if (untrackedOutflowQty > 1e-4) {
+          parts.push(`存在 ${untrackedOutflowQty.toFixed(4)} 份买入后经划转/换仓离开现货钱包，均价可能略有偏差`);
+        }
+        if (parts.length === 0) {
+          parts.push('现货成交流水与当前钱包余额存在差异（可能涉及账户间划转或充提），仅供参考');
+        }
+        reconciliationNote = parts.join('；');
+      }
+
       spotAssets.push({
         asset,
         symbol: `${asset}/USDT`,
@@ -3978,6 +4132,10 @@ export async function fetchUnifiedVenuePnlLedger(params: {
         unrealizedPnlUsd: unrealized,
         commissionUsd,
         costSource: hist.costSource,
+        unmatchedSellQty: unmatchedSellQty > 1e-6 ? unmatchedSellQty : undefined,
+        untrackedOutflowQty: untrackedOutflowQty > 1e-6 ? untrackedOutflowQty : undefined,
+        hasReconciliationGap: hasGap,
+        reconciliationNote,
       });
     }
   }
@@ -4233,10 +4391,12 @@ export async function fetchUnifiedVenuePnlLedger(params: {
     }
   }
 
-  // Tier 3: SAPI Capital-Flow Fallback on Spot host/proxy (when PAPI/FAPI are blocked by IP whitelist)
+  // Tier 3: SAPI Balance & Transfer Audit Reference on Spot host/proxy (when PAPI/FAPI are blocked by IP whitelist).
+  // Strictly excluded from grandTotal PnL so missing deposits/funding transfers/collateral haircuts never distort PnL!
   if (futuresSyncMode === 'UNAVAILABLE' && binanceCfg.environment === 'MAINNET') {
     const transferHist = await fetchVenueTransferHistory('binance', env, fetchImpl);
     const pmEquity = snapshot.futuresWalletBalanceUsd ?? snapshot.futuresAvailableUsd ?? 0;
+    const rawWalletBal = (snapshot.futuresBalances ?? []).reduce((sum, b) => sum + (b.usdValue ?? 0), 0);
     if (transferHist.ok && (transferHist.records.length > 0 || pmEquity > 0)) {
       let inUsd = 0;
       let outUsd = 0;
@@ -4271,19 +4431,21 @@ export async function fetchUnifiedVenuePnlLedger(params: {
           transferredOutUsd: Number(outUsd.toFixed(2)),
           netTransferredUsd: Number(netTransferred.toFixed(2)),
           currentEquityUsd: Number(pmEquity.toFixed(2)),
+          walletBalanceUsd: rawWalletBal > 0 ? Number(rawWalletBal.toFixed(2)) : undefined,
           impliedNetPnlUsd: Number((pmEquity - netTransferred).toFixed(2)),
           transferCount: count,
           earliestTransferTime: earliest,
+          excludedFromTotalPnl: true,
         };
         diagnostics.push(
-          `统一账户当前已通过币安主站 SAPI 划转资金流推算净盈亏（累计净转入 $${netTransferred.toFixed(2)}，当前实时权益 $${pmEquity.toFixed(2)}）；配置 BINANCE_PAPI_BASE_URL 反代 papi.binance.com 后可自动升级为逐笔合约成交与资金费率明细。`
+          `统一账户防误算保护已开启：当前未直连 PAPI 合约成交接口，因此仅展示统一账户实时权益 $${pmEquity.toFixed(2)}${rawWalletBal > 0 && Math.abs(rawWalletBal - pmEquity) > 1 ? `（全仓钱包余额 $${rawWalletBal.toFixed(2)}）` : ''} 与近180天可查划转净额 $${netTransferred.toFixed(2)} 作为资金对账参考，已严格排除出「全账户总净盈亏」，避免将充值、资金账户划转或抵押率折算误算为盈亏。`
         );
       }
     }
   }
 
   diagnostics.unshift(
-    `现货与股票代币已扫描 ${orderedAssets.length} 个候选标的，命中 ${spotAssets.length} 个有历史成交或活跃持仓的标的（含币安闪兑记录）。`
+    `口径核验：已严格排除充值、提现与账户间划转金额，全账户总净盈亏仅统计可逐笔核验的真实买卖成交盈亏（现货与股票代币扫描 ${orderedAssets.length} 个标的，命中 ${spotAssets.length} 个，含币安闪兑及币换币记录）。`
   );
 
   const payload = aggregateUnifiedPnlLedger({

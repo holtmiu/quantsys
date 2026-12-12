@@ -28,6 +28,10 @@ export interface VisibleVolumeProfile {
   valueAreaPct: number;
   barCount: number;
   currentPriceZone: 'ABOVE_VAH' | 'INSIDE_VA' | 'BELOW_VAL';
+  /** Mean volume density (0..1 relative to maxBinVolume) of bins strictly between lastClose and VAH */
+  overheadDensityRatio: number;
+  /** True when price holds above POC while overhead bins up to VAH form a thin LVN vacuum */
+  overheadLvnVacuum: boolean;
 }
 
 /**
@@ -182,6 +186,22 @@ export function computeVisibleVolumeProfile(
   const currentPriceZone: VisibleVolumeProfile['currentPriceZone'] =
     lastClose > vahPrice ? 'ABOVE_VAH' : lastClose < valPrice ? 'BELOW_VAL' : 'INSIDE_VA';
 
+  // Compute overhead Low-Volume Node (LVN) density between current price and VAH
+  let overheadDensityRatio = 1;
+  let overheadLvnVacuum = false;
+  if (lastClose >= pocPrice * 0.999 && lastClose < vahPrice) {
+    const overheadBins = bins.filter(
+      (b) => b.midPrice > lastClose && b.priceLow < vahPrice && !b.isPoc
+    );
+    if (overheadBins.length > 0) {
+      const meanOverheadVol =
+        overheadBins.reduce((sum, b) => sum + b.totalVolume, 0) / overheadBins.length;
+      overheadDensityRatio = Number(Math.min(1, meanOverheadVol / maxBinVolume).toFixed(3));
+      // Vacuum threshold: average overhead node density <= 42% of POC peak
+      overheadLvnVacuum = overheadDensityRatio <= 0.42;
+    }
+  }
+
   return {
     bins,
     minPrice,
@@ -198,5 +218,7 @@ export function computeVisibleVolumeProfile(
     valueAreaPct,
     barCount: candles.length,
     currentPriceZone,
+    overheadDensityRatio,
+    overheadLvnVacuum,
   };
 }

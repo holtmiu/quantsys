@@ -110,6 +110,8 @@ interface TradingViewChartProps {
   showSentimentLayer?: boolean;
   selectedEventId?: string | null;
   aiPinnedLevel?: ChartAiPriceLevel | null;
+  /** Friday 21:00 UTC CME close anchor price (weekend gap magnet reference line) */
+  cmeReferencePrice?: number | null;
   brushMode?: boolean;
   selectedRegion?: ChartSelectedRegion | null;
   inspectedCandleTime?: number | null;
@@ -208,6 +210,7 @@ export function TradingViewChart({
   showSentimentLayer = false,
   selectedEventId = null,
   aiPinnedLevel = null,
+  cmeReferencePrice = null,
   brushMode = false,
   selectedRegion = null,
   inspectedCandleTime = null,
@@ -1435,6 +1438,20 @@ export function TradingViewChart({
       }
     }
 
+    if (cmeReferencePrice !== null && Number.isFinite(cmeReferencePrice) && cmeReferencePrice > 0) {
+      addLine(
+        {
+          price: cmeReferencePrice,
+          color: '#C084FC',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: 'CME基准价',
+        },
+        true
+      );
+    }
+
     if (showIctLayer && ictAnalysis) {
       const nearestBullOb = [...ictAnalysis.activeBullishObs].sort(
         (a, b) => Math.abs(a.high - lastClose) - Math.abs(b.high - lastClose)
@@ -1546,6 +1563,7 @@ export function TradingViewChart({
     showSentimentLayer,
     selectedEventId,
     aiPinnedLevel,
+    cmeReferencePrice,
     inspectedCandleTime,
     precision,
     recomputeAnchoredBox,

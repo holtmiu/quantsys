@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-sans: "Plus Jakarta Sans", "Noto Sans SC", system-ui, -apple-system, sans-serif;
@@ -6,123 +7,186 @@
 }
 
 /* ==========================================================================
-   QuantDesk Semantic Design Tokens (4 Curated Institutional Themes)
+   QuantDesk Luxury Workbench Design System (5 Curated Themes)
    ========================================================================== */
 :root,
 html[data-theme="tv-midnight"] {
-  --qd-bg: #0d111a;
-  --qd-surface: #131722;
-  --qd-surface-alt: #171b26;
-  --qd-surface-elevated: #1c2230;
-  --qd-surface-hover: #22293a;
-  --qd-input-bg: #0e121b;
-  --qd-border: #222736;
-  --qd-border-strong: #2e3547;
-  --qd-text: #e6e9f0;
-  --qd-text-secondary: #a4abbb;
-  --qd-text-muted: #707788;
-  --qd-accent: #2962ff;
-  --qd-accent-hover: #3b71ff;
-  --qd-accent-soft: rgba(41, 98, 255, 0.16);
-  --qd-accent-text: #7aa2ff;
-  --qd-up: #26a69a;
-  --qd-up-soft: rgba(38, 166, 154, 0.16);
-  --qd-down: #ef5350;
-  --qd-down-soft: rgba(239, 83, 80, 0.16);
+  --qd-bg: #070a12;
+  --qd-ambient: radial-gradient(1100px 520px at 18% -12%, rgba(59, 130, 246, 0.13), transparent 62%),
+    radial-gradient(880px 440px at 88% -10%, rgba(16, 185, 129, 0.07), transparent 58%);
+  --qd-surface: #101522;
+  --qd-surface-alt: #0d121d;
+  --qd-surface-elevated: #161d2e;
+  --qd-surface-hover: #1c253a;
+  --qd-header-bg: rgba(12, 16, 27, 0.82);
+  --qd-input-bg: #0a0e18;
+  --qd-border: rgba(148, 163, 184, 0.12);
+  --qd-border-strong: rgba(148, 163, 184, 0.22);
+  --qd-specular: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --qd-panel-shadow: 0 10px 30px -14px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  --qd-text: #edf2f8;
+  --qd-text-secondary: #9aa7bd;
+  --qd-text-muted: #65738b;
+  --qd-accent: #3b82f6;
+  --qd-accent-hover: #60a5fa;
+  --qd-accent-soft: rgba(59, 130, 246, 0.16);
+  --qd-accent-glow: rgba(59, 130, 246, 0.34);
+  --qd-accent-text: #7cb3ff;
+  --qd-up: #10b981;
+  --qd-up-soft: rgba(16, 185, 129, 0.15);
+  --qd-down: #f43f5e;
+  --qd-down-soft: rgba(244, 63, 94, 0.15);
   --qd-warn: #f59e0b;
   --qd-warn-soft: rgba(245, 158, 11, 0.15);
-  --qd-scrollbar-track: #0d111a;
-  --qd-scrollbar-thumb: #272e3f;
-  --qd-scrollbar-hover: #39425a;
-  --qd-overlay: rgba(6, 8, 14, 0.74);
-  --qd-shadow-popover: 0 18px 44px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--qd-border-strong);
+  --qd-scrollbar-track: transparent;
+  --qd-scrollbar-thumb: rgba(148, 163, 184, 0.22);
+  --qd-scrollbar-hover: rgba(148, 163, 184, 0.38);
+  --qd-overlay: rgba(4, 7, 14, 0.72);
+  --qd-shadow-popover: 0 24px 54px -14px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(148, 163, 184, 0.20),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 html[data-theme="obsidian-gold"] {
-  --qd-bg: #09090b;
-  --qd-surface: #111115;
-  --qd-surface-alt: #16161b;
-  --qd-surface-elevated: #1d1d23;
-  --qd-surface-hover: #24242b;
-  --qd-input-bg: #0c0c10;
-  --qd-border: #232229;
-  --qd-border-strong: #34323b;
-  --qd-text: #f2efe9;
-  --qd-text-secondary: #b5afa4;
-  --qd-text-muted: #7a766e;
-  --qd-accent: #d9a441;
-  --qd-accent-hover: #e5b454;
-  --qd-accent-soft: rgba(217, 164, 65, 0.16);
-  --qd-accent-text: #f3ca74;
+  --qd-bg: #070709;
+  --qd-ambient: radial-gradient(1080px 500px at 22% -14%, rgba(224, 175, 79, 0.11), transparent 60%),
+    radial-gradient(840px 420px at 84% -10%, rgba(16, 185, 129, 0.055), transparent 56%);
+  --qd-surface: #111116;
+  --qd-surface-alt: #0d0d11;
+  --qd-surface-elevated: #18181f;
+  --qd-surface-hover: #212029;
+  --qd-header-bg: rgba(14, 14, 18, 0.84);
+  --qd-input-bg: #0a0a0e;
+  --qd-border: rgba(255, 245, 224, 0.09);
+  --qd-border-strong: rgba(224, 175, 79, 0.24);
+  --qd-specular: inset 0 1px 0 rgba(255, 244, 214, 0.06);
+  --qd-panel-shadow: 0 12px 34px -14px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 244, 214, 0.05);
+  --qd-text: #f3efe6;
+  --qd-text-secondary: #b2aba0;
+  --qd-text-muted: #767168;
+  --qd-accent: #e0af4f;
+  --qd-accent-hover: #ecc168;
+  --qd-accent-soft: rgba(224, 175, 79, 0.16);
+  --qd-accent-glow: rgba(224, 175, 79, 0.34);
+  --qd-accent-text: #f5ce7d;
   --qd-up: #10b981;
-  --qd-up-soft: rgba(16, 185, 129, 0.16);
+  --qd-up-soft: rgba(16, 185, 129, 0.15);
   --qd-down: #f43f5e;
-  --qd-down-soft: rgba(244, 63, 94, 0.16);
+  --qd-down-soft: rgba(244, 63, 94, 0.15);
   --qd-warn: #f59e0b;
   --qd-warn-soft: rgba(245, 158, 11, 0.15);
-  --qd-scrollbar-track: #09090b;
-  --qd-scrollbar-thumb: #2b2930;
-  --qd-scrollbar-hover: #3f3c46;
-  --qd-overlay: rgba(5, 5, 7, 0.78);
-  --qd-shadow-popover: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px var(--qd-border-strong);
+  --qd-scrollbar-track: transparent;
+  --qd-scrollbar-thumb: rgba(224, 175, 79, 0.22);
+  --qd-scrollbar-hover: rgba(224, 175, 79, 0.38);
+  --qd-overlay: rgba(4, 4, 6, 0.76);
+  --qd-shadow-popover: 0 26px 56px -14px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(224, 175, 79, 0.24),
+    inset 0 1px 0 rgba(255, 244, 214, 0.08);
+}
+
+html[data-theme="emerald-private"] {
+  --qd-bg: #050c0b;
+  --qd-ambient: radial-gradient(1080px 520px at 20% -12%, rgba(20, 184, 166, 0.13), transparent 62%),
+    radial-gradient(860px 440px at 84% -8%, rgba(251, 191, 36, 0.055), transparent 58%);
+  --qd-surface: #0c1716;
+  --qd-surface-alt: #091312;
+  --qd-surface-elevated: #122220;
+  --qd-surface-hover: #182c29;
+  --qd-header-bg: rgba(9, 19, 18, 0.84);
+  --qd-input-bg: #07100f;
+  --qd-border: rgba(94, 234, 212, 0.11);
+  --qd-border-strong: rgba(94, 234, 212, 0.22);
+  --qd-specular: inset 0 1px 0 rgba(204, 251, 241, 0.055);
+  --qd-panel-shadow: 0 12px 32px -14px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(204, 251, 241, 0.045);
+  --qd-text: #e9f4f2;
+  --qd-text-secondary: #98b4af;
+  --qd-text-muted: #5f7b77;
+  --qd-accent: #14b8a6;
+  --qd-accent-hover: #2dd4bf;
+  --qd-accent-soft: rgba(20, 184, 166, 0.16);
+  --qd-accent-glow: rgba(20, 184, 166, 0.34);
+  --qd-accent-text: #5eead4;
+  --qd-up: #2dd4bf;
+  --qd-up-soft: rgba(45, 212, 191, 0.15);
+  --qd-down: #fb7185;
+  --qd-down-soft: rgba(251, 113, 133, 0.15);
+  --qd-warn: #fbbf24;
+  --qd-warn-soft: rgba(251, 191, 36, 0.15);
+  --qd-scrollbar-track: transparent;
+  --qd-scrollbar-thumb: rgba(94, 234, 212, 0.2);
+  --qd-scrollbar-hover: rgba(94, 234, 212, 0.35);
+  --qd-overlay: rgba(3, 10, 9, 0.74);
+  --qd-shadow-popover: 0 24px 54px -14px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(94, 234, 212, 0.22),
+    inset 0 1px 0 rgba(204, 251, 241, 0.07);
 }
 
 html[data-theme="slate-nord"] {
-  --qd-bg: #0f141c;
-  --qd-surface: #151c26;
-  --qd-surface-alt: #1b2431;
-  --qd-surface-elevated: #222d3d;
-  --qd-surface-hover: #29364a;
-  --qd-input-bg: #111720;
-  --qd-border: #253143;
-  --qd-border-strong: #35455d;
-  --qd-text: #e8eef7;
-  --qd-text-secondary: #9fb0c7;
-  --qd-text-muted: #6c7f99;
-  --qd-accent: #3b82f6;
-  --qd-accent-hover: #60a5fa;
-  --qd-accent-soft: rgba(59, 130, 246, 0.17);
-  --qd-accent-text: #7cc0ff;
+  --qd-bg: #090b14;
+  --qd-ambient: radial-gradient(1100px 520px at 22% -14%, rgba(129, 140, 248, 0.14), transparent 60%),
+    radial-gradient(880px 440px at 84% -10%, rgba(52, 211, 153, 0.065), transparent 58%);
+  --qd-surface: #121625;
+  --qd-surface-alt: #0e1220;
+  --qd-surface-elevated: #181e32;
+  --qd-surface-hover: #202842;
+  --qd-header-bg: rgba(14, 18, 32, 0.84);
+  --qd-input-bg: #0b0e19;
+  --qd-border: rgba(165, 180, 252, 0.12);
+  --qd-border-strong: rgba(165, 180, 252, 0.24);
+  --qd-specular: inset 0 1px 0 rgba(224, 231, 255, 0.06);
+  --qd-panel-shadow: 0 12px 32px -14px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(224, 231, 255, 0.05);
+  --qd-text: #eef1fa;
+  --qd-text-secondary: #a2afc8;
+  --qd-text-muted: #6c7a96;
+  --qd-accent: #818cf8;
+  --qd-accent-hover: #a5b4fc;
+  --qd-accent-soft: rgba(129, 140, 248, 0.17);
+  --qd-accent-glow: rgba(129, 140, 248, 0.36);
+  --qd-accent-text: #b4beff;
   --qd-up: #34d399;
-  --qd-up-soft: rgba(52, 211, 153, 0.16);
+  --qd-up-soft: rgba(52, 211, 153, 0.15);
   --qd-down: #fb7185;
-  --qd-down-soft: rgba(251, 113, 133, 0.16);
+  --qd-down-soft: rgba(251, 113, 133, 0.15);
   --qd-warn: #fbbf24;
   --qd-warn-soft: rgba(251, 191, 36, 0.15);
-  --qd-scrollbar-track: #0f141c;
-  --qd-scrollbar-thumb: #2c3a4f;
-  --qd-scrollbar-hover: #3e506b;
-  --qd-overlay: rgba(9, 13, 20, 0.72);
-  --qd-shadow-popover: 0 18px 44px -12px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--qd-border-strong);
+  --qd-scrollbar-track: transparent;
+  --qd-scrollbar-thumb: rgba(165, 180, 252, 0.22);
+  --qd-scrollbar-hover: rgba(165, 180, 252, 0.38);
+  --qd-overlay: rgba(6, 8, 16, 0.74);
+  --qd-shadow-popover: 0 24px 54px -14px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(165, 180, 252, 0.22),
+    inset 0 1px 0 rgba(224, 231, 255, 0.08);
 }
 
 html[data-theme="daylight-paper"] {
-  --qd-bg: #f1f4f9;
+  --qd-bg: #eceff5;
+  --qd-ambient: radial-gradient(1200px 540px at 18% -14%, rgba(37, 99, 235, 0.075), transparent 62%),
+    radial-gradient(900px 420px at 85% -12%, rgba(13, 148, 136, 0.055), transparent 58%);
   --qd-surface: #ffffff;
   --qd-surface-alt: #f7f9fc;
-  --qd-surface-elevated: #eef2f7;
-  --qd-surface-hover: #e4eaf3;
+  --qd-surface-elevated: #eff3f8;
+  --qd-surface-hover: #e6ecf5;
+  --qd-header-bg: rgba(255, 255, 255, 0.86);
   --qd-input-bg: #f8fafd;
-  --qd-border: #dce3ee;
-  --qd-border-strong: #c4cfdf;
+  --qd-border: rgba(15, 23, 42, 0.09);
+  --qd-border-strong: rgba(15, 23, 42, 0.16);
+  --qd-specular: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --qd-panel-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 10px 28px -14px rgba(15, 23, 42, 0.10);
   --qd-text: #0f172a;
   --qd-text-secondary: #475569;
   --qd-text-muted: #64748b;
   --qd-accent: #2563eb;
   --qd-accent-hover: #1d4ed8;
   --qd-accent-soft: rgba(37, 99, 235, 0.10);
+  --qd-accent-glow: rgba(37, 99, 235, 0.24);
   --qd-accent-text: #1d4ed8;
   --qd-up: #0d9488;
-  --qd-up-soft: rgba(13, 148, 136, 0.12);
-  --qd-down: #dc2626;
-  --qd-down-soft: rgba(220, 38, 38, 0.11);
+  --qd-up-soft: rgba(13, 148, 136, 0.11);
+  --qd-down: #e11d48;
+  --qd-down-soft: rgba(225, 29, 72, 0.10);
   --qd-warn: #d97706;
-  --qd-warn-soft: rgba(217, 119, 6, 0.12);
-  --qd-scrollbar-track: #f1f4f9;
-  --qd-scrollbar-thumb: #cbd5e1;
-  --qd-scrollbar-hover: #94a3b8;
-  --qd-overlay: rgba(15, 23, 42, 0.42);
-  --qd-shadow-popover: 0 18px 42px -12px rgba(15, 23, 42, 0.18), 0 0 0 1px var(--qd-border-strong);
+  --qd-warn-soft: rgba(217, 119, 6, 0.11);
+  --qd-scrollbar-track: transparent;
+  --qd-scrollbar-thumb: rgba(100, 116, 139, 0.28);
+  --qd-scrollbar-hover: rgba(100, 116, 139, 0.48);
+  --qd-overlay: rgba(15, 23, 42, 0.36);
+  --qd-shadow-popover: 0 22px 48px -12px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
 }
 
 @layer base {
@@ -133,7 +197,8 @@ html[data-theme="daylight-paper"] {
     background-color: var(--qd-bg);
     color: var(--qd-text);
     font-family: var(--font-sans);
-    transition: background-color 180ms ease, color 180ms ease;
+    transition: background-color 280ms cubic-bezier(0.16, 1, 0.3, 1),
+      color 220ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   * {
@@ -151,7 +216,7 @@ html[data-theme="daylight-paper"] {
 
   ::-webkit-scrollbar-thumb {
     background: var(--qd-scrollbar-thumb);
-    border-radius: 3px;
+    border-radius: 999px;
   }
 
   ::-webkit-scrollbar-thumb:hover {
@@ -159,7 +224,91 @@ html[data-theme="daylight-paper"] {
   }
 }
 
-/* Harmonize legacy dark utility classes inside secondary views when Daylight Paper theme is active */
+/* Architectural Floating Workbench Surfaces */
+.qd-workbench-canvas {
+  background-color: var(--qd-bg);
+  background-image: var(--qd-ambient);
+  background-attachment: fixed;
+}
+
+.qd-panel {
+  background-color: var(--qd-surface);
+  border: 1px solid var(--qd-border);
+  box-shadow: var(--qd-panel-shadow);
+  transition: border-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.qd-panel-subtle {
+  background-color: var(--qd-surface-alt);
+  border: 1px solid var(--qd-border);
+  box-shadow: var(--qd-specular);
+  transition: border-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Non-linear Exponential Deceleration & Spring Entrance Keyframes */
+@keyframes qdPopoverIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes qdDialogIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -47%) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes qdOverlayIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes qdTooltipIn {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.qd-animate-popover[data-state="open"] {
+  animation: qdPopoverIn 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.qd-animate-dialog[data-state="open"] {
+  animation: qdDialogIn 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.qd-animate-overlay[data-state="open"] {
+  animation: qdOverlayIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.qd-animate-tooltip[data-state="delayed-open"],
+.qd-animate-tooltip[data-state="instant-open"] {
+  animation: qdTooltipIn 150ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Harmonize legacy dark utility classes inside secondary views across all themes */
 html[data-theme="daylight-paper"] [class*="bg-[#0"]:not([class*="bg-[#0ECB81"]):not([class*="bg-[#00B37E"]) {
   background-color: var(--qd-surface-alt) !important;
 }
@@ -176,7 +325,7 @@ html[data-theme="daylight-paper"] [class*="bg-[#2A2E39"] {
 }
 
 html[data-theme="daylight-paper"] [class*="bg-[#221116"] {
-  background-color: rgba(220, 38, 38, 0.08) !important;
+  background-color: rgba(225, 29, 72, 0.08) !important;
 }
 
 html[data-theme="daylight-paper"] [class*="bg-[#161510"] {
@@ -208,7 +357,7 @@ html[data-theme="daylight-paper"] .text-\[\#787B86\] {
   color: var(--qd-text-muted) !important;
 }
 
-/* Keep solid accent buttons legible white text in Daylight Paper */
+/* Keep solid accent buttons crisp white text in Daylight Paper */
 html[data-theme="daylight-paper"] .bg-\[\#2563EB\],
 html[data-theme="daylight-paper"] .bg-\[\#2962FF\],
 html[data-theme="daylight-paper"] .bg-blue-600,
@@ -250,6 +399,28 @@ html[data-theme="daylight-paper"] .text-blue-400 {
   color: #1d4ed8 !important;
 }
 
+/* Also harmonize legacy flat dark shades inside secondary dark themes (Obsidian Gold / Emerald Vault / Aurora Indigo) */
+html[data-theme="obsidian-gold"] [class*="bg-[#090A0D"],
+html[data-theme="obsidian-gold"] [class*="bg-[#0D0F14"],
+html[data-theme="obsidian-gold"] [class*="bg-[#0F1117"],
+html[data-theme="emerald-private"] [class*="bg-[#090A0D"],
+html[data-theme="emerald-private"] [class*="bg-[#0D0F14"],
+html[data-theme="emerald-private"] [class*="bg-[#0F1117"],
+html[data-theme="slate-nord"] [class*="bg-[#090A0D"],
+html[data-theme="slate-nord"] [class*="bg-[#0D0F14"],
+html[data-theme="slate-nord"] [class*="bg-[#0F1117"] {
+  background-color: var(--qd-surface-alt);
+}
+
+html[data-theme="obsidian-gold"] [class*="bg-[#131722"],
+html[data-theme="obsidian-gold"] [class*="bg-[#141720"],
+html[data-theme="emerald-private"] [class*="bg-[#131722"],
+html[data-theme="emerald-private"] [class*="bg-[#141720"],
+html[data-theme="slate-nord"] [class*="bg-[#131722"],
+html[data-theme="slate-nord"] [class*="bg-[#141720"] {
+  background-color: var(--qd-surface);
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
@@ -260,4 +431,14 @@ html[data-theme="daylight-paper"] .text-blue-400 {
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

@@ -341,7 +341,7 @@ export function UnifiedPnlLedgerPanel({
                 {fmtSignedUsd(gt.totalNetPnlUsd)}
               </div>
               <div className="text-[10.5px] font-mono tabular-nums text-[#787B86]">
-                已实现 + 浮盈 + 费率
+                仅计逐笔可核验成交 · 不含充提/划转
               </div>
             </div>
 
@@ -355,7 +355,7 @@ export function UnifiedPnlLedgerPanel({
                 {fmtSignedUsd(gt.realizedPnlUsd)}
               </div>
               <div className="text-[10.5px] font-mono tabular-nums text-[#787B86]">
-                已平仓/已卖出成交
+                已匹配买入成本的已卖出/平仓成交
               </div>
             </div>
 
@@ -379,7 +379,7 @@ export function UnifiedPnlLedgerPanel({
                 {fmtSignedUsd(gt.fundingFeeUsd - gt.commissionUsd)}
               </div>
               <div className="text-[10.5px] font-mono tabular-nums text-[#787B86]">
-                佣金 -${fmtUsd(gt.commissionUsd)} · 费率 {fmtSignedUsd(gt.fundingFeeUsd)}
+                佣金 -${fmtUsd(gt.commissionUsd)}（现货已计入成本）
               </div>
             </div>
 
@@ -423,27 +423,45 @@ export function UnifiedPnlLedgerPanel({
                   <div className="flex items-center justify-between text-xs">
                     <span className={`font-semibold ${meta.accent}`}>{meta.label}</span>
                     <span className="font-mono text-[11px] text-[#787B86]">
-                      {isCapitalFlowMode ? '资金流净值法' : `${data?.tradeCount ?? 0} 笔`}
+                      {isCapitalFlowMode ? '未计入总盈亏' : `${data?.tradeCount ?? 0} 笔`}
                     </span>
                   </div>
 
-                  <div
-                    className={`mt-2 text-2xl font-bold font-mono tabular-nums ${
-                      net >= 0 ? 'text-[#26A69A]' : 'text-[#EF5350]'
-                    }`}
-                  >
-                    {fmtSignedUsd(net)}
-                  </div>
+                  {isCapitalFlowMode ? (
+                    <div className="mt-2 flex items-baseline gap-2">
+                      <span className="text-xl font-bold font-mono tabular-nums text-[#D1D4DC]">
+                        待接入逐笔合约
+                      </span>
+                    </div>
+                  ) : (
+                    <div
+                      className={`mt-2 text-2xl font-bold font-mono tabular-nums ${
+                        net >= 0 ? 'text-[#26A69A]' : 'text-[#EF5350]'
+                      }`}
+                    >
+                      {fmtSignedUsd(net)}
+                    </div>
+                  )}
 
                   {isCapitalFlowMode && capitalFlow ? (
                     <div className="mt-2.5 pt-2.5 border-t border-[#1E222D] space-y-1 text-[11px] font-mono tabular-nums text-[#B2B5BE]">
                       <div className="flex justify-between">
-                        <span className="text-[#787B86] font-sans">累计净转入统一账户</span>
-                        <span>${fmtUsd(capitalFlow.netTransferredUsd)}</span>
-                      </div>
-                      <div className="flex justify-between">
                         <span className="text-[#787B86] font-sans">当前统一账户实时权益</span>
                         <span className="text-white">${fmtUsd(capitalFlow.currentEquityUsd)}</span>
+                      </div>
+                      {capitalFlow.walletBalanceUsd !== undefined &&
+                        Math.abs(capitalFlow.walletBalanceUsd - capitalFlow.currentEquityUsd) > 1 && (
+                          <div className="flex justify-between">
+                            <span className="text-[#787B86] font-sans">全仓钱包余额</span>
+                            <span>${fmtUsd(capitalFlow.walletBalanceUsd)}</span>
+                          </div>
+                        )}
+                      <div className="flex justify-between">
+                        <span className="text-[#787B86] font-sans">近180天可查划转净额</span>
+                        <span>${fmtUsd(capitalFlow.netTransferredUsd)}</span>
+                      </div>
+                      <div className="text-[10px] font-sans text-[#787B86] pt-0.5 leading-snug">
+                        已排除划转差额，防止转账/充提误算成盈亏
                       </div>
                     </div>
                   ) : (
@@ -563,7 +581,20 @@ export function UnifiedPnlLedgerPanel({
                             <div className="flex items-center gap-2">
                               <span className="font-semibold text-white">{row.symbol}</span>
                               <span className={`text-[10.5px] ${bMeta.accent}`}>{bMeta.short}</span>
+                              {row.hasReconciliationGap && (
+                                <span
+                                  title={row.reconciliationNote}
+                                  className="text-[10px] text-amber-400 font-medium"
+                                >
+                                  · 含划转/缺口
+                                </span>
+                              )}
                             </div>
+                            {row.hasReconciliationGap && row.reconciliationNote && (
+                              <div className="text-[10px] text-[#787B86] mt-0.5 max-w-[300px] truncate" title={row.reconciliationNote}>
+                                {row.reconciliationNote}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-right text-[#B2B5BE]">
                             {row.tradeCount}

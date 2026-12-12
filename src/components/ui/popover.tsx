@@ -9,7 +9,7 @@ export const PopoverAnchor = PopoverPrimitive.Anchor;
 export const PopoverContent = React.forwardRef<
   React.ComponentRef<typeof PopoverPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Content>
->(({ className, align = 'end', sideOffset = 6, ...props }, ref) => (
+>(({ className, align = 'end', sideOffset = 8, ...props }, ref) => (
   <PopoverPrimitive.Portal>
     <PopoverPrimitive.Content
       ref={ref}
@@ -17,7 +17,7 @@ export const PopoverContent = React.forwardRef<
       sideOffset={sideOffset}
       style={{ boxShadow: 'var(--qd-shadow-popover)' }}
       className={cn(
-        'z-50 w-72 rounded-xl border border-[var(--qd-border-strong)] bg-[var(--qd-surface)] p-3 text-[var(--qd-text)] outline-none',
+        'qd-animate-popover z-50 w-72 rounded-2xl border border-[var(--qd-border-strong)] bg-[var(--qd-surface)]/96 backdrop-blur-xl p-3 text-[var(--qd-text)] outline-none',
         className
       )}
       {...props}

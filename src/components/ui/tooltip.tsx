@@ -9,13 +9,13 @@ export const TooltipTrigger = TooltipPrimitive.Trigger;
 export const TooltipContent = React.forwardRef<
   React.ComponentRef<typeof TooltipPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Content>
->(({ className, sideOffset = 6, ...props }, ref) => (
+>(({ className, sideOffset = 8, ...props }, ref) => (
   <TooltipPrimitive.Portal>
     <TooltipPrimitive.Content
       ref={ref}
       sideOffset={sideOffset}
       className={cn(
-        'z-50 overflow-hidden rounded-md border border-[var(--qd-border-strong)] bg-[var(--qd-surface-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--qd-text)] shadow-lg select-none',
+        'qd-animate-tooltip z-50 overflow-hidden rounded-lg border border-[var(--qd-border-strong)] bg-[var(--qd-surface-elevated)]/95 backdrop-blur-md px-2.5 py-1 text-[11px] font-medium text-[var(--qd-text)] shadow-xl select-none',
         className
       )}
       {...props}

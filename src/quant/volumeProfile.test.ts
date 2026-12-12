@@ -58,3 +58,59 @@ test('computeVisibleVolumeProfile handles flat prices and zero volume gracefully
   const zeroVol: Candle[] = [{ time: 1, open: 50, high: 52, low: 48, close: 51, volume: 0 }];
   assert.equal(computeVisibleVolumeProfile(zeroVol), null);
 });
+
+test('computeVisibleVolumeProfile detects overhead LVN vacuum when price holds above POC below thin VAH zone', () => {
+  const candles: Candle[] = [];
+  const baseTs = 1710000000;
+  // Primary POC cluster around 47400-47550 (~38% of total volume)
+  for (let i = 0; i < 16; i++) {
+    candles.push({
+      time: baseTs + i * 900,
+      open: 47420,
+      high: 47550,
+      low: 47400,
+      close: 47510,
+      volume: 420,
+    });
+  }
+  // Upper distribution node around 48200-48380 establishing VAH (~36% of total volume)
+  for (let i = 16; i < 32; i++) {
+    candles.push({
+      time: baseTs + i * 900,
+      open: 48220,
+      high: 48380,
+      low: 48180,
+      close: 48300,
+      volume: 380,
+    });
+  }
+  // Lower tail around 46800-47100 (~18% of total volume)
+  for (let i = 32; i < 40; i++) {
+    candles.push({
+      time: baseTs + i * 900,
+      open: 46850,
+      high: 47080,
+      low: 46820,
+      close: 47000,
+      volume: 320,
+    });
+  }
+  // Thin LVN vacuum zone between 47600 and 48150 + current price sitting just above POC at 47660
+  for (let i = 40; i < 46; i++) {
+    candles.push({
+      time: baseTs + i * 900,
+      open: 47600,
+      high: 47720,
+      low: 47580,
+      close: 47660,
+      volume: 50,
+    });
+  }
+
+  const vp = computeVisibleVolumeProfile(candles, { binCount: 36, valueAreaPct: 0.7 });
+  assert.ok(vp, 'expected valid profile');
+  assert.ok(vp.pocPrice < 47660 && vp.vahPrice > 48000, `expected POC (${vp.pocPrice}) < 47660 < VAH (${vp.vahPrice})`);
+  assert.equal(vp.overheadLvnVacuum, true, 'expected overhead LVN vacuum to be detected');
+  assert.ok(vp.overheadDensityRatio <= 0.42, `expected thin overhead density <= 0.42, got ${vp.overheadDensityRatio}`);
+});
+

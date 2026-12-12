@@ -1,7 +1,9 @@
 import type {
   AnchoredSentimentEvent,
+  Candle,
   CrowdingRegime,
   DerivativesSentimentSnapshot,
+  MarketSessionRegime,
   OverlayModulationVerdict,
   Timeframe,
 } from './types.ts';
@@ -12,6 +14,142 @@ export function formatFundingRatePct(fundingRate: number | null | undefined): st
   }
   const pct = fundingRate * 100;
   return `${pct >= 0 ? '+' : ''}${pct.toFixed(4)}%`;
+}
+
+export interface MarketSessionCmeContext {
+  sessionRegime: MarketSessionRegime;
+  sessionLabel: string;
+  sessionWeightMultiplier: number;
+  cmeReferencePrice: number | null;
+  cmeGapPct: number | null;
+  cmeGapNote: string | null;
+  fridayDumpDetected: boolean;
+  fridayDropPct: number | null;
+}
+
+/**
+ * Pure UTC-calendar Session & CME Friday Close Anchor evaluator (zero external API cost, 100% backtestable):
+ * - US Stock / ETF Active Session: Mon–Fri 13:30–21:00 UTC -> trend weight ×1.15
+ * - Weekend Vacuum Session: Sat 00:00 – Sun 20:00 UTC -> detects Friday dump slow-squeeze risk (-15 short penalty)
+ * - CME Weekend Reference Anchor: Friday 21:00 UTC closing price & gap magnet warning
+ */
+export function evaluateMarketSessionAndCmeAnchor(params: {
+  candles?: Candle[] | null;
+  nowSec?: number | null;
+  currentPrice: number;
+  isCrypto?: boolean;
+}): MarketSessionCmeContext {
+  const { candles = null, currentPrice, isCrypto = true } = params;
+  const lastCandleTime =
+    candles && candles.length > 0 ? candles[candles.length - 1].time : null;
+  const refSec =
+    params.nowSec !== null && params.nowSec !== undefined && Number.isFinite(params.nowSec)
+      ? params.nowSec
+      : lastCandleTime !== null && Number.isFinite(lastCandleTime)
+        ? lastCandleTime
+        : Math.floor(Date.now() / 1000);
+
+  const dt = new Date(refSec * 1000);
+  const utcDay = dt.getUTCDay(); // 0=Sun, 1=Mon, ..., 5=Fri, 6=Sat
+  const utcMinutes = dt.getUTCHours() * 60 + dt.getUTCMinutes();
+
+  const isUsEtfActive =
+    utcDay >= 1 && utcDay <= 5 && utcMinutes >= 13 * 60 + 30 && utcMinutes < 21 * 60;
+  const isWeekendVacuum =
+    utcDay === 6 || (utcDay === 0 && utcMinutes < 20 * 60);
+
+  const sessionRegime: MarketSessionRegime = isUsEtfActive
+    ? 'US_ETF_ACTIVE'
+    : isWeekendVacuum
+      ? 'WEEKEND_VACUUM'
+      : 'ASIA_EU_STANDARD';
+
+  const sessionLabel =
+    sessionRegime === 'US_ETF_ACTIVE'
+      ? '美股/ETF 活跃时段 (13:30–21:00 UTC)'
+      : sessionRegime === 'WEEKEND_VACUUM'
+        ? '周末低流动性真空期 (ETF休市)'
+        : '亚欧常规流动性时段';
+
+  const sessionWeightMultiplier =
+    sessionRegime === 'US_ETF_ACTIVE'
+      ? 1.15
+      : sessionRegime === 'WEEKEND_VACUUM'
+        ? 0.9
+        : 1.0;
+
+  // Locate most recent Friday 21:00 UTC anchor timestamp <= refSec
+  let cmeReferencePrice: number | null = null;
+  let cmeGapPct: number | null = null;
+  let cmeGapNote: string | null = null;
+  let fridayDumpDetected = false;
+  let fridayDropPct: number | null = null;
+
+  if (isCrypto && candles && candles.length >= 2 && currentPrice > 0) {
+    // Compute start of current UTC day
+    const dayStartSec = Math.floor(refSec / 86400) * 86400;
+    const daysSinceFriday = (utcDay - 5 + 7) % 7;
+    let friday21Sec = dayStartSec - daysSinceFriday * 86400 + 21 * 3600;
+    if (friday21Sec > refSec) {
+      friday21Sec -= 7 * 86400;
+    }
+
+    // Find the last candle at or before Friday 21:00 UTC (within 24h prior to Fri 21:00 UTC)
+    let cmeCandleIdx = -1;
+    for (let i = candles.length - 1; i >= 0; i--) {
+      const t = candles[i].time;
+      if (t <= friday21Sec + 300 && t >= friday21Sec - 24 * 3600) {
+        cmeCandleIdx = i;
+        break;
+      }
+    }
+
+    if (cmeCandleIdx >= 0) {
+      const cmeClose = candles[cmeCandleIdx].close;
+      if (Number.isFinite(cmeClose) && cmeClose > 0) {
+        cmeReferencePrice = cmeClose;
+        cmeGapPct = Number((((currentPrice - cmeClose) / cmeClose) * 100).toFixed(2));
+
+        // Check Friday pre-weekend 24h drop (from ~Thu 21:00 / Fri 00:00 UTC into Fri 21:00 UTC)
+        const friWindowStart = friday21Sec - 24 * 3600;
+        let friStartClose: number | null = null;
+        for (let i = 0; i <= cmeCandleIdx; i++) {
+          if (candles[i].time >= friWindowStart) {
+            friStartClose = candles[i].open;
+            break;
+          }
+        }
+        if (friStartClose && friStartClose > 0) {
+          fridayDropPct = Number((((cmeClose - friStartClose) / friStartClose) * 100).toFixed(2));
+          if (sessionRegime === 'WEEKEND_VACUUM' && fridayDropPct <= -3.5) {
+            fridayDumpDetected = true;
+          }
+        }
+
+        const nearMondayOpen =
+          (utcDay === 0 && utcMinutes >= 16 * 60) ||
+          (utcDay === 1 && utcMinutes < 6 * 60);
+        const absGap = Math.abs(cmeGapPct);
+        const priceStr = cmeReferencePrice >= 100 ? cmeReferencePrice.toFixed(2) : cmeReferencePrice.toFixed(4);
+        if ((sessionRegime === 'WEEKEND_VACUUM' || nearMondayOpen) && absGap >= 1.5) {
+          cmeGapNote = `CME 周末基准价 ${priceStr}（偏离 ${cmeGapPct >= 0 ? '+' : ''}${cmeGapPct.toFixed(2)}%），警惕周日深夜至周一早盘回补缺口反向画门`;
+        } else {
+          cmeGapNote = `CME 周五收盘基准价 ${priceStr}（偏离 ${cmeGapPct >= 0 ? '+' : ''}${cmeGapPct.toFixed(2)}%）`;
+        }
+      }
+    }
+  }
+
+  return {
+    sessionRegime,
+    sessionLabel,
+    sessionWeightMultiplier,
+    cmeReferencePrice,
+    cmeGapPct,
+    cmeGapNote,
+    fridayDumpDetected,
+    fridayDropPct,
+  };
 }
 
 export interface OverlayEvaluationInput {
@@ -27,10 +165,43 @@ export interface OverlayEvaluationInput {
   latestBarIndex?: number | null;
   macroBlackoutActive?: boolean;
   macroEventLabel?: string | null;
+  /** Optional candles for UTC session, CME Friday close anchor, and 4h slow-grind return calculation */
+  candles?: Candle[] | null;
+  /** Optional explicit UTC unix timestamp in seconds (primarily for deterministic testing / replay) */
+  nowSec?: number | null;
+  /** Optional explicit 4h price return percentage (overrides candle-derived 4h return) */
+  recent4hReturnPct?: number | null;
+  /** Whether the target symbol is a 24/7 crypto instrument (defaults to true) */
+  isCrypto?: boolean;
+}
+
+function deriveRecent4hReturnPct(
+  candles: Candle[] | null | undefined,
+  currentPrice: number
+): number | null {
+  if (!candles || candles.length < 3 || currentPrice <= 0) return null;
+  const lastTime = candles[candles.length - 1].time;
+  const targetTime = lastTime - 4 * 3600;
+  let refCandle: Candle | null = null;
+  for (let i = candles.length - 2; i >= 0; i--) {
+    if (candles[i].time <= targetTime) {
+      refCandle = candles[i];
+      break;
+    }
+  }
+  // If chart window is shorter than 4h (e.g., 1m chart with 120 bars), require at least 90 minutes span
+  if (!refCandle) {
+    const spanSec = lastTime - candles[0].time;
+    if (spanSec >= 90 * 60) {
+      refCandle = candles[0];
+    }
+  }
+  if (!refCandle || refCandle.close <= 0) return null;
+  return Number((((currentPrice - refCandle.close) / refCandle.close) * 100).toFixed(2));
 }
 
 /**
- * Decoupled Macro + Breaking News + Derivatives Crowding Overlay (Modulation Layer).
+ * Decoupled Macro + Breaking News + Derivatives Crowding + Session/CME + Orderbook Overlay (Modulation Layer).
  * Never hard-coupled into historical K-line backtest logic; acts as a real-time
  * veto gate, position-size multiplier, and score modulator for live execution & radar.
  */
@@ -49,6 +220,10 @@ export function evaluateDerivativesAndNewsOverlay(
     latestBarIndex = null,
     macroBlackoutActive = false,
     macroEventLabel = null,
+    candles = null,
+    nowSec = null,
+    recent4hReturnPct: explicit4hReturn = null,
+    isCrypto = derivatives ? derivatives.supported : true,
   } = input;
 
   const isIntraday =
@@ -61,6 +236,24 @@ export function evaluateDerivativesAndNewsOverlay(
   let longScoreDelta = 0;
   let shortScoreDelta = 0;
   let sizeMultiplier = 1.0;
+
+  // 0. Session Regime (US ETF Active vs Weekend Vacuum) + CME Friday 21:00 UTC Close Anchor
+  const sessionCtx = evaluateMarketSessionAndCmeAnchor({
+    candles,
+    nowSec,
+    currentPrice,
+    isCrypto,
+  });
+
+  if (sessionCtx.fridayDumpDetected) {
+    shortScoreDelta -= 15;
+    signals.push(
+      `周末低流动性预警：周五美盘大跌 (${sessionCtx.fridayDropPct?.toFixed(1)}%) 后进入 ETF 休市期，极易出现缩量慢逼空修复，逆势做空门槛收紧 (-15分)`
+    );
+  }
+  if (sessionCtx.cmeGapNote && sessionCtx.cmeGapPct !== null && Math.abs(sessionCtx.cmeGapPct) >= 1.5) {
+    signals.push(sessionCtx.cmeGapNote);
+  }
 
   // 1. Macro Calendar Blackout Gate (pre-scheduled CPI / FOMC / NFP)
   if (macroBlackoutActive) {
@@ -138,12 +331,20 @@ export function evaluateDerivativesAndNewsOverlay(
     }
   }
 
-  // 3. Binance Derivatives Crowding / Squeeze / Overheat Detection
+  // 3. Binance Derivatives Crowding / Squeeze / Short-Covering Grind / Overheat Detection
   const funding = derivatives?.fundingRate ?? null;
   const oiDelta = derivatives?.oiChangePct24h ?? null;
   const globalLs = derivatives?.globalLongShortRatio ?? null;
   const topLs = derivatives?.topTraderLongShortRatio ?? null;
+  const bidDepth1PctUsd = derivatives?.bidDepth1PctUsd ?? null;
+  const askDepth1PctUsd = derivatives?.askDepth1PctUsd ?? null;
+  const orderbookImbalanceRatio = derivatives?.orderbookImbalanceRatio ?? null;
   const saScore = saCompositeScore ?? 0;
+
+  const recent4hReturnPct =
+    explicit4hReturn !== null && explicit4hReturn !== undefined && Number.isFinite(explicit4hReturn)
+      ? explicit4hReturn
+      : deriveRecent4hReturnPct(candles, currentPrice);
 
   const isNegativeFunding = funding !== null && funding <= -0.00005; // <= -0.005%
   const isDeepNegativeFunding = funding !== null && funding <= -0.0001; // <= -0.01%
@@ -153,6 +354,18 @@ export function evaluateDerivativesAndNewsOverlay(
     (isNegativeFunding && ((globalLs !== null && globalLs < 0.92) || saScore <= -18)) ||
     (saScore <= -30 &&
       ((dealingPct !== null && dealingPct <= 35) || (volumeSpikeRatio !== null && volumeSpikeRatio >= 2.2)));
+
+  // In-Progress Slow Short-Covering Grind:
+  // Price steadily rising (> +1.5% in ~4h) while funding remains low/negative (<= +0.005%, longs NOT overheated)
+  // and volume stays moderate (0.45x–1.2x or unprovided) -> classic slow grind short squeeze.
+  const isShortCoveringGrind =
+    !macroBlackoutActive &&
+    !isCrowdedShorts &&
+    recent4hReturnPct !== null &&
+    recent4hReturnPct >= 1.5 &&
+    funding !== null &&
+    funding <= 0.00005 &&
+    (volumeSpikeRatio === null || (volumeSpikeRatio >= 0.45 && volumeSpikeRatio <= 1.2));
 
   const isCrowdedLongs =
     (isOverheatedFunding &&
@@ -164,6 +377,19 @@ export function evaluateDerivativesAndNewsOverlay(
       funding >= 0.0005 &&
       dealingPct !== null &&
       dealingPct >= 80);
+
+  // 4. ±1% Orderbook Depth Imbalance Highlight
+  let orderbookTag: string | null = null;
+  if (orderbookImbalanceRatio !== null && Number.isFinite(orderbookImbalanceRatio)) {
+    if (orderbookImbalanceRatio >= 1.35) {
+      orderbookTag = `盘口上方卖压极薄 (Bid/Ask ${orderbookImbalanceRatio.toFixed(2)}x) · 少量买盘即可推高`;
+      shortScoreDelta -= 6;
+      signals.push(orderbookTag);
+    } else if (orderbookImbalanceRatio <= 0.72) {
+      orderbookTag = `盘口下方买盘偏薄 (Bid/Ask ${orderbookImbalanceRatio.toFixed(2)}x) · 谨防砸盘插针`;
+      signals.push(orderbookTag);
+    }
+  }
 
   let regime: CrowdingRegime = 'BALANCED';
 
@@ -179,6 +405,17 @@ export function evaluateDerivativesAndNewsOverlay(
     const lsTxt = globalLs !== null ? ` · 多空人数比 ${globalLs.toFixed(2)}` : '';
     signals.push(
       `轧空预警 / 禁空令：${fundingTxt}${lsTxt}，空头极度拥挤，屏蔽追空并给反转做多信号 +15 分`
+    );
+  } else if (isShortCoveringGrind) {
+    regime = 'SHORT_SQUEEZE_RISK';
+    vetoShort = true;
+    shortScoreDelta -= 15;
+    if (dealingPct !== null && dealingPct >= 85) {
+      // Strictly preserve anti-chase discipline at high premium
+      vetoChaseLong = true;
+    }
+    signals.unshift(
+      `空头回补慢逼空中 (Short-Covering Grind)：近4h稳步推升 +${recent4hReturnPct!.toFixed(1)}% 而费率仅 ${formatFundingRatePct(funding)}（多头未过热），严禁摸顶做空；高位禁追多，仅等近端支撑回踩`
     );
   } else if (isCrowdedLongs) {
     regime = 'LONG_OVERHEAT_RISK';
@@ -204,11 +441,13 @@ export function evaluateDerivativesAndNewsOverlay(
       ? isIntraday
         ? '宏观静默闸门 · 暂停短线挂单'
         : '宏观事件窗口 · 仓位压降 0.5x'
-      : regime === 'SHORT_SQUEEZE_RISK'
-        ? '轧空预警 · 禁空 / 多单+15分'
-        : regime === 'LONG_OVERHEAT_RISK'
-          ? '多头过热 · 禁追多 / 降仓0.65x'
-          : '衍生品与舆情均衡 · 正常执行';
+      : isShortCoveringGrind
+        ? '空头回补慢逼空中 · 禁摸顶做空'
+        : regime === 'SHORT_SQUEEZE_RISK'
+          ? '轧空预警 · 禁空 / 多单+15分'
+          : regime === 'LONG_OVERHEAT_RISK'
+            ? '多头过热 · 禁追多 / 降仓0.65x'
+            : '衍生品与舆情均衡 · 正常执行';
 
   const summary =
     signals.length > 0
@@ -229,5 +468,17 @@ export function evaluateDerivativesAndNewsOverlay(
     pricedInNote,
     eventDeviationAtr,
     signals,
+    sessionRegime: sessionCtx.sessionRegime,
+    sessionLabel: sessionCtx.sessionLabel,
+    sessionWeightMultiplier: sessionCtx.sessionWeightMultiplier,
+    cmeReferencePrice: sessionCtx.cmeReferencePrice,
+    cmeGapPct: sessionCtx.cmeGapPct,
+    cmeGapNote: sessionCtx.cmeGapNote,
+    shortCoveringGrind: isShortCoveringGrind,
+    orderbookTag,
+    orderbookImbalanceRatio,
+    bidDepth1PctUsd,
+    askDepth1PctUsd,
   };
 }
+

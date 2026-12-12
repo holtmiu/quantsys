@@ -1,12 +1,10 @@
 import { STRATEGY_MODE_LABELS } from './backtest.ts';
-import { analyzeIctPriceAction } from './ict.ts';
 import {
   calculateATR,
   calculateEMA,
-  calculateMACD,
-  calculateRSI,
   calculateSMA,
 } from './indicators.ts';
+import { evaluateSymbolRadar } from './radarEngine.ts';
 import type {
   Candle,
   ChartAiModelPreset,
@@ -14,6 +12,7 @@ import type {
   ChartSelectedRegion,
   IctAnalysisResult,
   MaStrategyConfig,
+  RadarSignalItem,
   StrategyStudyAlert,
   SymbolId,
   Timeframe,
@@ -322,7 +321,10 @@ export function summarizeSelectedChartRegion(
 }
 
 /**
- * Pure advisory strategy study alert generator.
+ * Pure advisory strategy study alert generator — UNIFIED SINGLE BRAIN.
+ * Delegates directly to `evaluateSymbolRadar` (or consumes a pre-computed `radarSignal`)
+ * so study notes strictly share the exact same EMA200 trend lock, VPVR POC, HIGH_ACCEPTANCE
+ * no-shorting rules, and directional verdict as the Right Radar Dock.
  * Strictly educational/reminder-only: never executes live orders.
  */
 export function evaluateStrategyStudyAlert(params: {
@@ -333,165 +335,143 @@ export function evaluateStrategyStudyAlert(params: {
   stopLossPct: number;
   takeProfitPct: number;
   activeIndicators?: ChartIndicatorId[];
+  radarSignal?: RadarSignalItem | null;
 }): StrategyStudyAlert {
   const { symbol, timeframe, candles, config, stopLossPct, takeProfitPct } = params;
   const now = Math.floor(Date.now() / 1000);
   const last = candles[candles.length - 1];
-  const price = last?.close ?? 0;
-  const closes = candles.map((c) => c.close);
+  const fallbackPrice = last?.close ?? 0;
 
-  const fastSeries =
-    config.maType === 'EMA'
-      ? calculateEMA(closes, config.fastPeriod)
-      : calculateSMA(closes, config.fastPeriod);
-  const slowSeries =
-    config.maType === 'EMA'
-      ? calculateEMA(closes, config.slowPeriod)
-      : calculateSMA(closes, config.slowPeriod);
-  const rsiSeries = calculateRSI(closes, 14);
+  // Use the live unified radar signal if provided for this symbol; otherwise run the exact same radar brain
+  const unifiedSignal: RadarSignalItem | null =
+    params.radarSignal && params.radarSignal.symbol === symbol
+      ? params.radarSignal
+      : candles.length >= 25
+        ? evaluateSymbolRadar({
+            symbol,
+            timeframe,
+            candles,
+            strategyConfig: config,
+          }).signals[0] ?? null
+        : null;
+
+  const effectiveTimeframe = unifiedSignal?.timeframe ?? timeframe;
+  const price = unifiedSignal?.currentPrice ?? fallbackPrice;
   const atrSeries = calculateATR(candles, 14);
-  const macd = calculateMACD(closes, 12, 26, 9);
+  const atrNow = atrSeries[candles.length - 1] ?? null;
 
-  const n = candles.length - 1;
-  const fastNow = fastSeries[n];
-  const slowNow = slowSeries[n];
-  const rsiNow = rsiSeries[n];
-  const atrNow = atrSeries[n];
-  const macdHist = macd.histogram[n];
+  let direction: StrategyStudyAlert['direction'] = 'WAIT';
+  if (unifiedSignal) {
+    if (
+      unifiedSignal.kind === 'LONG_OPPORTUNITY' ||
+      unifiedSignal.kind === 'ADD_ZONE_READY' ||
+      unifiedSignal.tradeSetup?.direction === 'BUY'
+    ) {
+      direction = 'LONG_BIAS';
+    } else if (
+      unifiedSignal.kind === 'SHORT_OPPORTUNITY' ||
+      unifiedSignal.tradeSetup?.direction === 'SELL'
+    ) {
+      direction = 'SHORT_BIAS';
+    } else if (unifiedSignal.kind === 'REDUCE_RISK') {
+      direction = unifiedSignal.holdingContext?.side === 'SHORT' ? 'LONG_BIAS' : 'SHORT_BIAS';
+    } else {
+      direction = 'WAIT';
+    }
+  }
 
-  const ict = analyzeIctPriceAction(candles, {
-    swingLookback: config.ictSwingLookback ?? 3,
-  });
-
-  let bullScore = 0;
-  let bearScore = 0;
+  // Secondary safety rail: even if radar returned null (e.g., quiet range), never invent a counter-trend short
   const reasons: string[] = [];
-
-  if (fastNow !== null && slowNow !== null) {
-    if (fastNow > slowNow) {
-      bullScore += 28;
-      reasons.push(`✓ ${config.maType}(${config.fastPeriod}) 高于 ${config.maType}(${config.slowPeriod})，均线呈多头排列`);
-    } else {
-      bearScore += 28;
-      reasons.push(`✓ ${config.maType}(${config.fastPeriod}) 低于 ${config.maType}(${config.slowPeriod})，均线呈空头排列`);
+  if (unifiedSignal) {
+    reasons.push(`✓ [统一雷达引擎 · ${effectiveTimeframe}] ${unifiedSignal.headline}`);
+    for (const r of unifiedSignal.reasons) {
+      if (reasons.length >= 5) break;
+      reasons.push(r.startsWith('✓') || r.startsWith('⚠') || r.startsWith('•') ? r : `• ${r}`);
     }
-  }
-
-  if (ict.bias === 'BULLISH') {
-    bullScore += 26;
-    reasons.push('✓ ICT 市场结构偏向看涨（近期存在看涨 BOS/CHoCH）');
-  } else if (ict.bias === 'BEARISH') {
-    bearScore += 26;
-    reasons.push('✓ ICT 市场结构偏向看跌（近期存在看跌 BOS/CHoCH）');
+    if (unifiedSignal.tradeSetup?.acceptanceState === 'HIGH_ACCEPTANCE') {
+      reasons.push('✓ 已触发高位「以横代跌」蓄力保护，禁止逆势摸顶做空');
+    }
+    if (unifiedSignal.tradeSetup?.vpvrContext?.overheadLvnVacuum) {
+      reasons.push('✓ 站稳筹码峰 POC 且上方存在筹码真空区，顺势慢涨易吸向 VAH');
+    }
   } else {
-    reasons.push('• ICT 结构当前偏震荡，等待清晰 BOS/CHoCH 破位确认');
-  }
-
-  if (ict.dealingRange) {
-    const zone = ict.dealingRange.zone;
-    if (zone === 'DISCOUNT') {
-      bullScore += 18;
+    const closes = candles.map((c) => c.close);
+    const fastSeries =
+      config.maType === 'EMA'
+        ? calculateEMA(closes, config.fastPeriod)
+        : calculateSMA(closes, config.fastPeriod);
+    const slowSeries =
+      config.maType === 'EMA'
+        ? calculateEMA(closes, config.slowPeriod)
+        : calculateSMA(closes, config.slowPeriod);
+    const n = candles.length - 1;
+    const fastNow = fastSeries[n];
+    const slowNow = slowSeries[n];
+    if (fastNow !== null && slowNow !== null) {
       reasons.push(
-        `✓ 价格位于 ICT 折价区 (${ict.dealingRange.currentPricePct.toFixed(0)}%)${ict.dealingRange.inOteZone ? ' 且落入 OTE 区间' : ''}`
-      );
-    } else if (zone === 'PREMIUM') {
-      bearScore += 18;
-      reasons.push(
-        `✓ 价格位于 ICT 溢价区 (${ict.dealingRange.currentPricePct.toFixed(0)}%)${ict.dealingRange.inOteZone ? ' 且落入 OTE 区间' : ''}`
+        fastNow >= slowNow
+          ? `• ${config.maType}(${config.fastPeriod}) 位于 ${config.maType}(${config.slowPeriod}) 上方，当前未达高胜率入场共振门槛，保持风控静默`
+          : `• ${config.maType}(${config.fastPeriod}) 位于 ${config.maType}(${config.slowPeriod}) 下方，当前结构未触发高胜率入场条件，保持观望`
       );
     } else {
-      reasons.push(`• 价格接近 50% 均衡位 (${ict.dealingRange.currentPricePct.toFixed(0)}%)，盈亏比一般`);
+      reasons.push('• 当前 K 线结构处于中性观望区，统一雷达引擎保持风控静默');
     }
-  }
-
-  const recentSweeps = ict.liquiditySweeps.filter((s) => n - s.index <= 8);
-  const sslSweep = recentSweeps.find((s) => s.kind === 'SSL_SWEEP');
-  const bslSweep = recentSweeps.find((s) => s.kind === 'BSL_SWEEP');
-  if (sslSweep) {
-    bullScore += 18;
-    reasons.push('✓ 近 8 根 K 线出现扫下方 SSL 流动性后收回（买方介入痕迹）');
-  }
-  if (bslSweep) {
-    bearScore += 18;
-    reasons.push('✓ 近 8 根 K 线出现扫上方 BSL 流动性后回落（卖方派发痕迹）');
-  }
-
-  if (ict.activeBullishFvgs.length > 0) {
-    bullScore += 8;
-    reasons.push(`• 下方存在 ${ict.activeBullishFvgs.length} 个未回补多头 FVG 需求缺口`);
-  }
-  if (ict.activeBearishFvgs.length > 0) {
-    bearScore += 8;
-    reasons.push(`• 上方存在 ${ict.activeBearishFvgs.length} 个未回补空头 FVG 供给缺口`);
-  }
-
-  if (rsiNow !== null) {
-    if (rsiNow < 35) {
-      bullScore += 8;
-      reasons.push(`• RSI(14)=${rsiNow.toFixed(1)} 偏低位，关注止跌反抽`);
-    } else if (rsiNow > 68) {
-      bearScore += 8;
-      reasons.push(`• RSI(14)=${rsiNow.toFixed(1)} 偏高位，警惕追高回落`);
-    }
-  }
-
-  if (macdHist !== null) {
-    if (macdHist > 0) bullScore += 6;
-    else if (macdHist < 0) bearScore += 6;
-  }
-
-  const diff = bullScore - bearScore;
-  const inBullishMaTrend =
-    fastNow !== null && slowNow !== null && fastNow > slowNow && price > slowNow && ict.bias !== 'BEARISH';
-  const inBearishMaTrend =
-    fastNow !== null && slowNow !== null && fastNow < slowNow && price < slowNow && ict.bias !== 'BULLISH';
-
-  let direction: StrategyStudyAlert['direction'] =
-    diff >= 18 ? 'LONG_BIAS' : diff <= -18 ? 'SHORT_BIAS' : 'WAIT';
-
-  if (direction === 'SHORT_BIAS' && inBullishMaTrend) {
-    direction = 'WAIT';
-    reasons.unshift('⚠ 均线仍处于多头排列且价格站稳慢线上方，高位溢价仅提示防追高/分批止盈，禁止逆势摸顶做空');
-  } else if (direction === 'LONG_BIAS' && inBearishMaTrend) {
-    direction = 'WAIT';
-    reasons.unshift('⚠ 均线仍处于空头排列且价格位于慢线下方，超卖仅提示观察企稳，暂不建议左侧逆势抄底');
+    reasons.push('• 避免在无顺势结构共振或极值溢价/折价区强行开仓，等待回踩关键 OB/FVG/POC 确认');
   }
 
   const confluenceScore = Math.max(
     30,
-    Math.min(95, Math.round(direction === 'LONG_BIAS' ? bullScore : direction === 'SHORT_BIAS' ? bearScore : 45 + Math.abs(diff)))
+    Math.min(95, Math.round(unifiedSignal ? unifiedSignal.score : 48))
   );
 
   const fallbackRiskDist = Math.max(price * (stopLossPct / 100), atrNow ? atrNow * 1.4 : price * 0.015);
   const fallbackRewardDist = Math.max(price * (takeProfitPct / 100), fallbackRiskDist * 2.1);
 
+  const referenceEntry =
+    unifiedSignal?.tradeSetup?.entryPrice ??
+    unifiedSignal?.addPlan?.tiers[0]?.price ??
+    price;
   const invalidationStop =
-    direction === 'SHORT_BIAS' ? price + fallbackRiskDist : Math.max(price * 0.5, price - fallbackRiskDist);
+    unifiedSignal?.tradeSetup?.stopLossPrice ??
+    unifiedSignal?.addPlan?.invalidationPrice ??
+    (direction === 'SHORT_BIAS'
+      ? price + fallbackRiskDist
+      : Math.max(price * 0.5, price - fallbackRiskDist));
   const targetLevel =
-    direction === 'SHORT_BIAS' ? Math.max(price * 0.5, price - fallbackRewardDist) : price + fallbackRewardDist;
+    unifiedSignal?.tradeSetup?.tp1Price ??
+    unifiedSignal?.tradeSetup?.targetPrice ??
+    (direction === 'SHORT_BIAS'
+      ? Math.max(price * 0.5, price - fallbackRewardDist)
+      : price + fallbackRewardDist);
+
+  const riskSpan = Math.abs(referenceEntry - invalidationStop);
+  const rewardSpan = Math.abs(targetLevel - referenceEntry);
   const rr =
-    Math.abs(price - invalidationStop) > 0
-      ? Number((Math.abs(targetLevel - price) / Math.abs(price - invalidationStop)).toFixed(2))
-      : 2.0;
+    unifiedSignal?.tradeSetup?.riskRewardRatio ??
+    (riskSpan > 0 ? Number((rewardSpan / riskSpan).toFixed(2)) : 2.0);
 
   const title =
-    direction === 'LONG_BIAS'
-      ? `${symbol} 触发「偏多学习观察」提醒`
-      : direction === 'SHORT_BIAS'
-        ? `${symbol} 触发「偏空/风控警惕」提醒`
-        : `${symbol} 当前结构分歧，建议观望学习`;
+    unifiedSignal?.kind === 'PROFIT_PROTECT'
+      ? `${symbol} 触发「浮盈锁利推保本」笔记 (${effectiveTimeframe})`
+      : direction === 'LONG_BIAS'
+        ? `${symbol} 触发「偏多顺势学习」笔记 (${effectiveTimeframe})`
+        : direction === 'SHORT_BIAS'
+          ? `${symbol} 触发「偏空/风控警惕」笔记 (${effectiveTimeframe})`
+          : `${symbol} 当前结构静默观望 (${effectiveTimeframe})`;
 
   const lessonTip =
-    direction === 'LONG_BIAS'
-      ? '学习要点：不要见提醒就市价追高，观察价格是否回踩快线或下方未回补多头 FVG/OB 并收出拒绝下影线，跌破结构失效位即放弃假设。'
-      : direction === 'SHORT_BIAS'
-        ? '学习要点：空头结构与溢价区叠加时优先检查持仓保护，重点观察反弹至空头 OB/FVG 后的滞涨信号，切忌逆势抄底。'
-        : '学习要点：均线与 ICT 结构尚未形成同向共振，强行交易胜率偏低；可以用「画笔框选」把当前震荡区间圈出来让 AI 帮你拆解区间上下沿。';
+    unifiedSignal?.kind === 'PROFIT_PROTECT'
+      ? '学习要点：浮盈触及上方强压/派发区时，优先分批兑现 50% 利润并将剩余仓位止损推至开仓保本位，切忌让大盈利回吐成亏损。'
+      : direction === 'LONG_BIAS'
+        ? '学习要点：与右侧统一雷达同步看多；切忌现价追高，耐心等待回踩近端多头 OB/FVG 或 VPVR POC 并收出止跌下影线，跌破结构失效位即止损离场。'
+        : direction === 'SHORT_BIAS'
+          ? '学习要点：与右侧统一雷达同步偏空/风控；重点观察反弹至空头 OB/FVG 后的滞涨拒绝信号，已有仓位先做好减仓与止损保护。'
+          : '学习要点：统一雷达引擎当前未发现高胜率顺势共振（或正处于防追高/防逆势静默期）；耐心等待价格进入关键结构区，也可框选区间让 AI 拆解。';
 
   return {
     id: `ALT-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 899)}`,
     symbol,
-    timeframe,
+    timeframe: effectiveTimeframe,
     timestamp: now,
     direction,
     title,
@@ -499,7 +479,7 @@ export function evaluateStrategyStudyAlert(params: {
     currentPrice: price,
     reasons: reasons.slice(0, 5),
     studySetup: {
-      referenceEntry: price,
+      referenceEntry,
       invalidationStop,
       targetLevel,
       riskRewardRatio: rr,

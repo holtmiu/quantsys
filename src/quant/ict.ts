@@ -586,14 +586,17 @@ function computeDealingRange(
   const swingHighs = recentSwings.filter((s) => s.kind === 'HIGH');
   const swingLows = recentSwings.filter((s) => s.kind === 'LOW');
 
+  const maxRecent60High = Math.max(...recentWindow.map((c) => c.high));
+  const minRecent60Low = Math.min(...recentWindow.map((c) => c.low));
+
   const rangeHigh =
     swingHighs.length > 0
-      ? Math.max(...swingHighs.slice(-3).map((s) => s.price))
-      : Math.max(...recentWindow.map((c) => c.high));
+      ? Math.max(maxRecent60High, ...swingHighs.slice(-4).map((s) => s.price))
+      : maxRecent60High;
   const rangeLow =
     swingLows.length > 0
-      ? Math.min(...swingLows.slice(-3).map((s) => s.price))
-      : Math.min(...recentWindow.map((c) => c.low));
+      ? Math.min(minRecent60Low, ...swingLows.slice(-4).map((s) => s.price))
+      : minRecent60Low;
 
   const span = rangeHigh - rangeLow;
   if (span <= 1e-8) return null;

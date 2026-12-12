@@ -931,6 +931,26 @@ export interface ChartPriceAlert {
   status: 'ACTIVE' | 'TRIGGERED';
   triggeredAt?: number;
   triggeredPrice?: number;
+  /** When true, touching targetPrice arms the alert and waits for reversal wick/close or orderbook bid confirmation */
+  requireReversalConfirm?: boolean;
+  /** Unix sec timestamp when target price was touched while waiting for reversal confirmation */
+  armedAt?: number;
+  armedPrice?: number;
+  confirmReason?: string;
+}
+
+export interface OrderGuardianAlert {
+  id: string;
+  orderId: string;
+  symbol: SymbolId;
+  side: OrderSide;
+  limitPrice: number;
+  quantity: number;
+  severity: 'CRITICAL' | 'HIGH';
+  reasonCode: 'INVALIDATION_BREACHED' | 'ORDER_EXPIRED' | 'MACRO_BLACKOUT';
+  title: string;
+  detail: string;
+  triggeredAt: number;
 }
 
 export interface ChartRadarPlanProjection {
@@ -995,6 +1015,7 @@ export interface StrategyStudyAlert {
 
 export type RadarSignalKind =
   | 'REDUCE_RISK'
+  | 'PROFIT_PROTECT'
   | 'ADD_ZONE_READY'
   | 'SHORT_OPPORTUNITY'
   | 'LONG_OPPORTUNITY'
@@ -1006,6 +1027,7 @@ export interface RadarHoldingInput {
   symbol: SymbolId;
   quantity: number;
   avgCostPrice: number | null;
+  side?: 'LONG' | 'SHORT';
   marketValueUsd?: number;
   source?: 'LIVE' | 'PAPER';
 }
@@ -1129,6 +1151,7 @@ export interface RadarSignalItem {
   reasons: string[];
   actionLabel: string;
   holdingContext?: {
+    side?: 'LONG' | 'SHORT';
     quantity: number;
     avgCostPrice: number | null;
     unrealizedPnlPct: number | null;
@@ -1136,7 +1159,20 @@ export interface RadarSignalItem {
     suggestedTrimQty?: number;
     releasedCapitalUsd?: number;
     recoveryLevel?: number;
+    breakevenStopPrice?: number;
   };
+  /** Active deployed strategy preset metadata for UI attribution and quick backtest jump */
+  strategyProfileId?: string;
+  strategyProfileName?: string;
+  strategySlot?: 'SHORT_TERM' | 'LONG_TERM' | 'SYMBOL_OVERRIDE';
+  strategyMode?: StrategyMode;
+  /** True when US/HK/CN equity session is currently closed (folded out of active badge count) */
+  marketClosed?: boolean;
+  marketSessionNote?: string;
+  /** True when live price has pulled back within 0.35% strike zone of a PULLBACK_LIMIT entry */
+  inStrikeZone?: boolean;
+  /** Absolute percentage distance from currentPrice to tradeSetup.entryPrice */
+  strikeDistancePct?: number;
   tradeSetup?: {
     direction: 'BUY' | 'SELL';
     entryPrice: number;
@@ -1174,6 +1210,19 @@ export interface RadarThresholds {
   volumeSpikeMin: number;
 }
 
+export interface GlobalOverlayConfig {
+  /** Account equity % risked per trade when stop-loss is defined (wired into orderSizing.ts) */
+  riskBudgetPct: number;
+  /** Enable 4-bar stepping anchor above VPVR POC + EMA200 */
+  enableVpvrSteppingAnchor: boolean;
+  /** Enable ±1% orderbook depth imbalance tags & warnings */
+  enableOrderbookImbalance: boolean;
+  /** Enable Weekend Vacuum / US ETF session weight & CME Friday 21:00 UTC gap overlay */
+  enableSessionAndCmeOverlay: boolean;
+  /** Enable Seeking Alpha sentiment / news priced-in filter & CPI/FOMC macro blackout */
+  enableSentimentAndMacroLock: boolean;
+}
+
 export interface RadarScanResult {
   scannedAt: number;
   timeframe: Timeframe;
@@ -1200,6 +1249,8 @@ export interface RadarTicketPrefill {
   leverage?: number;
   stopLossPrice?: number;
   takeProfitPrice?: number;
+  /** Risk-based position sizing budget as % of total account equity (default 0.5% when stopLossPrice is supplied) */
+  riskBudgetPct?: number;
   badge: string;
   reason: string;
   pinLevel?: ChartAiPriceLevel;

@@ -22,6 +22,7 @@ import type {
   LiveAccountSnapshot,
   MarketType,
   OrderExecuteResponse,
+  OrderRecord,
   OrderSide,
   OrderStatus,
   OrderType,
@@ -82,6 +83,7 @@ export interface ExecuteLiveOrderParams {
     accountEquityUsdt: number;
     dailyPnlPct: number;
     positions: PositionRecord[];
+    openOrders?: OrderRecord[];
     riskConfig: RiskConfig;
     circuitBreakerTripped: boolean;
   };
@@ -2730,6 +2732,7 @@ export async function executeUnifiedOrder(
     },
     accountEquityUsdt: params.riskContext.accountEquityUsdt,
     positions: params.riskContext.positions,
+    openOrders: params.riskContext.openOrders,
     dailyPnlPct: params.riskContext.dailyPnlPct,
     riskConfig: params.riskContext.riskConfig,
     circuitBreakerTripped: params.riskContext.circuitBreakerTripped,

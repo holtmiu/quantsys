@@ -9,6 +9,55 @@ interface CachedDerivatives {
 const derivativesCache = new Map<string, CachedDerivatives>();
 const DERIVATIVES_TTL_MS = 15_000;
 
+interface OrderbookEmaState {
+  ema: number;
+  samples: number;
+  lastUpdatedMs: number;
+}
+
+const orderbookImbalanceEmaCache = new Map<string, OrderbookEmaState>();
+const ORDERBOOK_EMA_ALPHA = 0.4; // smoothed = 0.4 * curr + 0.6 * prev
+const ORDERBOOK_EMA_STALE_MS = 5 * 60 * 1000;
+
+/**
+ * Applies 3-poll EMA smoothing (0.4 * curr + 0.6 * prev) to ±1% orderbook Bid/Ask ratio
+ * so transient 100ms market-maker spoofing flashes don't flip imbalance warnings back and forth.
+ */
+export function smoothOrderbookImbalanceRatio(
+  pairKey: string,
+  rawRatio: number | null,
+  nowMs: number = Date.now()
+): { smoothedRatio: number | null; samples: number } {
+  if (rawRatio === null || !Number.isFinite(rawRatio) || rawRatio <= 0) {
+    const prev = orderbookImbalanceEmaCache.get(pairKey);
+    if (prev && nowMs - prev.lastUpdatedMs <= ORDERBOOK_EMA_STALE_MS) {
+      return { smoothedRatio: Number(prev.ema.toFixed(2)), samples: prev.samples };
+    }
+    return { smoothedRatio: null, samples: 0 };
+  }
+
+  const prev = orderbookImbalanceEmaCache.get(pairKey);
+  if (!prev || nowMs - prev.lastUpdatedMs > ORDERBOOK_EMA_STALE_MS) {
+    const initial = Number(rawRatio.toFixed(2));
+    orderbookImbalanceEmaCache.set(pairKey, { ema: initial, samples: 1, lastUpdatedMs: nowMs });
+    return { smoothedRatio: initial, samples: 1 };
+  }
+
+  const nextEma = ORDERBOOK_EMA_ALPHA * rawRatio + (1 - ORDERBOOK_EMA_ALPHA) * prev.ema;
+  const rounded = Number(nextEma.toFixed(2));
+  const nextSamples = Math.min(999, prev.samples + 1);
+  orderbookImbalanceEmaCache.set(pairKey, {
+    ema: nextEma,
+    samples: nextSamples,
+    lastUpdatedMs: nowMs,
+  });
+  return { smoothedRatio: rounded, samples: nextSamples };
+}
+
+export function resetOrderbookImbalanceEmaCache(): void {
+  orderbookImbalanceEmaCache.clear();
+}
+
 export function resolveBinanceFuturesPairForDerivatives(symbol: SymbolId): string | null {
   const upper = String(symbol ?? '').trim().toUpperCase();
   if (!upper) return null;
@@ -251,12 +300,16 @@ export async function fetchBinanceDerivativesSentiment(
     depthRes?.asks,
     markPrice
   );
+  const smoothedDepth = smoothOrderbookImbalanceRatio(
+    futuresPair,
+    depthSummary.orderbookImbalanceRatio
+  );
 
   const hasAnyLiveMetric =
     (fundingRate !== null && Number.isFinite(fundingRate)) ||
     (openInterestContracts !== null && Number.isFinite(openInterestContracts)) ||
     (globalLongShortRatio !== null && Number.isFinite(globalLongShortRatio)) ||
-    depthSummary.orderbookImbalanceRatio !== null;
+    smoothedDepth.smoothedRatio !== null;
 
   const snapshot: DerivativesSentimentSnapshot = {
     symbol: canonical,
@@ -285,7 +338,7 @@ export async function fetchBinanceDerivativesSentiment(
     bidDepth1PctUsd: depthSummary.bidDepth1PctUsd,
     askDepth1PctUsd: depthSummary.askDepth1PctUsd,
     totalDepth1PctUsd: depthSummary.totalDepth1PctUsd,
-    orderbookImbalanceRatio: depthSummary.orderbookImbalanceRatio,
+    orderbookImbalanceRatio: smoothedDepth.smoothedRatio,
     message: hasAnyLiveMetric
       ? `已直连币安 U 本位永续公开数据 (${futuresPair})`
       : `${futuresPair} 暂无永续合约衍生品数据或上游限流`,

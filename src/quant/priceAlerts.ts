@@ -1,4 +1,5 @@
 import type {
+  Candle,
   ChartPriceAlert,
   ChartRadarPlanProjection,
   RadarSignalItem,
@@ -15,6 +16,7 @@ export interface CreatePriceAlertInput {
   label?: string;
   note?: string;
   source?: 'MANUAL' | 'CHART_CTX' | 'RADAR_PLAN';
+  requireReversalConfirm?: boolean;
   nowSec?: number;
 }
 
@@ -35,6 +37,7 @@ export function createPriceAlert(input: CreatePriceAlertInput): ChartPriceAlert 
     createdAt: now,
     createdPrice: input.currentPrice,
     status: 'ACTIVE',
+    requireReversalConfirm: Boolean(input.requireReversalConfirm),
   };
 }
 
@@ -45,21 +48,104 @@ export function computeAlertDistancePct(targetPrice: number, currentPrice: numbe
   return ((targetPrice - currentPrice) / currentPrice) * 100;
 }
 
+export interface AlertConfirmationContext {
+  latestCandle?: Candle | null;
+  orderbookImbalanceRatio?: number | null;
+}
+
 export interface EvaluatePriceAlertsResult {
   nextAlerts: ChartPriceAlert[];
   newlyTriggered: ChartPriceAlert[];
+}
+
+function evaluateReversalConfirmation(
+  alert: ChartPriceAlert,
+  livePrice: number,
+  ctx?: AlertConfirmationContext
+): { confirmed: boolean; reason?: string } {
+  const bar = ctx?.latestCandle ?? null;
+  const obRatio = ctx?.orderbookImbalanceRatio ?? null;
+
+  if (alert.condition === 'BELOW') {
+    // Support dip confirmation: stop-fall lower wick / bullish reclaim OR bid-side orderbook restoration (>= 0.9x)
+    if (bar && bar.high > bar.low) {
+      const range = bar.high - bar.low;
+      const lowerWick = Math.min(bar.open, bar.close) - bar.low;
+      const hasStopFallWick = lowerWick >= range * 0.35 && bar.close >= bar.open * 0.9985;
+      const hasBullishReclaim =
+        bar.close > bar.open &&
+        bar.low <= alert.targetPrice * 1.0015 &&
+        bar.close >= alert.targetPrice * 0.999;
+      if (hasStopFallWick) {
+        return { confirmed: true, reason: '收出止跌长下影线企稳确认' };
+      }
+      if (hasBullishReclaim) {
+        return { confirmed: true, reason: '触价后收阳企稳收回目标位' };
+      }
+    }
+    if (obRatio !== null && Number.isFinite(obRatio) && obRatio >= 0.9 && livePrice >= alert.targetPrice * 0.994) {
+      return {
+        confirmed: true,
+        reason: `盘口托单恢复确认 (Bid/Ask ${obRatio.toFixed(2)}x)`,
+      };
+    }
+    return { confirmed: false };
+  }
+
+  // ABOVE condition: check if resistance-rejection label or breakout confirmation
+  const isResistanceWatch = Boolean(
+    alert.label && /空|阻|压|卖|止盈|TP|OB/i.test(alert.label)
+  );
+  if (bar && bar.high > bar.low) {
+    const range = bar.high - bar.low;
+    const upperWick = bar.high - Math.max(bar.open, bar.close);
+    if (isResistanceWatch) {
+      if (upperWick >= range * 0.35 && bar.close <= bar.open * 1.0015) {
+        return { confirmed: true, reason: '阻力区收出受阻上影线确认' };
+      }
+    } else if (bar.close >= alert.targetPrice && bar.close > bar.open) {
+      return { confirmed: true, reason: '放量阳线站稳突破位确认' };
+    }
+  }
+  if (
+    isResistanceWatch &&
+    obRatio !== null &&
+    Number.isFinite(obRatio) &&
+    obRatio <= 0.85
+  ) {
+    return {
+      confirmed: true,
+      reason: `上方压单增强确认 (Bid/Ask ${obRatio.toFixed(2)}x)`,
+    };
+  }
+  if (
+    !isResistanceWatch &&
+    obRatio !== null &&
+    Number.isFinite(obRatio) &&
+    obRatio >= 1.05 &&
+    livePrice >= alert.targetPrice
+  ) {
+    return {
+      confirmed: true,
+      reason: `突破买盘承接确认 (Bid/Ask ${obRatio.toFixed(2)}x)`,
+    };
+  }
+  return { confirmed: false };
 }
 
 /**
  * Deterministic crossing evaluation for active price alerts.
  * Fires an ABOVE alert when live price >= targetPrice (and was previously below targetPrice or created below).
  * Fires a BELOW alert when live price <= targetPrice (and was previously above targetPrice or created above).
+ * When `requireReversalConfirm` is enabled, touching the target first arms the alert and waits for
+ * a stop-fall wick / reclaim candle or orderbook restoration before ringing.
  */
 export function evaluatePriceAlerts(
   alerts: ChartPriceAlert[],
   priceBySymbol: Record<string, number>,
   prevPriceBySymbol: Record<string, number> = {},
-  nowSec: number = Math.floor(Date.now() / 1000)
+  nowSec: number = Math.floor(Date.now() / 1000),
+  confirmContextBySymbol: Record<string, AlertConfirmationContext> = {}
 ): EvaluatePriceAlertsResult {
   if (alerts.length === 0) {
     return { nextAlerts: alerts, newlyTriggered: [] };
@@ -76,19 +162,61 @@ export function evaluatePriceAlerts(
     }
 
     const prevPrice = prevPriceBySymbol[alert.symbol];
+    const ctx = confirmContextBySymbol[alert.symbol];
+    const latestBar = ctx?.latestCandle ?? null;
+
     let hit = false;
     if (alert.condition === 'ABOVE') {
       const wasBelow =
         prevPrice !== undefined && Number.isFinite(prevPrice)
           ? prevPrice < alert.targetPrice
           : alert.createdPrice < alert.targetPrice;
-      hit = livePrice >= alert.targetPrice && (wasBelow || alert.createdPrice <= alert.targetPrice);
+      const barTouched = Boolean(latestBar && latestBar.high >= alert.targetPrice);
+      hit =
+        (livePrice >= alert.targetPrice || Boolean(alert.requireReversalConfirm && barTouched)) &&
+        (wasBelow || alert.createdPrice <= alert.targetPrice);
     } else {
       const wasAbove =
         prevPrice !== undefined && Number.isFinite(prevPrice)
           ? prevPrice > alert.targetPrice
           : alert.createdPrice > alert.targetPrice;
-      hit = livePrice <= alert.targetPrice && (wasAbove || alert.createdPrice >= alert.targetPrice);
+      const barTouched = Boolean(latestBar && latestBar.low <= alert.targetPrice);
+      hit =
+        (livePrice <= alert.targetPrice || Boolean(alert.requireReversalConfirm && barTouched)) &&
+        (wasAbove || alert.createdPrice >= alert.targetPrice);
+    }
+
+    if (alert.requireReversalConfirm) {
+      const alreadyArmed = Boolean(alert.armedAt);
+      if (!alreadyArmed && !hit) return alert;
+
+      const armedAt = alert.armedAt ?? nowSec;
+      const armedPrice = alert.armedPrice ?? livePrice;
+      const confirm = evaluateReversalConfirmation(alert, livePrice, ctx);
+      if (!confirm.confirmed) {
+        if (!alreadyArmed) {
+          changed = true;
+          return {
+            ...alert,
+            armedAt,
+            armedPrice,
+          };
+        }
+        return alert;
+      }
+
+      changed = true;
+      const updated: ChartPriceAlert = {
+        ...alert,
+        armedAt,
+        armedPrice,
+        status: 'TRIGGERED',
+        triggeredAt: nowSec,
+        triggeredPrice: livePrice,
+        confirmReason: confirm.reason,
+      };
+      newlyTriggered.push(updated);
+      return updated;
     }
 
     if (!hit) return alert;
@@ -125,6 +253,9 @@ export function rearmPriceAlert(
     status: 'ACTIVE',
     triggeredAt: undefined,
     triggeredPrice: undefined,
+    armedAt: undefined,
+    armedPrice: undefined,
+    confirmReason: undefined,
   };
 }
 

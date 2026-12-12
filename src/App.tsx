@@ -56,6 +56,12 @@ import {
   saveTradingState,
   type PersistedTradingState,
 } from './state/tradingStore';
+import {
+  loadStrategyDeploymentStore,
+  resolveDeployedStrategyForScan,
+  saveStrategyDeploymentStore,
+  type StrategyDeploymentStore,
+} from './quant/strategies/deploymentStore';
 import type {
   AnchoredSentimentEvent,
   Candle,
@@ -73,6 +79,7 @@ import type {
   OrderRecord,
   OrderRequest,
   PositionRecord,
+  RadarSignalItem,
   RiskAuditEvent,
   RiskConfig,
   SentimentAiAnalysis,
@@ -341,6 +348,32 @@ export default function App() {
     loadAiModelPreset()
   );
   const [studyAlerts, setStudyAlerts] = useState<StrategyStudyAlert[]>(() => loadStudyAlerts());
+  const [deploymentStore, setDeploymentStore] = useState<StrategyDeploymentStore>(() =>
+    loadStrategyDeploymentStore()
+  );
+  const [focusBacktestPresetId, setFocusBacktestPresetId] = useState<string | null>(null);
+
+  useEffect(() => {
+    saveStrategyDeploymentStore(deploymentStore);
+  }, [deploymentStore]);
+
+  // Keep active chart/study strategyConfig synced with the deployed slot/override for (activeSymbol, activeTimeframe)
+  const effectiveActiveStrategyConfig = useMemo(() => {
+    return resolveDeployedStrategyForScan(
+      deploymentStore,
+      state.activeSymbol,
+      state.activeTimeframe
+    ).config;
+  }, [deploymentStore, state.activeSymbol, state.activeTimeframe]);
+
+  useEffect(() => {
+    setState((prev) => {
+      if (JSON.stringify(prev.strategyConfig) === JSON.stringify(effectiveActiveStrategyConfig)) {
+        return prev;
+      }
+      return { ...prev, strategyConfig: effectiveActiveStrategyConfig };
+    });
+  }, [effectiveActiveStrategyConfig]);
 
   // Unified Multi-Source Sentiment & News Gateway state
   const [gatewaySubTab, setGatewaySubTab] = useState<'venues' | 'sentiment'>('venues');
@@ -1494,6 +1527,7 @@ export default function App() {
               accountEquityUsdt: effectiveRiskEquityUsd,
               dailyPnlPct: dailyPnlRef.current,
               positions: effectiveRiskPositions,
+              openOrders: cur.orders.filter((o) => o.status === 'OPEN'),
               riskConfig: cur.riskConfig,
               circuitBreakerTripped: cur.circuitBreakerTripped,
             },
@@ -1515,6 +1549,7 @@ export default function App() {
           order: finalReq,
           accountEquityUsdt: equityRef.current,
           positions: cur.positions,
+          openOrders: cur.orders.filter((o) => o.status === 'OPEN'),
           dailyPnlPct: dailyPnlRef.current,
           riskConfig: cur.riskConfig,
           circuitBreakerTripped: cur.circuitBreakerTripped,
@@ -1999,16 +2034,18 @@ export default function App() {
   };
 
   // Advisory study-only strategy alert: NEVER executes live or automated orders
-  const handleGenerateStudyAlert = useCallback((): StrategyStudyAlert => {
-    const alert = evaluateStrategyStudyAlert({
-      symbol: state.activeSymbol,
-      timeframe: state.activeTimeframe,
-      candles,
-      config: state.strategyConfig,
-      stopLossPct: state.riskConfig.defaultStopLossPct,
-      takeProfitPct: state.riskConfig.defaultTakeProfitPct,
-      activeIndicators,
-    });
+  const handleGenerateStudyAlert = useCallback(
+    (radarSignal?: RadarSignalItem | null): StrategyStudyAlert => {
+      const alert = evaluateStrategyStudyAlert({
+        symbol: state.activeSymbol,
+        timeframe: radarSignal?.timeframe ?? state.activeTimeframe,
+        candles,
+        config: state.strategyConfig,
+        stopLossPct: state.riskConfig.defaultStopLossPct,
+        takeProfitPct: state.riskConfig.defaultTakeProfitPct,
+        activeIndicators,
+        radarSignal,
+      });
     setStudyAlerts((prev) => [alert, ...prev].slice(0, 30));
 
     const auditEvent: RiskAuditEvent = {
@@ -2369,6 +2406,12 @@ export default function App() {
               setGatewaySubTab('sentiment');
               setActiveTab('exchanges');
             }}
+            deploymentStore={deploymentStore}
+            onChangeDeploymentStore={setDeploymentStore}
+            onOpenBacktestWithPreset={(presetId?: string) => {
+              setFocusBacktestPresetId(presetId ?? null);
+              setActiveTab('strategy');
+            }}
           />
         )}
 
@@ -2419,6 +2462,10 @@ export default function App() {
             catalogSymbols={catalogSymbols}
             candles={candles}
             strategyConfig={state.strategyConfig}
+            deploymentStore={deploymentStore}
+            onChangeDeploymentStore={setDeploymentStore}
+            focusPresetId={focusBacktestPresetId}
+            onConsumeFocusPreset={() => setFocusBacktestPresetId(null)}
             backtestKlineLimit={backtestKlineLimit}
             onChangeBacktestKlineLimit={setBacktestKlineLimit}
             onSelectSymbol={(s) => setState((prev) => ({ ...prev, activeSymbol: s }))}

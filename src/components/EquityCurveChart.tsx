@@ -10,6 +10,7 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import type { EquityPoint } from '../quant/types';
+import { useTheme } from '../theme/ThemeProvider';
 
 interface EquityCurveChartProps {
   points: EquityPoint[];
@@ -17,6 +18,7 @@ interface EquityCurveChartProps {
 }
 
 export function EquityCurveChart({ points, height = 220 }: EquityCurveChartProps) {
+  const { theme } = useTheme();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const equitySeriesRef = useRef<ISeriesApi<'Area'> | null>(null);
@@ -26,38 +28,41 @@ export function EquityCurveChart({ points, height = 220 }: EquityCurveChartProps
     const el = containerRef.current;
     if (!el) return;
 
+    const isLight = !theme.isDark;
+    const palette = theme.chartPalette;
+    const lineAccent = isLight ? '#0071E3' : '#0A84FF';
     const chart = createChart(el, {
       width: el.clientWidth || 600,
       height,
       layout: {
-        background: { type: ColorType.Solid, color: '#0E1015' },
-        textColor: '#8B93A7',
+        background: { type: ColorType.Solid, color: palette.bg },
+        textColor: palette.text,
         fontFamily: '"JetBrains Mono", ui-monospace, monospace',
         fontSize: 11,
       },
       grid: {
-        vertLines: { color: '#171B24' },
-        horzLines: { color: '#171B24' },
+        vertLines: { color: palette.grid },
+        horzLines: { color: palette.grid },
       },
       rightPriceScale: {
-        borderColor: '#20242E',
+        borderColor: palette.border,
       },
       timeScale: {
-        borderColor: '#20242E',
+        borderColor: palette.border,
         timeVisible: true,
         secondsVisible: false,
       },
     });
 
     const equitySeries = chart.addSeries(AreaSeries, {
-      lineColor: '#3B82F6',
-      topColor: 'rgba(59, 130, 246, 0.25)',
-      bottomColor: 'rgba(59, 130, 246, 0.01)',
+      lineColor: lineAccent,
+      topColor: isLight ? 'rgba(0, 113, 227, 0.18)' : 'rgba(10, 132, 255, 0.24)',
+      bottomColor: isLight ? 'rgba(0, 113, 227, 0.01)' : 'rgba(10, 132, 255, 0.01)',
       lineWidth: 2,
     });
 
     const benchSeries = chart.addSeries(LineSeries, {
-      color: '#6B7280',
+      color: isLight ? '#86868B' : '#6B7280',
       lineWidth: 1,
       lineStyle: LineStyle.Dashed,
       priceLineVisible: false,
@@ -85,7 +90,14 @@ export function EquityCurveChart({ points, height = 220 }: EquityCurveChartProps
       equitySeriesRef.current = null;
       benchSeriesRef.current = null;
     };
-  }, [height]);
+  }, [
+    height,
+    theme.chartPalette.bg,
+    theme.chartPalette.text,
+    theme.chartPalette.grid,
+    theme.chartPalette.border,
+    theme.isDark,
+  ]);
 
   useEffect(() => {
     if (!equitySeriesRef.current || !benchSeriesRef.current || points.length === 0) return;
@@ -100,13 +112,13 @@ export function EquityCurveChart({ points, height = 220 }: EquityCurveChartProps
       }))
     );
     chartRef.current?.timeScale().fitContent();
-  }, [points]);
+  }, [points, theme.id]);
 
   return (
     <div className="relative w-full" data-testid="equity-curve-chart">
       <div className="pointer-events-none absolute top-2.5 left-3 z-10 flex items-center gap-4 text-[11px] font-mono">
-        <span className="text-blue-400">策略净值曲线</span>
-        <span className="text-neutral-500">虚线：买入持有基准</span>
+        <span className="text-[var(--qd-accent-text)] font-medium">策略净值曲线</span>
+        <span className="text-[var(--qd-text-muted)]">虚线：买入持有基准</span>
       </div>
       <div ref={containerRef} className="w-full" style={{ height }} />
     </div>

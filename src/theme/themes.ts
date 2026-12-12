@@ -1,4 +1,6 @@
 export type ThemeId =
+  | 'apple-light'
+  | 'macos-graphite'
   | 'tv-midnight'
   | 'obsidian-gold'
   | 'emerald-private'
@@ -40,9 +42,11 @@ export interface ThemeDefinition {
   chartPalette: ChartThemePalette;
 }
 
-export const DEFAULT_THEME_ID: ThemeId = 'tv-midnight';
+export const DEFAULT_THEME_ID: ThemeId = 'apple-light';
 
 export const THEME_ORDER: ThemeId[] = [
+  'apple-light',
+  'macos-graphite',
   'tv-midnight',
   'obsidian-gold',
   'emerald-private',
@@ -51,11 +55,73 @@ export const THEME_ORDER: ThemeId[] = [
 ];
 
 export const THEMES: Record<ThemeId, ThemeDefinition> = {
+  'apple-light': {
+    id: 'apple-light',
+    name: '清透浅色',
+    englishName: 'Apple Finance Light',
+    tagline: '纯白卡片、浅灰画布与克制 Apple Blue，清晰通透的全天候默认主题',
+    isDark: false,
+    swatches: ['#F5F5F7', '#FFFFFF', '#0071E3', '#16A34A'],
+    chartPalette: {
+      bg: '#FFFFFF',
+      surface: '#F8F9FA',
+      grid: '#F0F1F4',
+      border: 'rgba(0, 0, 0, 0.08)',
+      text: '#3A3A3C',
+      mutedText: '#6E6E73',
+      crosshair: '#8E8E93',
+      crosshairLabelBg: '#1D1D1F',
+      up: '#16A34A',
+      down: '#DC2626',
+      volUp: 'rgba(22, 163, 74, 0.24)',
+      volDown: 'rgba(220, 38, 38, 0.22)',
+      fastMa: '#0071E3',
+      slowMa: '#D97706',
+      poc: '#D97706',
+      vaFill: 'rgba(0, 113, 227, 0.055)',
+      vaStroke: 'rgba(0, 113, 227, 0.28)',
+      vpvrUpVa: 'rgba(22, 163, 74, 0.34)',
+      vpvrDownVa: 'rgba(220, 38, 38, 0.28)',
+      vpvrUpOut: 'rgba(22, 163, 74, 0.13)',
+      vpvrDownOut: 'rgba(220, 38, 38, 0.11)',
+    },
+  },
+  'macos-graphite': {
+    id: 'macos-graphite',
+    name: '石墨深色',
+    englishName: 'macOS Graphite Dark',
+    tagline: 'macOS Sequoia 中性石墨灰阶与柔光层次，零霓虹污染的夜间盯盘模式',
+    isDark: true,
+    swatches: ['#111214', '#1C1C1E', '#0A84FF', '#22C55E'],
+    chartPalette: {
+      bg: '#1C1C1E',
+      surface: '#262629',
+      grid: 'rgba(255, 255, 255, 0.055)',
+      border: 'rgba(255, 255, 255, 0.10)',
+      text: '#D1D1D6',
+      mutedText: '#8E8E93',
+      crosshair: '#8E8E93',
+      crosshairLabelBg: '#3A3A3C',
+      up: '#22C55E',
+      down: '#EF4444',
+      volUp: 'rgba(34, 197, 94, 0.28)',
+      volDown: 'rgba(239, 68, 68, 0.26)',
+      fastMa: '#0A84FF',
+      slowMa: '#F59E0B',
+      poc: '#F59E0B',
+      vaFill: 'rgba(10, 132, 255, 0.08)',
+      vaStroke: 'rgba(10, 132, 255, 0.34)',
+      vpvrUpVa: 'rgba(34, 197, 94, 0.36)',
+      vpvrDownVa: 'rgba(239, 68, 68, 0.34)',
+      vpvrUpOut: 'rgba(34, 197, 94, 0.14)',
+      vpvrDownOut: 'rgba(239, 68, 68, 0.13)',
+    },
+  },
   'tv-midnight': {
     id: 'tv-midnight',
     name: '深空星蓝',
     englishName: 'Midnight Atelier',
-    tagline: '深邃星海午夜蓝与钴蓝微光，全天候专业盯盘首选',
+    tagline: '深邃星海午夜蓝与钴蓝微光',
     isDark: true,
     swatches: ['#070A12', '#101522', '#3B82F6', '#10B981'],
     chartPalette: {
@@ -86,7 +152,7 @@ export const THEMES: Record<ThemeId, ThemeDefinition> = {
     id: 'obsidian-gold',
     name: '黑曜流金',
     englishName: 'Obsidian Atelier',
-    tagline: '哑光碳黑配香槟流金光泽，私人量化工作室质感',
+    tagline: '哑光碳黑配香槟流金光泽',
     isDark: true,
     swatches: ['#070709', '#111116', '#E0AF4F', '#10B981'],
     chartPalette: {
@@ -117,7 +183,7 @@ export const THEMES: Record<ThemeId, ThemeDefinition> = {
     id: 'emerald-private',
     name: '翡翠私行',
     englishName: 'Emerald Vault',
-    tagline: '深松墨绿配温润青玉强调，沉静专注的低疲劳盘面',
+    tagline: '深松墨绿配温润青玉强调',
     isDark: true,
     swatches: ['#050C0B', '#0C1716', '#14B8A6', '#2DD4BF'],
     chartPalette: {
@@ -148,7 +214,7 @@ export const THEMES: Record<ThemeId, ThemeDefinition> = {
     id: 'slate-nord',
     name: '暮光极光',
     englishName: 'Aurora Indigo',
-    tagline: '北欧灰蓝与柔紫极光层次，Linear 式极简现代美学',
+    tagline: '北欧灰蓝与柔紫极光层次',
     isDark: true,
     swatches: ['#090B14', '#121625', '#818CF8', '#34D399'],
     chartPalette: {
@@ -179,7 +245,7 @@ export const THEMES: Record<ThemeId, ThemeDefinition> = {
     id: 'daylight-paper',
     name: '晨光瓷白',
     englishName: 'Porcelain Studio',
-    tagline: '瑞士画廊级清透瓷白日间版，柔和景深与精准对比',
+    tagline: '瑞士画廊级清透瓷白日间版',
     isDark: false,
     swatches: ['#ECEFF5', '#FFFFFF', '#2563EB', '#0D9488'],
     chartPalette: {

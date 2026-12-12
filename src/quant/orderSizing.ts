@@ -33,6 +33,12 @@ export interface ComputeOrderPlanParams {
   maxOrderNotionalUsd?: number;
   holdingQty?: number;
   minNotionalUsd?: number;
+  /** Optional structural stop-loss price enabling risk-based sizing (以损定仓) */
+  stopLossPrice?: number;
+  /** Max allowed loss per trade as % of total equity (e.g. 0.5 => 0.5% equity risk) */
+  riskBudgetPct?: number;
+  /** Total account equity in USD used as the denominator for riskBudgetPct */
+  accountEquityUsd?: number;
 }
 
 export interface WalletSwitchSuggestion {
@@ -42,6 +48,16 @@ export interface WalletSwitchSuggestion {
   availableUsd: number;
   label: string;
   reason: string;
+}
+
+export interface RiskBasedSizingSummary {
+  enabled: boolean;
+  riskBudgetPct: number;
+  maxRiskUsd: number;
+  stopDistancePct: number;
+  estimatedMaxLossUsd: number;
+  equityPctAtRisk: number;
+  cappedByBuyingPower: boolean;
 }
 
 export interface ExecutableOrderPlan {
@@ -57,6 +73,7 @@ export interface ExecutableOrderPlan {
   balanceSufficient: boolean;
   balanceWarning?: string;
   switchSuggestion?: WalletSwitchSuggestion;
+  riskBasedSizing?: RiskBasedSizingSummary;
 }
 
 export function roundQtyDown(rawQty: number, lotSize: number, qtyPrecision: number): number {
@@ -342,6 +359,9 @@ export function computeExecutableOrderPlan(params: ComputeOrderPlanParams): Exec
     maxOrderNotionalUsd = 50000,
     holdingQty = 0,
     minNotionalUsd = 6,
+    stopLossPrice,
+    riskBudgetPct,
+    accountEquityUsd,
   } = params;
 
   const isShortOpen =
@@ -420,6 +440,33 @@ export function computeExecutableOrderPlan(params: ComputeOrderPlanParams): Exec
   const safeMult = contractMultiplier > 0 ? contractMultiplier : 1;
 
   let quantity = 0;
+  let riskBasedSizing: RiskBasedSizingSummary | undefined;
+
+  // Resolve valid stop-distance for risk-based position sizing (以损定仓)
+  const effectiveEquityUsd =
+    accountEquityUsd !== undefined && Number.isFinite(accountEquityUsd) && accountEquityUsd > 0
+      ? accountEquityUsd
+      : activeWalletAvailableUsd;
+  const effectiveRiskPct =
+    riskBudgetPct !== undefined && Number.isFinite(riskBudgetPct) && riskBudgetPct > 0
+      ? Math.max(0.1, Math.min(5, riskBudgetPct))
+      : 0.5;
+  const isLongDirection = resolvedSide === 'BUY';
+  const hasValidDirectionalStop =
+    isOpening &&
+    stopLossPrice !== undefined &&
+    Number.isFinite(stopLossPrice) &&
+    stopLossPrice > 0 &&
+    ((isLongDirection && stopLossPrice < safePrice * 0.9992) ||
+      (!isLongDirection && stopLossPrice > safePrice * 1.0008));
+  const stopDistanceRatio = hasValidDirectionalStop
+    ? Math.abs(safePrice - stopLossPrice!) / safePrice
+    : 0;
+  const useRiskBasedSizing =
+    hasValidDirectionalStop &&
+    stopDistanceRatio >= 0.0008 &&
+    !(requestedQty && requestedQty > 0) &&
+    effectiveEquityUsd > 0;
 
   if (!isOpening) {
     // Selling / closing: honor requestedQty capped to holdingQty if known, otherwise allocationPct * holdingQty
@@ -434,7 +481,7 @@ export function computeExecutableOrderPlan(params: ComputeOrderPlanParams): Exec
       quantity = roundQtyUp(lotSize, lotSize, qtyPrecision);
     }
   } else {
-    // Opening buy/long/short: compute executable quantity from active wallet balance
+    // Opening buy/long/short: compute executable quantity from active wallet balance or risk-budget sizing
     const feeSafetyFactor = 0.97;
     const maxBuyingPowerUsd = Math.min(
       activeWalletAvailableUsd * resolvedLeverage * feeSafetyFactor,
@@ -444,10 +491,17 @@ export function computeExecutableOrderPlan(params: ComputeOrderPlanParams): Exec
 
     if (maxBuyingPowerUsd >= minNotionalUsd) {
       let targetNotional: number;
+      let cappedByBuyingPower = false;
       if (requestedQty && requestedQty > 0) {
         const reqNotional = requestedQty * safePrice * safeMult;
         // Never allow a hardcoded suggestion (e.g. $1000) to overshoot real available buying power
         targetNotional = Math.min(reqNotional, maxBuyingPowerUsd);
+      } else if (useRiskBasedSizing) {
+        const maxRiskUsd = effectiveEquityUsd * (effectiveRiskPct / 100);
+        // Position notional such that hitting stopLossPrice loses at most maxRiskUsd
+        const rawRiskNotional = maxRiskUsd / stopDistanceRatio;
+        cappedByBuyingPower = rawRiskNotional > maxBuyingPowerUsd;
+        targetNotional = Math.min(rawRiskNotional, maxBuyingPowerUsd);
       } else {
         targetNotional = activeWalletAvailableUsd * resolvedLeverage * pct * feeSafetyFactor;
         targetNotional = Math.min(targetNotional, maxBuyingPowerUsd);
@@ -466,10 +520,37 @@ export function computeExecutableOrderPlan(params: ComputeOrderPlanParams): Exec
           quantity = bumped;
         }
       }
+
+      if (hasValidDirectionalStop && effectiveEquityUsd > 0) {
+        const finalNotional = quantity * safePrice * safeMult;
+        const estMaxLoss = Number((finalNotional * stopDistanceRatio).toFixed(2));
+        riskBasedSizing = {
+          enabled: useRiskBasedSizing,
+          riskBudgetPct: Number(effectiveRiskPct.toFixed(2)),
+          maxRiskUsd: Number((effectiveEquityUsd * (effectiveRiskPct / 100)).toFixed(2)),
+          stopDistancePct: Number((stopDistanceRatio * 100).toFixed(2)),
+          estimatedMaxLossUsd: estMaxLoss,
+          equityPctAtRisk: Number(((estMaxLoss / effectiveEquityUsd) * 100).toFixed(2)),
+          cappedByBuyingPower,
+        };
+      }
     } else {
       // Wallet doesn't even cover minNotional — still populate a clean minimum executable sample qty (around minNotional, NOT stale 0.1 BTC = $4,705!)
       const minQty = roundQtyUp((minNotionalUsd * 1.08) / (safePrice * safeMult), lotSize, qtyPrecision);
       quantity = Math.max(lotSize, minQty);
+      if (hasValidDirectionalStop && effectiveEquityUsd > 0) {
+        const finalNotional = quantity * safePrice * safeMult;
+        const estMaxLoss = Number((finalNotional * stopDistanceRatio).toFixed(2));
+        riskBasedSizing = {
+          enabled: useRiskBasedSizing,
+          riskBudgetPct: Number(effectiveRiskPct.toFixed(2)),
+          maxRiskUsd: Number((effectiveEquityUsd * (effectiveRiskPct / 100)).toFixed(2)),
+          stopDistancePct: Number((stopDistanceRatio * 100).toFixed(2)),
+          estimatedMaxLossUsd: estMaxLoss,
+          equityPctAtRisk: Number(((estMaxLoss / effectiveEquityUsd) * 100).toFixed(2)),
+          cappedByBuyingPower: true,
+        };
+      }
     }
   }
 
@@ -500,5 +581,6 @@ export function computeExecutableOrderPlan(params: ComputeOrderPlanParams): Exec
     balanceSufficient: evalRes.sufficient,
     balanceWarning: evalRes.warning,
     switchSuggestion: evalRes.switchSuggestion,
+    riskBasedSizing,
   };
 }

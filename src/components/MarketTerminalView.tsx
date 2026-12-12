@@ -38,6 +38,7 @@ import { ImmersiveChartOverlay } from './ImmersiveChartOverlay';
 import { ChartAiCopilotPlugin } from './ChartAiCopilotPlugin';
 import { IndicatorSelectorModal } from './IndicatorSelectorModal';
 import { RightRadarAlertsDock } from './RightRadarAlertsDock';
+import { RadarStrategyConfigDrawer } from './RadarStrategyConfigDrawer';
 import {
   EASE_OUT_EXPO,
   LiveTickValue,
@@ -57,9 +58,16 @@ import { STRATEGY_MODE_LABELS } from '../quant/backtest';
 import {
   DEFAULT_RADAR_SYMBOLS,
   DEFAULT_RADAR_THRESHOLDS,
+  countActiveRadarBadgeSignals,
+  isEquitySessionClosed,
   isTradableRadarSymbol,
   normalizeBalanceAssetToRadarSymbol,
 } from '../quant/radarEngine';
+import {
+  createDefaultDeploymentStore,
+  type StrategyDeploymentStore,
+} from '../quant/strategies/deploymentStore';
+import { evaluateOrderGuardianAlerts } from '../quant/orderGuardian';
 import {
   buildPlanAlertsFromProjection,
   buildProjectionFromRadarSignal,
@@ -235,7 +243,7 @@ interface MarketTerminalViewProps {
   onToggleIndicator: (id: ChartIndicatorId) => void;
   onResetIndicators: () => void;
   onChangeAiModelPreset: (preset: ChartAiModelPreset) => void;
-  onGenerateStudyAlert: () => StrategyStudyAlert;
+  onGenerateStudyAlert: (radarSignal?: RadarSignalItem | null) => StrategyStudyAlert;
   onClearStudyAlerts: () => void;
   onPracticePaperSignal: (alert: StrategyStudyAlert) => void;
   onSubmitOrder: (
@@ -247,6 +255,9 @@ interface MarketTerminalViewProps {
   onOpenAccountSettings?: () => void;
   onOpenGateway: () => void;
   onOpenSentimentGateway: () => void;
+  deploymentStore?: StrategyDeploymentStore;
+  onChangeDeploymentStore?: (next: StrategyDeploymentStore) => void;
+  onOpenBacktestWithPreset?: (presetId?: string) => void;
 }
 
 const TIMEFRAMES: Timeframe[] = ALL_TIMEFRAMES;
@@ -367,7 +378,18 @@ export function MarketTerminalView({
   onOpenAccountSettings,
   onOpenGateway,
   onOpenSentimentGateway,
+  deploymentStore: externalDeploymentStore,
+  onChangeDeploymentStore,
+  onOpenBacktestWithPreset,
 }: MarketTerminalViewProps) {
+  const [fallbackDeploymentStore, setFallbackDeploymentStore] = useState<StrategyDeploymentStore>(
+    () => createDefaultDeploymentStore()
+  );
+  const deploymentStore = externalDeploymentStore ?? fallbackDeploymentStore;
+  const handleChangeDeploymentStore = onChangeDeploymentStore ?? setFallbackDeploymentStore;
+  const globalRiskBudgetPct = deploymentStore.globalOverlays.riskBudgetPct;
+  const [strategyDrawerOpen, setStrategyDrawerOpen] = useState(false);
+
   const [assetFilter, setAssetFilter] = useState<'ALL' | 'FAVORITES' | AssetClass>('ALL');
   const [watchlistQuery, setWatchlistQuery] = useState('');
   const [watchlistRemoteHits, setWatchlistRemoteHits] = useState<MarketSearchHit[]>([]);
@@ -448,15 +470,40 @@ export function MarketTerminalView({
   const prevPricesRef = useRef<Record<string, number>>({});
   const [liveAlertToast, setLiveAlertToast] = useState<{
     id: string;
-    kind: 'PRICE_ALERT' | 'RADAR_RISK';
+    kind: 'PRICE_ALERT' | 'RADAR_RISK' | 'PROFIT_PROTECT' | 'STRIKE_ZONE' | 'ORDER_GUARDIAN';
     symbol: SymbolId;
     title: string;
     detail: string;
     targetPrice?: number;
     side?: OrderSide;
+    cancelOrderId?: string;
   } | null>(null);
   const [radarPrefill, setRadarPrefill] = useState<RadarTicketPrefill | null>(null);
   const lastTopAlertIdRef = useRef<string | null>(null);
+  const lastGuardianAlertIdRef = useRef<string | null>(null);
+
+  // Live-derived chart projection: always syncs from the latest radarResult scan
+  // so the chart banner NEVER freezes on a stale Bid/Ask or score snapshot!
+  const effectiveProjectedPlan = useMemo<ChartRadarPlanProjection | null>(() => {
+    if (!projectedPlan) return null;
+    const signals = radarResult?.signals ?? [];
+    const sameSym = signals.filter((s) => s.symbol === projectedPlan.symbol);
+    if (sameSym.length === 0) return projectedPlan;
+    const isAddZoneProj = projectedPlan.title.includes('补仓') || projectedPlan.id.includes('ADD');
+    const exactMatch =
+      sameSym.find((s) => s.id === projectedPlan.id) ??
+      sameSym.find(
+        (s) =>
+          s.timeframe === projectedPlan.timeframe &&
+          (s.kind === 'ADD_ZONE_READY') === isAddZoneProj
+      ) ??
+      sameSym.find((s) => s.timeframe === projectedPlan.timeframe) ??
+      sameSym[0];
+    if (exactMatch) {
+      return buildProjectionFromRadarSignal(exactMatch) ?? projectedPlan;
+    }
+    return projectedPlan;
+  }, [projectedPlan, radarResult]);
 
   useEffect(() => {
     savePersistedPriceAlerts(priceAlerts);
@@ -907,6 +954,7 @@ export function MarketTerminalView({
       },
       accountEquityUsdt: effectiveAccountEquityUsd,
       positions,
+      openOrders: orders,
       dailyPnlPct,
       riskConfig,
       circuitBreakerTripped,
@@ -927,6 +975,7 @@ export function MarketTerminalView({
     executionMode,
     effectiveAccountEquityUsd,
     positions,
+    orders,
     dailyPnlPct,
     riskConfig,
     circuitBreakerTripped,
@@ -1090,9 +1139,23 @@ export function MarketTerminalView({
   }, []);
 
   const handleTriggerStudyReminder = useCallback(() => {
-    onGenerateStudyAlert();
+    const matches = (radarResult?.signals ?? []).filter((s) => s.symbol === activeSymbol);
+    const kindRank = (k: RadarSignalItem['kind']): number => {
+      if (k === 'REDUCE_RISK') return 5;
+      if (k === 'PROFIT_PROTECT') return 4;
+      if (k === 'LONG_OPPORTUNITY' || k === 'SHORT_OPPORTUNITY') return 3;
+      if (k === 'ADD_ZONE_READY') return 2;
+      return 1;
+    };
+    const activeRadarSig =
+      (effectiveProjectedPlan && effectiveProjectedPlan.symbol === activeSymbol
+        ? matches.find((s) => s.id === effectiveProjectedPlan.id)
+        : undefined) ??
+      [...matches].sort((a, b) => kindRank(b.kind) - kindRank(a.kind) || b.score - a.score)[0] ??
+      null;
+    onGenerateStudyAlert(activeRadarSig);
     setBlotterTab('alerts');
-  }, [onGenerateStudyAlert]);
+  }, [onGenerateStudyAlert, radarResult, activeSymbol, effectiveProjectedPlan]);
 
   // Persist user's custom radar monitored symbol list
   useEffect(() => {
@@ -1158,6 +1221,7 @@ export function MarketTerminalView({
           const overrideCost = manualCostOverrides[normalizeKey(sym)];
           map.set(sym, {
             symbol: sym,
+            side: lp.side === 'SHORT' ? 'SHORT' : 'LONG',
             quantity: lp.quantity,
             avgCostPrice:
               overrideCost && overrideCost > 0
@@ -1176,6 +1240,7 @@ export function MarketTerminalView({
         const overrideCost = manualCostOverrides[normalizeKey(pos.symbol)];
         map.set(pos.symbol.toUpperCase(), {
           symbol: pos.symbol.toUpperCase(),
+          side: pos.side === 'SHORT' ? 'SHORT' : 'LONG',
           quantity: pos.quantity,
           avgCostPrice: overrideCost && overrideCost > 0 ? overrideCost : pos.avgEntryPrice,
           source: 'PAPER',
@@ -1217,6 +1282,20 @@ export function MarketTerminalView({
   const runRadarScan = useCallback(async () => {
     setRadarScanning(true);
     try {
+      const saSummary = summarizeChartSentiment(sentimentEvents);
+      const latestAnchored =
+        sentimentEvents.find((e) => e.inChartWindow && e.eventBarPrice !== null) ??
+        sentimentEvents.find((e) => e.eventBarPrice !== null) ??
+        null;
+      const sentimentBySymbol =
+        saSummary.totalCount > 0 || latestAnchored
+          ? {
+              [activeSymbol]: {
+                saCompositeScore: saSummary.totalCount > 0 ? saSummary.compositeScore : null,
+                latestAnchoredEvent: latestAnchored,
+              },
+            }
+          : undefined;
       const res = await fetch('/api/radar/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1225,27 +1304,59 @@ export function MarketTerminalView({
           timeframe: radarTimeframe,
           holdings: radarHoldings,
           strategyConfig,
+          deploymentStore,
           thresholds: radarThresholds,
+          macroBlackoutActive,
+          macroEventLabel: macroBlackoutActive ? 'CPI/FOMC 高波事件窗口' : null,
+          sentimentBySymbol,
         }),
       });
       if (!res.ok) return;
       const data = (await res.json()) as { ok?: boolean; scanResult?: RadarScanResult };
       if (data.ok && data.scanResult) {
         setRadarResult(data.scanResult);
-        const topUrgent = data.scanResult.signals.find(
-          (s) => s.severity === 'CRITICAL' && s.kind === 'REDUCE_RISK'
-        );
+        const liveSignals = data.scanResult.signals.filter((s) => !s.marketClosed);
+        const topUrgent =
+          liveSignals.find((s) => s.severity === 'CRITICAL' && s.kind === 'REDUCE_RISK') ??
+          liveSignals.find((s) => s.kind === 'PROFIT_PROTECT') ??
+          liveSignals.find((s) => s.inStrikeZone);
         if (topUrgent && topUrgent.id !== lastTopAlertIdRef.current) {
           lastTopAlertIdRef.current = topUrgent.id;
-          setLiveAlertToast({
-            id: `radar-${topUrgent.id}-${Date.now()}`,
-            kind: 'RADAR_RISK',
-            symbol: topUrgent.symbol,
-            title: `持仓风控预警 · ${topUrgent.symbol}`,
-            detail: topUrgent.headline,
-            targetPrice: topUrgent.currentPrice,
-            side: 'SELL',
-          });
+          if (topUrgent.kind === 'REDUCE_RISK') {
+            setLiveAlertToast({
+              id: `radar-${topUrgent.id}-${Date.now()}`,
+              kind: 'RADAR_RISK',
+              symbol: topUrgent.symbol,
+              title: `持仓风控预警 · ${topUrgent.symbol}`,
+              detail: topUrgent.headline,
+              targetPrice: topUrgent.currentPrice,
+              side: topUrgent.holdingContext?.side === 'SHORT' ? 'BUY' : 'SELL',
+            });
+          } else if (topUrgent.kind === 'PROFIT_PROTECT') {
+            setLiveAlertToast({
+              id: `radar-profit-${topUrgent.id}-${Date.now()}`,
+              kind: 'PROFIT_PROTECT',
+              symbol: topUrgent.symbol,
+              title: `浮盈锁利提醒 · ${topUrgent.symbol}`,
+              detail: topUrgent.headline,
+              targetPrice: topUrgent.currentPrice,
+              side: topUrgent.holdingContext?.side === 'SHORT' ? 'BUY' : 'SELL',
+            });
+          } else if (topUrgent.inStrikeZone) {
+            setLiveAlertToast({
+              id: `radar-strike-${topUrgent.id}-${Date.now()}`,
+              kind: 'STRIKE_ZONE',
+              symbol: topUrgent.symbol,
+              title: `🔥 临近击球区 · ${topUrgent.symbol}`,
+              detail: `${topUrgent.headline}${
+                topUrgent.strikeDistancePct !== undefined
+                  ? `（距目标入场仅 ${topUrgent.strikeDistancePct.toFixed(2)}%）`
+                  : ''
+              }`,
+              targetPrice: topUrgent.tradeSetup?.entryPrice ?? topUrgent.addPlan?.tiers[0]?.price,
+              side: topUrgent.tradeSetup?.direction ?? 'BUY',
+            });
+          }
           if (radarSoundEnabled) {
             playRadarChime();
           }
@@ -1257,9 +1368,13 @@ export function MarketTerminalView({
       setRadarScanning(false);
     }
   }, [
+    activeSymbol,
+    deploymentStore,
     effectiveRadarSymbols,
+    macroBlackoutActive,
     radarTimeframe,
     radarHoldings,
+    sentimentEvents,
     strategyConfig,
     radarThresholds,
     radarSoundEnabled,
@@ -1343,6 +1458,9 @@ export function MarketTerminalView({
         side: prefill.side,
         requestedFuturesAction: prefill.futuresAction,
         entryPrice: prefill.limitPrice,
+        stopLossPrice: prefill.stopLossPrice,
+        riskBudgetPct: prefill.riskBudgetPct ?? globalRiskBudgetPct,
+        accountEquityUsd: effectiveAccountEquityUsd,
         leverage: requestedLev,
         lotSize: targetLotSize,
         qtyPrecision: targetMeta.qtyPrecision,
@@ -1384,11 +1502,17 @@ export function MarketTerminalView({
       if (prefill.pinLevel) {
         setPinnedPriceLevel(prefill.pinLevel);
       }
+      const riskSizingNote = plan.riskBasedSizing?.enabled
+        ? `以损定仓 ${plan.riskBasedSizing.riskBudgetPct}% 权益（最大亏 -$${plan.riskBasedSizing.estimatedMaxLossUsd.toFixed(2)}）`
+        : undefined;
+      const prefillNotes = [
+        riskSizingNote,
+        plan.autoRoutedNote,
+        prefill.reason,
+      ].filter(Boolean);
       setRadarPrefill({
         ...prefill,
-        reason: plan.autoRoutedNote
-          ? `${plan.autoRoutedNote} · ${prefill.reason}`
-          : prefill.reason,
+        reason: prefillNotes.join(' · '),
       });
       setRightDockTab('order');
       setFeedback(null);
@@ -1396,6 +1520,7 @@ export function MarketTerminalView({
     [
       activeSymbol,
       activeTimeframe,
+      effectiveAccountEquityUsd,
       effectiveVenueId,
       effectiveMarketType,
       executionMode,
@@ -1409,7 +1534,66 @@ export function MarketTerminalView({
     ]
   );
 
-  // Real-time crossing evaluation for user Price Alerts (🔔)
+  // Order Guardian: monitor OPEN limit orders for macro blackout / invalidation / TTL expiry
+  const orderGuardianAlerts = useMemo(() => {
+    const priceBySymbol: Record<string, number> = {};
+    for (const [sym, t] of Object.entries(tickers)) {
+      if (t && Number.isFinite(t.price) && t.price > 0) {
+        priceBySymbol[sym] = t.price;
+      }
+    }
+    if (Number.isFinite(currentPrice) && currentPrice > 0) {
+      priceBySymbol[activeSymbol] = currentPrice;
+    }
+    return evaluateOrderGuardianAlerts({
+      openOrders: orders,
+      priceBySymbol,
+      radarSignals: radarResult?.signals ?? [],
+      macroBlackoutActive,
+      macroEventLabel: macroBlackoutActive ? 'CPI/FOMC 高波事件窗口' : null,
+    });
+  }, [orders, tickers, activeSymbol, currentPrice, radarResult, macroBlackoutActive]);
+
+  const handleCancelOrderById = useCallback(
+    (orderId: string) => {
+      const target = orders.find((o) => o.id === orderId);
+      if (!target) return;
+      void onCancelOrder(target).then((res) => {
+        setFeedback({ ok: res.ok, text: res.message });
+      });
+    },
+    [orders, onCancelOrder]
+  );
+
+  // Notify immediately when a new high-priority Order Guardian cancel alert fires
+  useEffect(() => {
+    const topGuardian = orderGuardianAlerts[0];
+    if (!topGuardian) return;
+    if (topGuardian.id === lastGuardianAlertIdRef.current) return;
+    lastGuardianAlertIdRef.current = topGuardian.id;
+    setLiveAlertToast({
+      id: `guardian-${topGuardian.id}-${Date.now()}`,
+      kind: 'ORDER_GUARDIAN',
+      symbol: topGuardian.symbol,
+      title: topGuardian.title,
+      detail: topGuardian.detail,
+      cancelOrderId: topGuardian.orderId,
+    });
+    if (radarSoundEnabled) {
+      playRadarChime();
+    }
+  }, [orderGuardianAlerts, radarSoundEnabled]);
+
+  // Denoised top badge count: excludes closed-market review cards, includes active price alerts + live radar + guardian alerts
+  const denoisedRadarBadgeCount = useMemo(
+    () =>
+      priceAlerts.filter((a) => a.status === 'ACTIVE').length +
+      countActiveRadarBadgeSignals(radarResult?.signals ?? []) +
+      orderGuardianAlerts.length,
+    [priceAlerts, radarResult, orderGuardianAlerts]
+  );
+
+  // Real-time crossing evaluation for user Price Alerts (🔔) + reversal confirmation context
   useEffect(() => {
     const liveMap: Record<string, number> = {};
     for (const [sym, t] of Object.entries(tickers)) {
@@ -1421,11 +1605,21 @@ export function MarketTerminalView({
       liveMap[activeSymbol] = currentPrice;
     }
 
+    const latestBar = candles.length > 0 ? candles[candles.length - 1] : null;
+    const confirmContextBySymbol = {
+      [activeSymbol]: {
+        latestCandle: latestBar,
+        orderbookImbalanceRatio: derivativesSnapshot?.orderbookImbalanceRatio ?? null,
+      },
+    };
+
     setPriceAlerts((prev) => {
       const { nextAlerts, newlyTriggered } = evaluatePriceAlerts(
         prev,
         liveMap,
-        prevPricesRef.current
+        prevPricesRef.current,
+        Math.floor(Date.now() / 1000),
+        confirmContextBySymbol
       );
       if (newlyTriggered.length > 0) {
         const hit = newlyTriggered[0];
@@ -1441,7 +1635,7 @@ export function MarketTerminalView({
               minimumFractionDigits: hitMeta.precision,
               maximumFractionDigits: hitMeta.precision,
             }
-          )}${hit.label ? ` (${hit.label})` : ''}`,
+          )}${hit.confirmReason ? ` · ${hit.confirmReason}` : ''}${hit.label ? ` (${hit.label})` : ''}`,
           targetPrice: hit.targetPrice,
           side: hit.condition === 'BELOW' ? 'BUY' : 'SELL',
         });
@@ -1453,7 +1647,7 @@ export function MarketTerminalView({
     });
 
     prevPricesRef.current = liveMap;
-  }, [tickers, activeSymbol, currentPrice, radarSoundEnabled]);
+  }, [tickers, activeSymbol, currentPrice, candles, derivativesSnapshot, radarSoundEnabled]);
 
   const handleAddPriceAlert = useCallback(
     (input: {
@@ -1462,6 +1656,7 @@ export function MarketTerminalView({
       condition?: 'ABOVE' | 'BELOW';
       label?: string;
       source?: 'MANUAL' | 'CHART_CTX' | 'RADAR_PLAN';
+      requireReversalConfirm?: boolean;
     }) => {
       const symLivePx =
         input.symbol === activeSymbol
@@ -1474,6 +1669,7 @@ export function MarketTerminalView({
         condition: input.condition,
         label: input.label,
         source: input.source,
+        requireReversalConfirm: input.requireReversalConfirm,
       });
       setPriceAlerts((prev) => [next, ...prev].slice(0, 60));
       if (input.source === 'CHART_CTX') {
@@ -2391,7 +2587,7 @@ export function MarketTerminalView({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-1 divide-y divide-[var(--qd-border)] overflow-y-auto flex-1 bg-[var(--qd-surface-alt)]">
+            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-1 gap-0.5 p-1.5 overflow-y-auto flex-1 bg-[var(--qd-surface)]">
               {filteredSymbols.length === 0 && watchlistRemoteHits.length === 0 ? (
                 <div className="col-span-full py-8 px-4 text-center text-xs text-[var(--qd-text-muted)]">
                   {searchingWatchlistRemote ? `正在全网检索「${watchlistQuery}」...` : '未匹配到标的'}
@@ -2404,49 +2600,56 @@ export function MarketTerminalView({
                     const isFav = favorites.includes(sym.symbol);
                     const pos = positions.find((p) => p.symbol === sym.symbol);
                     const change = t?.change24hPct ?? 0;
-                    const venueShort = sym.defaultVenue.toUpperCase();
+                    const sessionClosed = isEquitySessionClosed(sym.symbol).closed;
 
                     return (
                       <div
                         key={sym.symbol}
-                        className={`flex items-center justify-between gap-1 pr-2 transition-colors duration-150 ${
+                        className={`flex items-center justify-between gap-1 pr-1.5 rounded-xl transition-colors duration-150 ${
                           isSelected
                             ? 'bg-[var(--qd-accent-soft)] text-[var(--qd-text)]'
                             : 'hover:bg-[var(--qd-surface-hover)]/75 text-[var(--qd-text-secondary)]'
-                        }`}
+                        } ${sessionClosed && !isSelected ? 'opacity-65' : ''}`}
                       >
                         <button
                           type="button"
                           onClick={() => handleSelectSymbolWithDefaultQty(sym.symbol)}
-                          className="flex-1 text-left pl-3.5 pr-1.5 py-2.5 flex items-center justify-between gap-2 min-w-0 cursor-pointer"
+                          className="flex-1 text-left pl-2.5 pr-1 py-2.5 flex items-center justify-between gap-2 min-w-0 cursor-pointer"
                         >
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
-                              <span className="text-[12.5px] font-semibold font-mono text-[var(--qd-text)] truncate">
+                              <span className="text-[13px] font-semibold text-[var(--qd-text)] truncate">
                                 {sym.symbol}
                               </span>
                               {pos && (
-                                <span className="text-[10px] text-[var(--qd-accent-text)] font-medium">
+                                <span className="text-[10px] text-[var(--qd-accent-text)] font-medium shrink-0">
                                   持仓
+                                </span>
+                              )}
+                              {sessionClosed && (
+                                <span className="text-[10px] text-[var(--qd-text-muted)] shrink-0">
+                                  休市
                                 </span>
                               )}
                             </div>
                             <div className="text-[11px] text-[var(--qd-text-muted)] truncate mt-0.5">
-                              {sym.name} · {venueShort}
+                              {sym.name}
                             </div>
                           </div>
-                          <div className="text-right font-mono tabular-nums shrink-0">
-                            <div className="text-[12.5px] font-medium text-[var(--qd-text)]">
+                          <div className="text-right tabular-nums shrink-0 flex flex-col items-end gap-0.5">
+                            <div className="text-[13px] font-semibold text-[var(--qd-text)]">
                               {fmtPrice(t?.price ?? sym.basePrice, sym.precision)}
                             </div>
-                            <div
-                              className={`text-[11px] ${
-                                change >= 0 ? 'text-[var(--qd-up)]' : 'text-[var(--qd-down)]'
+                            <span
+                              className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold leading-none ${
+                                change >= 0
+                                  ? 'bg-[var(--qd-up-soft)] text-[var(--qd-up)]'
+                                  : 'bg-[var(--qd-down-soft)] text-[var(--qd-down)]'
                               }`}
                             >
                               {change >= 0 ? '+' : ''}
                               {change.toFixed(2)}%
-                            </div>
+                            </span>
                           </div>
                         </button>
                         <button
@@ -2456,7 +2659,7 @@ export function MarketTerminalView({
                           className={`p-1 rounded-md transition-colors shrink-0 cursor-pointer ${
                             isFav
                               ? 'text-[var(--qd-warn)] hover:bg-[var(--qd-warn-soft)]'
-                              : 'text-[var(--qd-text-muted)]/50 hover:text-[var(--qd-text)]'
+                              : 'text-[var(--qd-text-muted)]/40 hover:text-[var(--qd-text)]'
                           }`}
                         >
                           <Star className={`h-3 w-3 ${isFav ? 'fill-current' : ''}`} />
@@ -2892,7 +3095,7 @@ export function MarketTerminalView({
             >
               <Radar className="h-3.5 w-3.5" />
               <span>
-                盯盘 · 🔔 {activeAlertsCount + (radarResult?.signals.length ?? 0)}
+                盯盘 · 🔔 {denoisedRadarBadgeCount}
               </span>
             </motion.button>
             <motion.button
@@ -2936,7 +3139,9 @@ export function MarketTerminalView({
             selectedEventId={selectedEventId}
             aiPinnedLevel={pinnedPriceLevel}
             radarPlanProjection={
-              projectedPlan && projectedPlan.symbol === activeSymbol ? projectedPlan : null
+              effectiveProjectedPlan && effectiveProjectedPlan.symbol === activeSymbol
+                ? effectiveProjectedPlan
+                : null
             }
             onClearRadarPlanProjection={() => setProjectedPlan(null)}
             priceAlerts={priceAlerts}
@@ -3406,13 +3611,13 @@ export function MarketTerminalView({
                       <table className="w-full text-xs text-left">
                         <thead className="text-neutral-500 border-b border-[#181B23] bg-[#0B0D11]">
                           <tr>
-                            <th className="py-2.5 px-5 font-medium">现货 / 股票持仓</th>
-                            <th className="py-2.5 px-3 font-medium text-right">持有数量</th>
-                            <th className="py-2.5 px-3 font-medium text-right">持仓成本价 (USD)</th>
-                            <th className="py-2.5 px-3 font-medium text-right">最新市价 (USD)</th>
-                            <th className="py-2.5 px-3 font-medium text-right">实时估值 (USD)</th>
-                            <th className="py-2.5 px-3 font-medium text-right">浮动盈亏</th>
-                            <th className="py-2.5 px-5 font-medium text-right">操作</th>
+                            <th className="py-2.5 px-4 font-medium whitespace-nowrap">现货 / 股票持仓</th>
+                            <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">持有数量</th>
+                            <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">持仓成本价 (USD)</th>
+                            <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">最新市价 (USD)</th>
+                            <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">实时估值 (USD)</th>
+                            <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">浮动盈亏</th>
+                            <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">操作</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#161922] font-mono tabular-nums">
@@ -4495,7 +4700,7 @@ export function MarketTerminalView({
               >
                 <Radar className="h-3.5 w-3.5 text-[var(--qd-up)]" />
                 <span className="text-[9.5px] font-mono tabular-nums">
-                  {activeAlertsCount + (radarResult?.signals.length ?? 0)}
+                  {denoisedRadarBadgeCount}
                 </span>
               </motion.button>
             </div>
@@ -4554,7 +4759,7 @@ export function MarketTerminalView({
                   {rightDockTab === 'radar' && <SlidingTabPill layoutId="right-dock-mode-pill" />}
                   <Radar className="relative z-10 h-3.5 w-3.5 text-[var(--qd-up)] shrink-0" />
                   <span className="relative z-10">
-                    盯盘 · 🔔 {activeAlertsCount + (radarResult?.signals.length ?? 0)}
+                    盯盘 · 🔔 {denoisedRadarBadgeCount}
                   </span>
                 </button>
               </div>
@@ -4589,6 +4794,7 @@ export function MarketTerminalView({
                     currentPrice={currentPrice}
                     precision={meta.precision}
                     currency={meta.currency}
+                    effectiveEquityUsd={effectiveAccountEquityUsd}
                     tickers={tickers}
                     scanResult={radarResult}
                     scanning={radarScanning}
@@ -4598,10 +4804,14 @@ export function MarketTerminalView({
                     soundEnabled={radarSoundEnabled}
                     monitoredSymbols={effectiveRadarSymbols}
                     availableSymbols={radarAvailableSymbols}
-                    projectedPlan={projectedPlan}
+                    projectedPlan={effectiveProjectedPlan}
                     radarPlanLayerEnabled={activeIndicators.includes('radar_plan')}
                     priceAlerts={priceAlerts}
+                    orderGuardianAlerts={orderGuardianAlerts}
                     studyAlertCount={studyAlerts.length}
+                    deploymentStore={deploymentStore}
+                    onOpenStrategyDrawer={() => setStrategyDrawerOpen(true)}
+                    onJumpToBacktestPreset={onOpenBacktestWithPreset}
                     onToggleAutoScan={() => setRadarAutoEnabled((v) => !v)}
                     onToggleSyncChartTimeframe={() => setRadarSyncChartTf((v) => !v)}
                     onChangeScanTimeframe={(tf) => {
@@ -4620,6 +4830,7 @@ export function MarketTerminalView({
                     onDeletePriceAlert={handleDeletePriceAlert}
                     onRearmPriceAlert={handleRearmPriceAlert}
                     onAlertToOrder={handleAlertToOrder}
+                    onCancelOrderById={handleCancelOrderById}
                     onJumpToSymbol={handleSelectSymbolWithDefaultQty}
                     onTriggerStudyReminder={handleTriggerStudyReminder}
                   />
@@ -5369,24 +5580,86 @@ export function MarketTerminalView({
                       {!tpSlValidation.valid ? (
                         <span>{tpSlValidation.error}</span>
                       ) : (
-                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-                          <div className="flex items-center gap-2">
-                            {tpSlValidation.estimatedProfitUsd !== null && (
-                              <span className="text-[var(--qd-up)]">
-                                预计盈 +${tpSlValidation.estimatedProfitUsd.toFixed(2)}
-                              </span>
-                            )}
-                            {tpSlValidation.estimatedLossUsd !== null && (
-                              <span className="text-[var(--qd-down)]">
-                                预计亏 -${tpSlValidation.estimatedLossUsd.toFixed(2)}
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                            <div className="flex items-center gap-2">
+                              {tpSlValidation.estimatedProfitUsd !== null && (
+                                <span className="text-[var(--qd-up)]">
+                                  预计盈 +${tpSlValidation.estimatedProfitUsd.toFixed(2)}
+                                </span>
+                              )}
+                              {tpSlValidation.estimatedLossUsd !== null && (
+                                <span
+                                  data-testid="tpsl-max-loss-equity"
+                                  className="text-[var(--qd-down)] font-medium"
+                                >
+                                  预计触发止损最大亏损：-${tpSlValidation.estimatedLossUsd.toFixed(2)}
+                                  {effectiveAccountEquityUsd > 0
+                                    ? ` (${((tpSlValidation.estimatedLossUsd / effectiveAccountEquityUsd) * 100).toFixed(2)}% 权益)`
+                                    : ''}
+                                </span>
+                              )}
+                            </div>
+                            {tpSlValidation.riskRewardRatio !== null && (
+                              <span className="text-[var(--qd-accent-text)] font-semibold">
+                                盈亏比 1 : {tpSlValidation.riskRewardRatio}
                               </span>
                             )}
                           </div>
-                          {tpSlValidation.riskRewardRatio !== null && (
-                            <span className="text-[var(--qd-accent-text)] font-semibold">
-                              盈亏比 1 : {tpSlValidation.riskRewardRatio}
-                            </span>
-                          )}
+                          {parsedStopLoss !== undefined &&
+                            Number.isFinite(parsedStopLoss) &&
+                            parsedStopLoss > 0 &&
+                            effectiveAccountEquityUsd > 0 && (
+                              <div className="flex items-center justify-between pt-0.5">
+                                <span className="text-[10px] font-sans text-[var(--qd-text-muted)]">
+                                  与回测统一风控标准
+                                </span>
+                                <button
+                                  type="button"
+                                  data-testid="tpsl-risk-size-btn"
+                                  onClick={() => {
+                                    const sizedPlan = computeExecutableOrderPlan({
+                                      wallet: walletBalancesContext,
+                                      requestedMarketType: effectiveMarketType,
+                                      currentMarketType: effectiveMarketType,
+                                      supportsFutures: supportsFuturesTicket,
+                                      side: effectiveTicketSide,
+                                      requestedFuturesAction:
+                                        effectiveMarketType === 'FUTURES'
+                                          ? futuresAction
+                                          : undefined,
+                                      entryPrice: effectivePrice,
+                                      stopLossPrice: parsedStopLoss,
+                                      riskBudgetPct: globalRiskBudgetPct,
+                                      accountEquityUsd: effectiveAccountEquityUsd,
+                                      leverage:
+                                        effectiveMarketType === 'FUTURES' ? futuresLeverage : 1,
+                                      lotSize:
+                                        effectiveMarketType === 'FUTURES' &&
+                                        meta.assetClass === 'CRYPTO' &&
+                                        (activeSymbol.startsWith('BTC') ||
+                                          activeSymbol.startsWith('ETH'))
+                                          ? Math.max(meta.lotSize, 0.001)
+                                          : meta.lotSize,
+                                      qtyPrecision: meta.qtyPrecision,
+                                      contractMultiplier: meta.contractMultiplier,
+                                      allocationPct: 0.25,
+                                      maxOrderNotionalUsd: riskConfig.maxOrderNotionalUsdt,
+                                      minNotionalUsd: getExchangeMinNotionalUsd(
+                                        activeSymbol,
+                                        effectiveMarketType
+                                      ),
+                                    });
+                                    if (sizedPlan.quantity > 0) {
+                                      setQuantityInput(String(sizedPlan.quantity));
+                                    }
+                                  }}
+                                  className="text-[10px] font-sans text-[var(--qd-accent-text)] hover:underline cursor-pointer"
+                                >
+                                  按 {globalRiskBudgetPct}% 权益以损定仓 →
+                                </button>
+                              </div>
+                            )}
                         </div>
                       )}
                     </div>
@@ -5817,6 +6090,16 @@ export function MarketTerminalView({
         )}
       </aside>
 
+      <RadarStrategyConfigDrawer
+        open={strategyDrawerOpen}
+        onClose={() => setStrategyDrawerOpen(false)}
+        activeSymbol={activeSymbol}
+        scanTimeframe={radarTimeframe}
+        deploymentStore={deploymentStore}
+        onChangeDeploymentStore={handleChangeDeploymentStore}
+        onOpenBacktestLab={(presetId) => onOpenBacktestWithPreset?.(presetId)}
+      />
+
       {immersiveMode && (
         <ImmersiveChartOverlay
           activeSymbol={activeSymbol}
@@ -5944,14 +6227,14 @@ export function MarketTerminalView({
             exit={{ opacity: 0, x: 18, scale: 0.97 }}
             transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
             className={`qd-glass-popover fixed z-50 top-15 right-4 w-80 rounded-2xl p-3.5 text-xs space-y-2 ${
-              liveAlertToast.kind === 'RADAR_RISK'
+              liveAlertToast.kind === 'RADAR_RISK' || liveAlertToast.kind === 'ORDER_GUARDIAN'
                 ? 'border-[var(--qd-down)]/50'
                 : 'border-[var(--qd-warn)]/50'
             }`}
           >
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-1.5 font-semibold text-[var(--qd-text)]">
-                {liveAlertToast.kind === 'RADAR_RISK' ? (
+                {liveAlertToast.kind === 'RADAR_RISK' || liveAlertToast.kind === 'ORDER_GUARDIAN' ? (
                   <Radar className="h-3.5 w-3.5 text-[var(--qd-down)] shrink-0" />
                 ) : (
                   <Bell className="h-3.5 w-3.5 text-[var(--qd-warn)] shrink-0" />
@@ -5982,6 +6265,18 @@ export function MarketTerminalView({
               >
                 看图
               </button>
+              {liveAlertToast.cancelOrderId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleCancelOrderById(liveAlertToast.cancelOrderId!);
+                    setLiveAlertToast(null);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[var(--qd-down)] hover:opacity-90 text-[11px] font-medium text-white transition-opacity cursor-pointer"
+                >
+                  一键撤单
+                </button>
+              )}
               {liveAlertToast.targetPrice && (
                 <button
                   type="button"
@@ -5994,7 +6289,14 @@ export function MarketTerminalView({
                       side: liveAlertToast.side ?? 'BUY',
                       orderType: 'LIMIT',
                       limitPrice: liveAlertToast.targetPrice!,
-                      badge: liveAlertToast.kind === 'RADAR_RISK' ? '风控减仓' : '触价提醒带入',
+                      badge:
+                        liveAlertToast.kind === 'RADAR_RISK'
+                          ? '风控减仓'
+                          : liveAlertToast.kind === 'PROFIT_PROTECT'
+                            ? '浮盈锁利'
+                            : liveAlertToast.kind === 'STRIKE_ZONE'
+                              ? '击球区挂单'
+                              : '触价提醒带入',
                       reason: liveAlertToast.detail,
                     });
                     setLiveAlertToast(null);

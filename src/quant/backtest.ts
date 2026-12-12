@@ -744,6 +744,12 @@ export function runMaTrendBacktest(
           const prevKeltnerLower = (prevFast ?? currFast) - 1.5 * safeAtr;
           const isInitialSlowWarmup = prevSlow === null && currSlow !== null;
 
+          const slow5Ago = i >= 5 ? slowMa[i - 5] : null;
+          const trendSpreadBullOk =
+            currFast > currSlow * 1.004 && (slow5Ago === null || currSlow > slow5Ago);
+          const trendSpreadBearOk =
+            currFast < currSlow * 0.996 && (slow5Ago === null || currSlow < slow5Ago);
+
           const freshKeltnerBreakLong =
             bar.close > bar.open &&
             bar.close > keltnerUpper &&
@@ -751,9 +757,10 @@ export function runMaTrendBacktest(
           const breakoutLong =
             bar.close > currFast &&
             currFast > currSlow &&
+            (slow5Ago === null || currSlow >= slow5Ago || goldenCross) &&
             (freshKeltnerBreakLong || (bar.close > bar.open && ictEval.hasBullishStructureEvent));
           const shallowPullbackLong =
-            currFast > currSlow &&
+            trendSpreadBullOk &&
             bar.low <= currFast * 1.003 &&
             bar.close > currFast &&
             bar.close > bar.open;
@@ -767,11 +774,12 @@ export function runMaTrendBacktest(
             !panicBottomShortLocked &&
             bar.close < currFast &&
             currFast < currSlow &&
+            (slow5Ago === null || currSlow <= slow5Ago || deathCross) &&
             (freshKeltnerBreakShort || (bar.close < bar.open && ictEval.hasBearishStructureEvent));
           const shallowPullbackShort =
             config.allowShort &&
             !panicBottomShortLocked &&
-            currFast < currSlow &&
+            trendSpreadBearOk &&
             bar.high >= currFast * 0.997 &&
             bar.close < currFast &&
             bar.close < bar.open;

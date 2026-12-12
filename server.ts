@@ -17,6 +17,10 @@ import {
   isTradableRadarSymbol,
 } from './src/quant/radarEngine.ts';
 import {
+  normalizeDeploymentStore,
+  resolveDeployedStrategyForScan,
+} from './src/quant/strategies/deploymentStore.ts';
+import {
   cancelUnifiedOrder,
   evaluateExecutionStatus,
   executeUnifiedOrder,
@@ -889,6 +893,7 @@ async function startServer() {
                 : null;
             return {
               symbol: sym,
+              side: h?.side === 'SHORT' ? 'SHORT' : 'LONG',
               quantity: Number.isFinite(qty) && qty > 0 ? qty : 0,
               avgCostPrice: avg !== null && Number.isFinite(avg) && avg > 0 ? avg : null,
               marketValueUsd: Number.isFinite(Number(h?.marketValueUsd))
@@ -904,6 +909,16 @@ async function startServer() {
               h.quantity > 0
           )
       : [];
+
+    const macroBlackoutActive = Boolean(body.macroBlackoutActive);
+    const macroEventLabel =
+      typeof body.macroEventLabel === 'string' && body.macroEventLabel.trim().length > 0
+        ? body.macroEventLabel.trim().slice(0, 80)
+        : null;
+    const rawSentimentBySymbol =
+      body.sentimentBySymbol && typeof body.sentimentBySymbol === 'object'
+        ? (body.sentimentBySymbol as Record<string, Record<string, unknown>>)
+        : {};
 
     const rawCfg = (body.strategyConfig ?? {}) as Record<string, unknown>;
     const fastPeriod = Math.max(2, Math.min(50, Math.floor(Number(rawCfg.fastPeriod) || 9)));
@@ -974,6 +989,12 @@ async function startServer() {
       return rawCandles;
     };
 
+    const deploymentStore =
+      body.deploymentStore && typeof body.deploymentStore === 'object'
+        ? normalizeDeploymentStore(body.deploymentStore)
+        : null;
+    const overlayFlags = deploymentStore?.globalOverlays ?? (body.overlayFlags && typeof body.overlayFlags === 'object' ? body.overlayFlags : undefined);
+
     const items = targetSymbols
       .map((sym, idx) => {
         const r = klineResults[idx];
@@ -992,6 +1013,20 @@ async function startServer() {
           derivRes && derivRes.status === 'fulfilled' && derivRes.value?.supported
             ? derivRes.value
             : null;
+        const symSentiment = rawSentimentBySymbol[sym];
+        const saCompositeScore =
+          symSentiment && Number.isFinite(Number(symSentiment.saCompositeScore))
+            ? Number(symSentiment.saCompositeScore)
+            : null;
+        const latestAnchoredEvent =
+          symSentiment?.latestAnchoredEvent && typeof symSentiment.latestAnchoredEvent === 'object'
+            ? (symSentiment.latestAnchoredEvent as NonNullable<
+                Parameters<typeof buildPortfolioRadarScan>[0]['items'][number]['latestAnchoredEvent']
+              >)
+            : null;
+        const resolved = deploymentStore
+          ? resolveDeployedStrategyForScan(deploymentStore, sym, timeframe)
+          : null;
         return {
           symbol: sym,
           candles: syncedCandles,
@@ -1000,6 +1035,18 @@ async function startServer() {
           livePrice: liveTicker?.price ?? r.value.quote?.price,
           change24hPct: liveTicker?.change24hPct ?? r.value.quote?.change24hPct,
           derivatives,
+          saCompositeScore,
+          latestAnchoredEvent,
+          macroBlackoutActive,
+          macroEventLabel,
+          strategyConfig: resolved?.config,
+          strategyProfile: resolved
+            ? {
+                id: resolved.preset.id,
+                name: resolved.preset.name,
+                slot: resolved.slot,
+              }
+            : undefined,
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -1008,6 +1055,9 @@ async function startServer() {
       timeframe,
       items,
       holdings,
+      macroBlackoutActive,
+      macroEventLabel,
+      overlayFlags,
       strategyConfig: {
         strategyMode,
         fastPeriod,

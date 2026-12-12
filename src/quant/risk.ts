@@ -1,4 +1,4 @@
-import type { OrderRequest, PositionRecord, RiskCheckResult, RiskConfig } from './types.ts';
+import type { OrderRecord, OrderRequest, PositionRecord, RiskCheckResult, RiskConfig } from './types.ts';
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
   maxPositionPct: 30,
@@ -18,12 +18,21 @@ export function validateOrderRisk(params: {
   order: OrderRequest;
   accountEquityUsdt: number;
   positions: PositionRecord[];
+  /** Pending OPEN limit orders on the account (counted toward same-symbol exposure to prevent double-fill cap bypass) */
+  openOrders?: OrderRecord[];
   dailyPnlPct: number;
   riskConfig: RiskConfig;
   circuitBreakerTripped: boolean;
 }): RiskCheckResult {
-  const { order, accountEquityUsdt, positions, dailyPnlPct, riskConfig, circuitBreakerTripped } =
-    params;
+  const {
+    order,
+    accountEquityUsdt,
+    positions,
+    openOrders = [],
+    dailyPnlPct,
+    riskConfig,
+    circuitBreakerTripped,
+  } = params;
 
   if (order.source === 'KILL_SWITCH') {
     return {
@@ -138,15 +147,41 @@ export function validateOrderRisk(params: {
   }
 
   const existingNotional = existingPos ? existingPos.quantity * order.price : 0;
-  const projectedSymbolNotional = existingNotional + orderNotional;
+  const pendingOpenOrdersNotional = openOrders.reduce((sum, o) => {
+    if (o.status !== 'OPEN' || o.symbol !== order.symbol) return sum;
+    const oIsFutures = o.marketType === 'FUTURES';
+    const oAction = oIsFutures
+      ? o.futuresAction ?? (o.side === 'BUY' ? 'OPEN_LONG' : 'OPEN_SHORT')
+      : undefined;
+    const oIsReducing = oIsFutures
+      ? oAction === 'CLOSE_LONG' || oAction === 'CLOSE_SHORT' || Boolean(o.reduceOnly)
+      : o.side === 'SELL';
+    if (oIsReducing) return sum;
+    const oTargetSide: 'LONG' | 'SHORT' = oIsFutures
+      ? oAction === 'OPEN_SHORT'
+        ? 'SHORT'
+        : 'LONG'
+      : 'LONG';
+    if (isFutures && oTargetSide !== targetPositionSide) return sum;
+    const oNotional =
+      Number.isFinite(o.notionalUsdt) && o.notionalUsdt > 0
+        ? o.notionalUsdt
+        : Math.max(0, o.quantity * o.price);
+    return sum + oNotional;
+  }, 0);
+  const projectedSymbolNotional = existingNotional + pendingOpenOrdersNotional + orderNotional;
   const projectedExposurePct =
     accountEquityUsdt > 0 ? (projectedSymbolNotional / accountEquityUsdt) * 100 : 100;
 
   if (projectedExposurePct > riskConfig.maxPositionPct) {
+    const pendingSuffix =
+      pendingOpenOrdersNotional > 0
+        ? `（含未成交挂单 $${pendingOpenOrdersNotional.toFixed(0)}）`
+        : '';
     return {
       approved: false,
       code: 'MAX_POSITION_PCT_EXCEEDED',
-      reason: `${order.symbol} 下单后仓位占比将达 ${projectedExposurePct.toFixed(1)}%，超出单标的仓位上限 ${riskConfig.maxPositionPct.toFixed(1)}%。`,
+      reason: `${order.symbol} 下单后仓位占比将达 ${projectedExposurePct.toFixed(1)}%${pendingSuffix}，超出单标的仓位上限 ${riskConfig.maxPositionPct.toFixed(1)}%。`,
       projectedExposurePct,
     };
   }

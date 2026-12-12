@@ -16,7 +16,7 @@ import {
   type ThemeId,
 } from './themes';
 
-const STORAGE_KEY = 'quantdesk_theme_v1';
+const STORAGE_KEY = 'quantdesk_theme_v2';
 
 interface ThemeContextValue {
   themeId: ThemeId;

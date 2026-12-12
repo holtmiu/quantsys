@@ -228,4 +228,133 @@ test('SWING_VOL_TREND does not self-kill on same-bar explosive bull candle and I
   );
 });
 
+test('SWING_VOL_TREND never re-enters on the same bearish crash bar that triggered Chandelier TRAILING_STOP', () => {
+  // Build a strong uptrend to 90k so EMA20 ~ 78k, KeltnerUpper ~ 82.5k, ChandelierStop ~ 84k,
+  // then drop a single big bearish crash bar closing at 83k (still > KeltnerUpper, low <= 84k).
+  const candles: Candle[] = [];
+  const startSec = 1_700_000_000;
+  let price = 60000;
+  for (let i = 0; i < 85; i++) {
+    const open = price;
+    let close = price;
+    let high = price + 250;
+    let low = price - 250;
+    if (i < 25) {
+      close = 60000 + Math.sin(i * 0.4) * 300;
+      high = Math.max(open, close) + 220;
+      low = Math.min(open, close) - 220;
+    } else if (i < 75) {
+      // Sustained parabolic climb 60k -> 90k
+      close = open + 600;
+      high = close + 300;
+      low = open - 180;
+    } else if (i === 75) {
+      // Massive bearish crash bar that triggers Chandelier stop while STILL closing above Keltner upper!
+      close = open - 4200;
+      high = open + 100;
+      low = close - 500;
+    } else {
+      // Continued waterfall collapse after crash bar
+      close = open - 1200;
+      high = open + 150;
+      low = close - 300;
+    }
+    candles.push({
+      time: startSec + i * 86400,
+      open,
+      high,
+      low,
+      close,
+      volume: 2000,
+    });
+    price = close;
+  }
+
+  const res = runMaTrendBacktest(candles, SWING_VOL_TREND_PRESET, 365);
+  const chandelierExits = res.trades.filter((t) => t.exitReason === 'TRAILING_STOP');
+  assert.ok(chandelierExits.length >= 1, 'Expected at least one Chandelier TRAILING_STOP exit');
+
+  for (const exitTrade of chandelierExits) {
+    const reEnteredSameBar = res.trades.some(
+      (t) => t.entryTime === exitTrade.exitTime && t.side === exitTrade.side
+    );
+    assert.equal(
+      reEnteredSameBar,
+      false,
+      `SWING_VOL_TREND must NEVER re-enter on the same bar (${exitTrade.exitTime}) that exited via TRAILING_STOP`
+    );
+  }
+});
+
+test('TP1_PARTIAL + breakeven/TP2 final close counts strictly as 1 trade (1 win) in metrics and direction stats', async () => {
+  const { aggregateTradesByPosition } = await import('./backtest.ts');
+
+  // Unit verification of positionId aggregation: 1 winning split position (TP1 + BE) + 1 losing stop-out = 2 trades, 50% WR
+  const sampleLegs = [
+    {
+      id: 'T-1',
+      positionId: 'P-1',
+      side: 'LONG' as const,
+      entryTime: 1000,
+      exitTime: 2000,
+      entryPrice: 100,
+      exitPrice: 105,
+      quantity: 5,
+      pnlUsdt: 24,
+      pnlPct: 4.8,
+      commissionUsdt: 1,
+      exitReason: 'TP1_PARTIAL' as const,
+      barsHeld: 4,
+    },
+    {
+      id: 'T-2',
+      positionId: 'P-1',
+      side: 'LONG' as const,
+      entryTime: 1000,
+      exitTime: 3000,
+      entryPrice: 100,
+      exitPrice: 100.1,
+      quantity: 5,
+      pnlUsdt: 0.4,
+      pnlPct: 0.08,
+      commissionUsdt: 0.5,
+      exitReason: 'TRAILING_STOP' as const,
+      barsHeld: 8,
+    },
+    {
+      id: 'T-3',
+      positionId: 'P-2',
+      side: 'LONG' as const,
+      entryTime: 4000,
+      exitTime: 5000,
+      entryPrice: 100,
+      exitPrice: 98,
+      quantity: 10,
+      pnlUsdt: -21,
+      pnlPct: -2.1,
+      commissionUsdt: 1,
+      exitReason: 'STOP_LOSS' as const,
+      barsHeld: 3,
+    },
+  ];
+  const agg = aggregateTradesByPosition(sampleLegs);
+  assert.equal(agg.length, 2, 'Two partial legs of P-1 + one loss P-2 must aggregate to strictly 2 positions');
+  assert.equal(agg.filter((p) => p.pnlUsdt > 0).length, 1, 'P-1 must count as strictly 1 win, not 2 wins');
+
+  // End-to-end check on INTRADAY_ICT_SNIPER when partial TP1 exits occur
+  const candles = buildIntradaySweepAndRallyCandles(150);
+  const res = runMaTrendBacktest(candles, INTRADAY_ICT_SNIPER_PRESET, 35040);
+  const uniquePositionIds = new Set(res.trades.map((t) => t.positionId ?? t.id));
+  assert.equal(
+    res.metrics.totalTrades,
+    uniquePositionIds.size,
+    'metrics.totalTrades must equal unique opened positions, never double-counting TP1_PARTIAL legs'
+  );
+  assert.equal(
+    (res.metrics.longStats?.trades ?? 0) + (res.metrics.shortStats?.trades ?? 0),
+    res.metrics.totalTrades
+  );
+});
+
+
 

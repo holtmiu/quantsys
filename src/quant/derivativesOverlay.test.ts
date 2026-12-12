@@ -288,5 +288,65 @@ test('computeOrderbookDepth1Pct sums strictly within ±1% of mid price and flags
   assert.equal(depth.orderbookImbalanceRatio, 1.98);
 });
 
+test('truncated 5m Saturday window does not false-negative fridayDropPct and upgrades to higherTimeframeCandles when provided', async () => {
+  const { evaluateMarketSessionAndCmeAnchor } = await import('./derivativesOverlay.ts');
+  const fri21Utc = Date.UTC(2026, 2, 6, 21, 0, 0) / 1000;
+  const sat10Utc = fri21Utc + 13 * 3600;
+
+  // Truncated 5m chart starting only at Friday 19:20 UTC (after the -4.8% Friday dump already finished!)
+  const short5mCandles: Candle[] = [];
+  const start5m = fri21Utc - 100 * 60; // Fri 19:20 UTC
+  for (let idx = 0; idx < 180; idx++) {
+    const t = start5m + idx * 300;
+    const close = t <= fri21Utc ? 47650 - idx * 2.5 : 47600 + (idx - 20) * 5;
+    const open = idx === 0 ? 47650 : short5mCandles[idx - 1].close;
+    short5mCandles.push({
+      time: t,
+      open,
+      high: Math.max(open, close) + 15,
+      low: Math.min(open, close) - 15,
+      close,
+      volume: 50,
+    });
+  }
+
+  // Without HTF candles, truncated 5m chart must NOT fabricate a bogus -0.1% Friday drop
+  const withoutHtf = evaluateMarketSessionAndCmeAnchor({
+    candles: short5mCandles,
+    nowSec: sat10Utc,
+    currentPrice: 48400,
+    isCrypto: true,
+  });
+  assert.equal(withoutHtf.fridayDropPct, null, 'Truncated Friday 19:20 UTC window must yield null fridayDropPct instead of bogus -0.1%');
+
+  // With wider 1h higherTimeframeCandles spanning Thu 21:00 UTC -> Sat 10:00 UTC (-4.8% Friday drop)
+  const htf1hCandles: Candle[] = [];
+  const start1h = fri21Utc - 24 * 3600;
+  for (let h = 0; h <= 37; h++) {
+    const close = h <= 24 ? 50000 - (h / 24) * 2400 : 47600 + ((h - 24) / 13) * 800;
+    const open = h === 0 ? 50000 : htf1hCandles[h - 1].close;
+    htf1hCandles.push({
+      time: start1h + h * 3600,
+      open,
+      high: Math.max(open, close) + 40,
+      low: Math.min(open, close) - 40,
+      close,
+      volume: 200,
+    });
+  }
+
+  const withHtf = evaluateMarketSessionAndCmeAnchor({
+    candles: short5mCandles,
+    higherTimeframeCandles: htf1hCandles,
+    nowSec: sat10Utc,
+    currentPrice: 48400,
+    isCrypto: true,
+  });
+  assert.equal(withHtf.cmeReferencePrice, 47600);
+  assert.equal(withHtf.fridayDumpDetected, true, 'Passing wider HTF candles must accurately detect Friday dump');
+  assert.ok((withHtf.fridayDropPct ?? 0) <= -4.5);
+});
+
+
 
 

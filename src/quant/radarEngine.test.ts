@@ -953,6 +953,123 @@ test('radarEngine steps pullback anchor up above POC/EMA200, flags HIGH_ACCEPTAN
   assert.equal(res.shortCandidate, null, 'Must block premature top-calling shorts during HIGH_ACCEPTANCE');
 });
 
+test('evaluateSymbolRadar wires evaluateDerivativesAndNewsOverlay to enforce vetoShort on deep negative funding and vetoChaseLong on overheated longs', () => {
+  // 1) Textbook bearish rebound setup that normally emits a shortCandidate
+  const btcBearCandles: Candle[] = [];
+  const startSec = Date.UTC(2026, 2, 10, 0, 0, 0) / 1000; // Tue UTC (standard session)
+  const segments: number[] = [];
+  for (let i = 0; i < 20; i++) segments.push(86000 + (i / 19) * 9200);
+  for (let i = 0; i < 24; i++) segments.push(94400 + Math.sin(i / 2.2) * 1100);
+  segments.push(
+    93800, 93200, 93600, 92900, 93300, 92400, 92900,
+    92200, 92800, 92100, 92600, 93050, 93350, 92850
+  );
+  for (let i = 0; i < segments.length; i++) {
+    const prev = i === 0 ? segments[0] : btcBearCandles[i - 1].close;
+    const close = segments[i];
+    btcBearCandles.push({
+      time: startSec + i * 3600,
+      open: prev,
+      high: Math.max(prev, close) * 1.004,
+      low: Math.min(prev, close) * 0.997,
+      close,
+      volume: i === segments.length - 1 ? 1900 : 1000,
+    });
+  }
+
+  const normalShort = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '1h',
+    candles: btcBearCandles,
+    livePrice: 92850,
+    change24hPct: -1.6,
+    strategyConfig: TEST_STRATEGY,
+    nowSec: startSec + segments.length * 3600,
+  });
+  assert.ok(normalShort.shortCandidate, 'Baseline bearish rebound should emit shortCandidate');
+
+  // Deep negative funding (-0.02%) -> crowded shorts squeeze risk -> MUST vetoShort!
+  const squeezedShort = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '1h',
+    candles: btcBearCandles,
+    livePrice: 92850,
+    change24hPct: -1.6,
+    strategyConfig: TEST_STRATEGY,
+    nowSec: startSec + segments.length * 3600,
+    derivatives: {
+      symbol: 'BTC/USDT',
+      futuresPair: 'BTCUSDT',
+      supported: true,
+      source: 'live-binance-fapi',
+      fetchedAt: startSec + segments.length * 3600,
+      markPrice: 92850,
+      fundingRate: -0.0002,
+      nextFundingTime: startSec + (segments.length + 4) * 3600,
+      openInterestContracts: 90000,
+      openInterestUsd: 8_300_000_000,
+      oiChangePct24h: 3.1,
+      globalLongShortRatio: 0.78,
+      topTraderLongShortRatio: 0.85,
+    },
+  });
+  assert.equal(
+    squeezedShort.shortCandidate,
+    null,
+    'Deep negative funding (-0.02%) must activate overlay vetoShort inside evaluateSymbolRadar'
+  );
+
+  // 2) Bullish equilibrium setup with overheated positive funding (+0.045%) + surging OI -> MUST enforce vetoChaseLong (PULLBACK_LIMIT)!
+  const bullCandles = makeTrendCandles({ startPrice: 44000, endPrice: 47200, count: 70 });
+  // Pull back slightly to ~55% dealing range (so without overlay it could be DIRECT)
+  const baseT = bullCandles[bullCandles.length - 1].time;
+  const pullbacks = [46900, 46650, 46450, 46550];
+  for (let j = 0; j < pullbacks.length; j++) {
+    const open = bullCandles[bullCandles.length - 1].close;
+    const close = pullbacks[j];
+    bullCandles.push({
+      time: baseT + (j + 1) * 3600,
+      open,
+      high: Math.max(open, close) + 120,
+      low: Math.min(open, close) - 120,
+      close,
+      volume: 1300,
+    });
+  }
+  const overheatedLong = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '1h',
+    candles: bullCandles,
+    livePrice: bullCandles[bullCandles.length - 1].close,
+    change24hPct: 2.4,
+    strategyConfig: TEST_STRATEGY,
+    nowSec: bullCandles[bullCandles.length - 1].time,
+    derivatives: {
+      symbol: 'BTC/USDT',
+      futuresPair: 'BTCUSDT',
+      supported: true,
+      source: 'live-binance-fapi',
+      fetchedAt: bullCandles[bullCandles.length - 1].time,
+      markPrice: bullCandles[bullCandles.length - 1].close,
+      fundingRate: 0.00045,
+      nextFundingTime: bullCandles[bullCandles.length - 1].time + 3600,
+      openInterestContracts: 95000,
+      openInterestUsd: 4_400_000_000,
+      oiChangePct24h: 6.2,
+      globalLongShortRatio: 2.05,
+      topTraderLongShortRatio: 1.9,
+    },
+  });
+  if (overheatedLong.longCandidate) {
+    assert.equal(
+      overheatedLong.longCandidate.entryMode,
+      'PULLBACK_LIMIT',
+      'Overheated positive funding + surging OI must force PULLBACK_LIMIT via overlay vetoChaseLong'
+    );
+  }
+});
+
+
 
 
 

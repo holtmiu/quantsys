@@ -129,6 +129,8 @@ export interface IctFvgZone {
   mitigated: boolean;
   mitigatedIndex: number | null;
   firstTouchedIndex?: number | null;
+  hasDeparted?: boolean;
+  consumedIndex?: number | null;
 }
 
 export interface IctOrderBlock {
@@ -142,6 +144,8 @@ export interface IctOrderBlock {
   mitigated: boolean;
   mitigatedIndex: number | null;
   firstTouchedIndex?: number | null;
+  hasDeparted?: boolean;
+  consumedIndex?: number | null;
   triggerType: 'BOS' | 'CHOCH' | 'FVG';
 }
 
@@ -219,6 +223,8 @@ export interface ChartAiMessage {
 
 export interface BacktestTrade {
   id: string;
+  /** Shared identifier linking partial TP1 exits and final closes of the same opened position */
+  positionId?: string;
   side: 'LONG' | 'SHORT';
   entryTime: number;
   exitTime: number;

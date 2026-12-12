@@ -95,11 +95,19 @@ export function analyzeIctPriceAction(
   const orderBlocks: IctOrderBlock[] = [];
   const liquiditySweeps: IctLiquiditySweep[] = [];
   const obBarSet = new Set<string>();
+  const atrSeries = calculateATR(candles, 14);
+
+  const getSafeAtrAt = (idx: number): number => {
+    const val = atrSeries[idx];
+    if (val !== null && val !== undefined && Number.isFinite(val) && val > 0) return val;
+    return Math.max(candles[idx].close * 0.008, 1e-8);
+  };
 
   const recordOrderBlock = (
     breakIdx: number,
     direction: IctDirection,
-    triggerType: 'BOS' | 'CHOCH' | 'FVG'
+    triggerType: 'BOS' | 'CHOCH' | 'FVG',
+    createdAtIdx: number
   ) => {
     // Walk back up to 8 bars to find the last opposite-colored candle before displacement
     const searchStart = Math.max(0, breakIdx - 1);
@@ -111,6 +119,22 @@ export function analyzeIctPriceAction(
       const key = `${direction}:${k}`;
       if (obBarSet.has(key)) return;
       obBarSet.add(key);
+
+      // Check whether displacement bars between (k+1..createdAtIdx) have already departed the OB edge
+      let departedAlready = false;
+      for (let m = k + 1; m <= createdAtIdx; m++) {
+        const mc = candles[m];
+        const mAtr = getSafeAtrAt(m);
+        if (
+          direction === 'BULLISH'
+            ? mc.low > c.high || mc.close > c.high + 0.35 * mAtr
+            : mc.high < c.low || mc.close < c.low - 0.35 * mAtr
+        ) {
+          departedAlready = true;
+          break;
+        }
+      }
+
       orderBlocks.push({
         id: `OB-${direction[0]}-${k}`,
         direction,
@@ -122,6 +146,8 @@ export function analyzeIctPriceAction(
         mitigated: false,
         mitigatedIndex: null,
         firstTouchedIndex: null,
+        hasDeparted: departedAlready,
+        consumedIndex: null,
         triggerType,
       });
       return;
@@ -130,6 +156,7 @@ export function analyzeIctPriceAction(
 
   for (let i = 0; i < candles.length; i++) {
     const bar = candles[i];
+    const safeAtr = getSafeAtrAt(i);
 
     // Activate any swing points confirmed on this bar
     const confirmed = swingsConfirmedAt.get(i);
@@ -140,17 +167,51 @@ export function analyzeIctPriceAction(
       }
     }
 
-    // Update mitigation & first-touch consumption status of previously formed FVGs & Order Blocks
+    // Update departure, first-touch, bounce-consumption, and mitigation status of previously formed FVGs & Order Blocks
     for (const fvg of fvgs) {
       if (fvg.mitigated || i <= fvg.startIndex) continue;
-      if (fvg.firstTouchedIndex === null || fvg.firstTouchedIndex === undefined) {
+
+      if (!fvg.hasDeparted) {
+        // Price must depart the newly created FVG before a pullback counts as a valid retest
+        // (prevents an i+1 micro-wick below fvg.top from prematurely burning a fresh FVG)
         if (
-          (fvg.direction === 'BULLISH' && bar.low <= fvg.top && bar.high >= fvg.bottom) ||
-          (fvg.direction === 'BEARISH' && bar.high >= fvg.bottom && bar.low <= fvg.top)
+          fvg.direction === 'BULLISH'
+            ? bar.low > fvg.top || bar.close > fvg.top + 0.35 * safeAtr
+            : bar.high < fvg.bottom || bar.close < fvg.bottom - 0.35 * safeAtr
         ) {
-          fvg.firstTouchedIndex = i;
+          fvg.hasDeparted = true;
+        }
+      } else if (fvg.consumedIndex === null || fvg.consumedIndex === undefined) {
+        const touching =
+          fvg.direction === 'BULLISH'
+            ? bar.low <= fvg.top && bar.high >= fvg.bottom
+            : bar.high >= fvg.bottom && bar.low <= fvg.top;
+
+        if (touching) {
+          if (fvg.firstTouchedIndex === null || fvg.firstTouchedIndex === undefined) {
+            fvg.firstTouchedIndex = i;
+          }
+          // Only mark consumed once the pullback prints a confirming reversal bar inside/off the zone
+          // (so multi-bar 2-3 candle pullbacks aren't blocked before the reversal bar closes)
+          const confirmedReversal =
+            fvg.direction === 'BULLISH'
+              ? bar.close > bar.open && bar.close >= fvg.bottom
+              : bar.close < bar.open && bar.close <= fvg.top;
+          if (confirmedReversal) {
+            fvg.consumedIndex = i;
+          }
+        } else if (fvg.firstTouchedIndex !== null && fvg.firstTouchedIndex !== undefined) {
+          // Or mark consumed once price bounces away from the touched zone edge by >= 0.4 * ATR
+          const bouncedAway =
+            fvg.direction === 'BULLISH'
+              ? bar.close >= fvg.top + 0.4 * safeAtr || bar.low >= fvg.top + 0.4 * safeAtr
+              : bar.close <= fvg.bottom - 0.4 * safeAtr || bar.high <= fvg.bottom - 0.4 * safeAtr;
+          if (bouncedAway) {
+            fvg.consumedIndex = i;
+          }
         }
       }
+
       if (fvg.direction === 'BULLISH' && bar.low <= fvg.bottom) {
         fvg.mitigated = true;
         fvg.mitigatedIndex = i;
@@ -162,14 +223,43 @@ export function analyzeIctPriceAction(
 
     for (const ob of orderBlocks) {
       if (ob.mitigated || i <= ob.index + 1) continue;
-      if (ob.firstTouchedIndex === null || ob.firstTouchedIndex === undefined) {
+
+      if (!ob.hasDeparted) {
         if (
-          (ob.direction === 'BULLISH' && bar.low <= ob.high && bar.high >= ob.low) ||
-          (ob.direction === 'BEARISH' && bar.high >= ob.low && bar.low <= ob.high)
+          ob.direction === 'BULLISH'
+            ? bar.low > ob.high || bar.close > ob.high + 0.35 * safeAtr
+            : bar.high < ob.low || bar.close < ob.low - 0.35 * safeAtr
         ) {
-          ob.firstTouchedIndex = i;
+          ob.hasDeparted = true;
+        }
+      } else if (ob.consumedIndex === null || ob.consumedIndex === undefined) {
+        const touching =
+          ob.direction === 'BULLISH'
+            ? bar.low <= ob.high && bar.high >= ob.low
+            : bar.high >= ob.low && bar.low <= ob.high;
+
+        if (touching) {
+          if (ob.firstTouchedIndex === null || ob.firstTouchedIndex === undefined) {
+            ob.firstTouchedIndex = i;
+          }
+          const confirmedReversal =
+            ob.direction === 'BULLISH'
+              ? bar.close > bar.open && bar.close >= ob.low
+              : bar.close < bar.open && bar.close <= ob.high;
+          if (confirmedReversal) {
+            ob.consumedIndex = i;
+          }
+        } else if (ob.firstTouchedIndex !== null && ob.firstTouchedIndex !== undefined) {
+          const bouncedAway =
+            ob.direction === 'BULLISH'
+              ? bar.close >= ob.high + 0.4 * safeAtr || bar.low >= ob.high + 0.4 * safeAtr
+              : bar.close <= ob.low - 0.4 * safeAtr || bar.high <= ob.low - 0.4 * safeAtr;
+          if (bouncedAway) {
+            ob.consumedIndex = i;
+          }
         }
       }
+
       // Consider an OB invalidated/mitigated once a candle closes cleanly through it
       if (ob.direction === 'BULLISH' && bar.close < ob.low) {
         ob.mitigated = true;
@@ -202,9 +292,11 @@ export function analyzeIctPriceAction(
             mitigated: false,
             mitigatedIndex: null,
             firstTouchedIndex: null,
+            hasDeparted: false,
+            consumedIndex: null,
           });
           if (sizePct >= minFvgPct * 2.2) {
-            recordOrderBlock(i - 1, 'BULLISH', 'FVG');
+            recordOrderBlock(i - 1, 'BULLISH', 'FVG', i);
           }
         }
       }
@@ -225,9 +317,11 @@ export function analyzeIctPriceAction(
             mitigated: false,
             mitigatedIndex: null,
             firstTouchedIndex: null,
+            hasDeparted: false,
+            consumedIndex: null,
           });
           if (sizePct >= minFvgPct * 2.2) {
-            recordOrderBlock(i - 1, 'BEARISH', 'FVG');
+            recordOrderBlock(i - 1, 'BEARISH', 'FVG', i);
           }
         }
       }
@@ -248,7 +342,7 @@ export function analyzeIctPriceAction(
           brokenLevel: lastSwingHigh.price,
           price: bar.close,
         });
-        recordOrderBlock(i, 'BULLISH', type);
+        recordOrderBlock(i, 'BULLISH', type, i);
       } else if (
         bar.high > lastSwingHigh.price &&
         bar.close <= lastSwingHigh.price &&
@@ -281,7 +375,7 @@ export function analyzeIctPriceAction(
           brokenLevel: lastSwingLow.price,
           price: bar.close,
         });
-        recordOrderBlock(i, 'BEARISH', type);
+        recordOrderBlock(i, 'BEARISH', type, i);
       } else if (
         bar.low < lastSwingLow.price &&
         bar.close >= lastSwingLow.price &&
@@ -599,13 +693,32 @@ export function evaluateCausalIctBarTriggers(
       if (index - fvg.startIndex > 45) break;
       const mitigatedBefore = fvg.mitigatedIndex !== null && fvg.mitigatedIndex < index;
       if (mitigatedBefore) continue;
-      if (
-        options.freshZoneOnly &&
-        fvg.firstTouchedIndex !== null &&
-        fvg.firstTouchedIndex !== undefined &&
-        fvg.firstTouchedIndex < index - 1
-      ) {
-        continue;
+      if (options.freshZoneOnly) {
+        const hasCausalConsumptionState =
+          fvg.hasDeparted !== undefined || fvg.consumedIndex !== undefined;
+        if (hasCausalConsumptionState) {
+          if (
+            fvg.consumedIndex !== null &&
+            fvg.consumedIndex !== undefined &&
+            fvg.consumedIndex < index
+          ) {
+            continue;
+          }
+          // Require price to have departed before the retest touch on or before `index`
+          if (
+            fvg.firstTouchedIndex === null ||
+            fvg.firstTouchedIndex === undefined ||
+            fvg.firstTouchedIndex > index
+          ) {
+            continue;
+          }
+        } else if (
+          fvg.firstTouchedIndex !== null &&
+          fvg.firstTouchedIndex !== undefined &&
+          fvg.firstTouchedIndex < index - 1
+        ) {
+          continue;
+        }
       }
 
       if (
@@ -640,13 +753,31 @@ export function evaluateCausalIctBarTriggers(
       if (index - ob.index > 55) break;
       const mitigatedBefore = ob.mitigatedIndex !== null && ob.mitigatedIndex < index;
       if (mitigatedBefore) continue;
-      if (
-        options.freshZoneOnly &&
-        ob.firstTouchedIndex !== null &&
-        ob.firstTouchedIndex !== undefined &&
-        ob.firstTouchedIndex < index - 1
-      ) {
-        continue;
+      if (options.freshZoneOnly) {
+        const hasCausalConsumptionState =
+          ob.hasDeparted !== undefined || ob.consumedIndex !== undefined;
+        if (hasCausalConsumptionState) {
+          if (
+            ob.consumedIndex !== null &&
+            ob.consumedIndex !== undefined &&
+            ob.consumedIndex < index
+          ) {
+            continue;
+          }
+          if (
+            ob.firstTouchedIndex === null ||
+            ob.firstTouchedIndex === undefined ||
+            ob.firstTouchedIndex > index
+          ) {
+            continue;
+          }
+        } else if (
+          ob.firstTouchedIndex !== null &&
+          ob.firstTouchedIndex !== undefined &&
+          ob.firstTouchedIndex < index - 1
+        ) {
+          continue;
+        }
       }
 
       if (

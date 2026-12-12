@@ -1,4 +1,4 @@
-import { evaluateMarketSessionAndCmeAnchor } from './derivativesOverlay.ts';
+import { evaluateDerivativesAndNewsOverlay } from './derivativesOverlay.ts';
 import { analyzeIctPriceAction } from './ict.ts';
 import {
   calculateATR,
@@ -602,30 +602,31 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       }
     : undefined;
 
-  // Session & CME weekend calendar context (zero external cost, pure UTC timestamps)
-  const sessionCtx = evaluateMarketSessionAndCmeAnchor({
-    candles,
-    nowSec: explicitNowSec,
+  // Unified Derivatives + Session + CME + Slow Short-Covering Grind + ±1% Orderbook Overlay
+  const overlayVerdict = evaluateDerivativesAndNewsOverlay({
+    timeframe,
     currentPrice,
+    atr: atrNow,
+    dealingPct: ict.dealingRange?.currentPricePct ?? null,
+    volumeSpikeRatio,
+    derivatives,
+    candles,
+    higherTimeframeCandles,
+    nowSec: explicitNowSec,
     isCrypto: meta.assetClass === 'CRYPTO',
   });
+  const fridayDumpWarn = overlayVerdict.signals.some((s) => s.includes('周末低流动性预警'));
   const sessionTag: string | null =
-    sessionCtx.sessionRegime === 'US_ETF_ACTIVE'
+    overlayVerdict.sessionRegime === 'US_ETF_ACTIVE'
       ? '美股/ETF 活跃时段 (趋势权重×1.15)'
-      : sessionCtx.sessionRegime === 'WEEKEND_VACUUM'
-        ? sessionCtx.fridayDumpDetected
+      : overlayVerdict.sessionRegime === 'WEEKEND_VACUUM'
+        ? fridayDumpWarn || overlayVerdict.shortCoveringGrind
           ? '周末真空期 · 慢逼空预警'
           : '周末低流动性时段'
-        : null;
-
-  // ±1% Binance Orderbook Depth Imbalance tag (when derivatives snapshot is supplied)
-  const obRatio = derivatives?.orderbookImbalanceRatio ?? null;
-  const orderbookTag: string | null =
-    obRatio !== null && Number.isFinite(obRatio) && obRatio >= 1.35
-      ? `盘口上方卖压极薄 (Bid/Ask ${obRatio.toFixed(2)}x) · 少量买盘即可推高`
-      : obRatio !== null && Number.isFinite(obRatio) && obRatio <= 0.72
-        ? `盘口下方买盘偏薄 (Bid/Ask ${obRatio.toFixed(2)}x) · 谨防砸盘插针`
-        : null;
+        : overlayVerdict.shortCoveringGrind
+          ? '空头回补慢逼空中 · 禁摸顶做空'
+          : null;
+  const orderbookTag: string | null = overlayVerdict.orderbookTag ?? null;
 
   const isHighAcceptance = ict.acceptanceState === 'HIGH_ACCEPTANCE';
   const isHighRejection = ict.acceptanceState === 'HIGH_REJECTION';
@@ -990,15 +991,18 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     shortScore += 8;
     shortReasons.push(ict.acceptanceNote);
   }
-  if (sessionCtx.fridayDumpDetected) {
-    shortScore -= 15;
-    shortReasons.push(
-      `⚠ 周末低流动性预警：周五美盘大跌 (${sessionCtx.fridayDropPct?.toFixed(1)}%) 后进入 ETF 休市期，易出现缩量慢逼空修复 (-15分)`
-    );
+  if (overlayVerdict.shortScoreDelta !== 0) {
+    shortScore += overlayVerdict.shortScoreDelta;
   }
-  if (obRatio !== null && obRatio >= 1.35 && orderbookTag) {
-    shortScore -= 6;
-    shortReasons.push(`⚠ ${orderbookTag}`);
+  for (const sig of overlayVerdict.signals) {
+    if (
+      sig.includes('轧空') ||
+      sig.includes('慢逼空') ||
+      sig.includes('周末低流动性预警') ||
+      sig.includes('卖压极薄')
+    ) {
+      shortReasons.push(`⚠ ${sig}`);
+    }
   }
 
   let longScore = 20;
@@ -1061,12 +1065,23 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     longScore += 4;
     longReasons.push(vpvrContext.vacuumNote);
   }
-  if (obRatio !== null && obRatio >= 1.35 && orderbookTag) {
-    longReasons.push(orderbookTag);
+  if (overlayVerdict.longScoreDelta !== 0) {
+    longScore += overlayVerdict.longScoreDelta;
+  }
+  for (const sig of overlayVerdict.signals) {
+    if (
+      sig.includes('轧空') ||
+      sig.includes('慢逼空') ||
+      sig.includes('多头过热') ||
+      sig.includes('卖压极薄') ||
+      sig.includes('买盘偏薄')
+    ) {
+      longReasons.push(sig);
+    }
   }
 
   // US Stock / ETF Active Session (Mon-Fri 13:30-21:00 UTC): institutional flow strengthens dominant trend weight ×1.15
-  if (sessionCtx.sessionRegime === 'US_ETF_ACTIVE') {
+  if (overlayVerdict.sessionRegime === 'US_ETF_ACTIVE') {
     if (longScore > shortScore && longScore > 40) {
       longScore = Math.round(20 + (longScore - 20) * 1.15);
       longReasons.push('美股/ETF 活跃时段 (13:30–21:00 UTC)：机构真实资金放量，趋势信号权重 ×1.15');
@@ -1082,6 +1097,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     !strongBullTrend &&
     !chaseShortFloorTrap &&
     !isHighAcceptance &&
+    !overlayVerdict.vetoShort &&
     shortScore >= 64 &&
     shortScore >= longScore + 10
   ) {
@@ -1325,7 +1341,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       stretchedAboveFastMa ||
       maDeviationPct >= (isIntradayFast ? 0.8 : 2.2) ||
       chaseLongTopTrap ||
-      overboughtRsi;
+      overboughtRsi ||
+      overlayVerdict.vetoChaseLong;
 
     // Helper: Build ranked structural pullback limit candidates strictly below current price
     // Stepping Anchor: When price holds >= 4 bars above VPVR POC & EMA200, elevate proximal

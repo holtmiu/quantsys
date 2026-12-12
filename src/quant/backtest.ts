@@ -108,8 +108,43 @@ function computeRollingMeanNullable(series: (number | null)[], period: number): 
   return out;
 }
 
-function computeDirectionStats(trades: BacktestTrade[], side: 'LONG' | 'SHORT'): DirectionPerfStats {
-  const filtered = trades.filter((t) => t.side === side);
+interface AggregatedPositionTrade {
+  positionId: string;
+  side: 'LONG' | 'SHORT';
+  pnlUsdt: number;
+  barsHeld: number;
+}
+
+/**
+ * Aggregates partial execution legs (e.g. TP1_PARTIAL + breakeven/TP2 final close)
+ * into strictly 1 position record per opened position so split exits never double-count
+ * wins or inflate winRatePct / totalTrades.
+ */
+export function aggregateTradesByPosition(trades: BacktestTrade[]): AggregatedPositionTrade[] {
+  const byPos = new Map<string, AggregatedPositionTrade>();
+  for (const t of trades) {
+    const key = t.positionId ?? t.id;
+    const existing = byPos.get(key);
+    if (existing) {
+      existing.pnlUsdt += t.pnlUsdt;
+      existing.barsHeld = Math.max(existing.barsHeld, t.barsHeld);
+    } else {
+      byPos.set(key, {
+        positionId: key,
+        side: t.side,
+        pnlUsdt: t.pnlUsdt,
+        barsHeld: t.barsHeld,
+      });
+    }
+  }
+  return Array.from(byPos.values());
+}
+
+function computeDirectionStats(
+  positions: AggregatedPositionTrade[],
+  side: 'LONG' | 'SHORT'
+): DirectionPerfStats {
+  const filtered = positions.filter((t) => t.side === side);
   const wins = filtered.filter((t) => t.pnlUsdt > 0);
   const losses = filtered.filter((t) => t.pnlUsdt <= 0);
   const grossProfit = wins.reduce((s, t) => s + t.pnlUsdt, 0);
@@ -179,6 +214,7 @@ export function runMaTrendBacktest(
   let totalCommission = 0;
 
   interface ActivePos {
+    positionId: string;
     side: 'LONG' | 'SHORT';
     entryIndex: number;
     entryTime: number;
@@ -198,6 +234,9 @@ export function runMaTrendBacktest(
   }
 
   const posBox: { current: ActivePos | null } = { current: null };
+  let posSeq = 0;
+  let lastExitBarIndex = -999;
+  let lastStopOrTrailingExitBarIndex = -999;
   const trades: BacktestTrade[] = [];
   const markers: SignalMarker[] = [];
   const equityCurve: EquityPoint[] = [];
@@ -245,6 +284,7 @@ export function runMaTrendBacktest(
 
     trades.push({
       id: `T-${trades.length + 1}`,
+      positionId: position.positionId,
       side: position.side,
       entryTime: position.entryTime,
       exitTime: bar.time,
@@ -310,6 +350,7 @@ export function runMaTrendBacktest(
 
     trades.push({
       id: `T-${trades.length + 1}`,
+      positionId: position.positionId,
       side: position.side,
       entryTime: position.entryTime,
       exitTime: bar.time,
@@ -356,6 +397,10 @@ export function runMaTrendBacktest(
       });
     }
 
+    lastExitBarIndex = idx;
+    if (exitReason === 'STOP_LOSS' || exitReason === 'TRAILING_STOP') {
+      lastStopOrTrailingExitBarIndex = idx;
+    }
     posBox.current = null;
   };
 
@@ -429,7 +474,9 @@ export function runMaTrendBacktest(
 
     cash -= allocCash;
     totalCommission += entryFee;
+    posSeq += 1;
     posBox.current = {
+      positionId: `P-${posSeq}`,
       side,
       entryIndex: idx,
       entryTime: bar.time,
@@ -680,26 +727,47 @@ export function runMaTrendBacktest(
           }
         }
 
-        if (!posBox.current && hasMa && currFast !== null && currSlow !== null && volExpansionOk) {
+        // Guard against same-bar re-entry after Chandelier/Stop exit (and enforce 2-bar cooldown after stop/chandelier exit)
+        const exitedThisBar = lastExitBarIndex === i;
+        const stopCooldownClear = i - lastStopOrTrailingExitBarIndex >= 2;
+        const hasCurrentMa = currFast !== null && currSlow !== null;
+        if (
+          !posBox.current &&
+          !exitedThisBar &&
+          stopCooldownClear &&
+          hasCurrentMa &&
+          volExpansionOk
+        ) {
           const keltnerUpper = currFast + 1.5 * safeAtr;
           const keltnerLower = currFast - 1.5 * safeAtr;
+          const prevKeltnerUpper = (prevFast ?? currFast) + 1.5 * safeAtr;
+          const prevKeltnerLower = (prevFast ?? currFast) - 1.5 * safeAtr;
+          const isInitialSlowWarmup = prevSlow === null && currSlow !== null;
 
+          const freshKeltnerBreakLong =
+            bar.close > bar.open &&
+            bar.close > keltnerUpper &&
+            (candles[i - 1].close <= prevKeltnerUpper || goldenCross || isInitialSlowWarmup);
           const breakoutLong =
             bar.close > currFast &&
             currFast > currSlow &&
-            (bar.close > keltnerUpper || ictEval.hasBullishStructureEvent);
+            (freshKeltnerBreakLong || (bar.close > bar.open && ictEval.hasBullishStructureEvent));
           const shallowPullbackLong =
             currFast > currSlow &&
             bar.low <= currFast * 1.003 &&
             bar.close > currFast &&
             bar.close > bar.open;
 
+          const freshKeltnerBreakShort =
+            bar.close < bar.open &&
+            bar.close < keltnerLower &&
+            (candles[i - 1].close >= prevKeltnerLower || deathCross || isInitialSlowWarmup);
           const breakoutShort =
             config.allowShort &&
             !panicBottomShortLocked &&
             bar.close < currFast &&
             currFast < currSlow &&
-            (bar.close < keltnerLower || ictEval.hasBearishStructureEvent);
+            (freshKeltnerBreakShort || (bar.close < bar.open && ictEval.hasBearishStructureEvent));
           const shallowPullbackShort =
             config.allowShort &&
             !panicBottomShortLocked &&
@@ -765,7 +833,8 @@ export function runMaTrendBacktest(
           closePosition(i, bar.close, 'ICT_REVERSAL', 'CHoCH平空');
         }
 
-        if (!posBox.current && atrVolatilityOk) {
+        const exitedThisBar = lastExitBarIndex === i;
+        if (!posBox.current && !exitedThisBar && atrVolatilityOk) {
           // Higher-Timeframe EMA200 Regime Lock (prevents left-side counter-trend knife catching)
           const htfFilterActive = config.htfTrendFilterEnabled ?? true;
           const currHtf = htfEma200[i];
@@ -1050,20 +1119,23 @@ export function runMaTrendBacktest(
     }
   }
 
-  const winningTrades = trades.filter((t) => t.pnlUsdt > 0);
-  const losingTrades = trades.filter((t) => t.pnlUsdt <= 0);
+  // Aggregate partial exits (e.g. TP1_PARTIAL + breakeven/TP2 close) by positionId so
+  // 1 opened position strictly counts as 1 trade in winRatePct, totalTrades, and direction stats.
+  const positionTrades = aggregateTradesByPosition(trades);
+  const winningTrades = positionTrades.filter((t) => t.pnlUsdt > 0);
+  const losingTrades = positionTrades.filter((t) => t.pnlUsdt <= 0);
   const grossProfit = winningTrades.reduce((a, t) => a + t.pnlUsdt, 0);
   const grossLoss = Math.abs(losingTrades.reduce((a, t) => a + t.pnlUsdt, 0));
   const profitFactor =
     grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 9.99 : 0;
-  const winRatePct = trades.length > 0 ? (winningTrades.length / trades.length) * 100 : 0;
+  const winRatePct = positionTrades.length > 0 ? (winningTrades.length / positionTrades.length) * 100 : 0;
   const avgHoldBars =
-    trades.length > 0
-      ? trades.reduce((a, t) => a + t.barsHeld, 0) / trades.length
+    positionTrades.length > 0
+      ? positionTrades.reduce((a, t) => a + t.barsHeld, 0) / positionTrades.length
       : 0;
 
-  const longStats = computeDirectionStats(trades, 'LONG');
-  const shortStats = computeDirectionStats(trades, 'SHORT');
+  const longStats = computeDirectionStats(positionTrades, 'LONG');
+  const shortStats = computeDirectionStats(positionTrades, 'SHORT');
 
   const metrics: BacktestMetrics = {
     totalReturnPct,
@@ -1073,7 +1145,7 @@ export function runMaTrendBacktest(
     sharpeRatio,
     winRatePct,
     profitFactor,
-    totalTrades: trades.length,
+    totalTrades: positionTrades.length,
     winningTrades: winningTrades.length,
     losingTrades: losingTrades.length,
     avgHoldBars,
@@ -1142,13 +1214,37 @@ export function detectLatestMaSignal(
     const atrSeries = calculateATR(candles, config.atrPeriod);
     const atr = atrSeries[n] ?? candles[n].close * 0.015;
     const bar = candles[n];
-    if (bar.close > cf && cf > cs && (bar.close > cf + 1.5 * atr || ictEval.hasBullishStructureEvent)) {
+    const prevBar = candles[n - 1];
+    const keltnerUpper = cf + 1.5 * atr;
+    const prevKeltnerUpper = pf + 1.5 * atr;
+    const keltnerLower = cf - 1.5 * atr;
+    const prevKeltnerLower = pf - 1.5 * atr;
+    const goldenCross = pf <= ps && cf > cs;
+    const deathCross = pf >= ps && cf < cs;
+    const freshKeltnerBreakLong =
+      bar.close > bar.open &&
+      bar.close > keltnerUpper &&
+      (prevBar.close <= prevKeltnerUpper || goldenCross);
+    const freshKeltnerBreakShort =
+      bar.close < bar.open &&
+      bar.close < keltnerLower &&
+      (prevBar.close >= prevKeltnerLower || deathCross);
+
+    if (
+      bar.close > cf &&
+      cf > cs &&
+      (freshKeltnerBreakLong || (bar.close > bar.open && ictEval.hasBullishStructureEvent))
+    ) {
       return { signal: 'BUY', fastVal: cf, slowVal: cs, reason: '长周期波动率突破多' };
     }
     if (cf > cs && bar.low <= cf * 1.003 && bar.close > cf && bar.close > bar.open) {
       return { signal: 'BUY', fastVal: cf, slowVal: cs, reason: '长周期均线浅回踩多' };
     }
-    if (bar.close < cf && cf < cs && (bar.close < cf - 1.5 * atr || ictEval.hasBearishStructureEvent)) {
+    if (
+      bar.close < cf &&
+      cf < cs &&
+      (freshKeltnerBreakShort || (bar.close < bar.open && ictEval.hasBearishStructureEvent))
+    ) {
       return { signal: 'SELL', fastVal: cf, slowVal: cs, reason: '长周期波动率跌破空' };
     }
     return { signal: 'HOLD', fastVal: cf, slowVal: cs };

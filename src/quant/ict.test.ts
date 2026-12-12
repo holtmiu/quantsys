@@ -214,3 +214,68 @@ test('analyzeIctPriceAction distinguishes HIGH_ACCEPTANCE (以横代跌) from HI
   assert.equal(rejRes.acceptanceState, 'HIGH_REJECTION', 'expected HIGH_REJECTION after BSL sweep + heavy bearish break below EMA9');
 });
 
+test('freshZoneOnly ignores i+1 micro-wicks, allows multi-bar 3-candle first pullback confirmation, and blocks second revisit after bounce', async () => {
+  const { evaluateCausalIctBarTriggers } = await import('./ict.ts');
+  // Bars 0..4 stable around 100
+  // Bar 4..6 creates Bullish FVG [bottom=102, top=106] at startIndex=6
+  // Bar 7 (i+1): micro-wick dips $0.10 below 106 (low=105.9) then rallies strongly to 111 -> must NOT burn FVG!
+  // Bars 8..11: price departs cleanly above 110..113
+  // Bar 12: bearish pullback into FVG (open=108, low=105, close=105.5) -> first touch, NOT yet consumed
+  // Bar 13: second bearish pullback inside FVG (open=105.5, low=103.5, close=104.2) -> still NOT consumed
+  // Bar 14: bullish reversal confirmation inside FVG (open=104.2, low=103.8, close=106.4) -> MUST FIRE & consume!
+  // Bars 15..16: bounce away to 112
+  // Bar 17: second pullback revisit with bullish bar inside same FVG -> MUST BE BLOCKED under freshZoneOnly!
+  const candles = makeCandles([
+    { o: 100, h: 101, l: 99, c: 100 }, // 0
+    { o: 100, h: 101, l: 99, c: 100 }, // 1
+    { o: 100, h: 101, l: 99, c: 100 }, // 2
+    { o: 100, h: 101, l: 99, c: 100 }, // 3
+    { o: 100, h: 102, l: 99.5, c: 101 }, // 4 (cPrev2: high=102)
+    { o: 101, h: 108, l: 101, c: 107.5 }, // 5 (displacement)
+    { o: 107, h: 109, l: 106, c: 108.5 }, // 6 (startIndex=6, FVG [102..106])
+    { o: 108.5, h: 111.5, l: 105.9, c: 111 }, // 7 (i+1 micro-wick $0.10 below 106, closes far above -> departs!)
+    { o: 111, h: 113, l: 110.5, c: 112.5 }, // 8
+    { o: 112.5, h: 114, l: 111, c: 113 }, // 9
+    { o: 113, h: 113.5, l: 110, c: 110.5 }, // 10
+    { o: 110.5, h: 111, l: 108, c: 108.2 }, // 11
+    { o: 108.2, h: 108.4, l: 105.0, c: 105.4 }, // 12 (1st bearish pullback bar in FVG)
+    { o: 105.4, h: 105.8, l: 103.5, c: 104.2 }, // 13 (2nd bearish pullback bar in FVG)
+    { o: 104.2, h: 106.8, l: 103.8, c: 106.4 }, // 14 (3rd bar bullish confirmation inside FVG -> FIRE!)
+    { o: 106.4, h: 111, l: 105.5, c: 110.5 }, // 15 (bounce away without forming a new FVG)
+    { o: 110.5, h: 112, l: 109, c: 109.5 }, // 16
+    { o: 105.0, h: 106.6, l: 104.0, c: 106.2 }, // 17 (second revisit to consumed bar-6 FVG -> MUST BE BLOCKED)
+  ]);
+
+  const ict = analyzeIctPriceAction(candles, { swingLookback: 2, minFvgPct: 0.1 });
+  const bullFvg = ict.fvgs.find((f) => f.direction === 'BULLISH' && f.startIndex === 6);
+  assert.ok(bullFvg, 'Expected Bullish FVG at startIndex=6');
+  assert.equal(bullFvg.hasDeparted, true);
+  assert.equal(bullFvg.firstTouchedIndex, 12, 'i+1 micro-wick at bar 7 must NOT set firstTouchedIndex');
+  assert.equal(bullFvg.consumedIndex, 14, 'Zone must be consumed only on bullish confirmation bar 14');
+
+  const opts = {
+    useFvg: true,
+    useOrderBlock: false,
+    useLiquiditySweep: false,
+    requireDiscountPremium: false,
+    freshZoneOnly: true,
+  };
+  const evalBar7 = evaluateCausalIctBarTriggers(candles, ict, 7, opts);
+  assert.equal(evalBar7.bullishTrigger, null, 'i+1 micro-wick before departure must not fire fresh FVG entry');
+
+  const evalBar14 = evaluateCausalIctBarTriggers(candles, ict, 14, opts);
+  assert.equal(
+    evalBar14.bullishTrigger,
+    'ICT-FVG回踩多',
+    '3rd-bar bullish confirmation of first pullback must trigger under freshZoneOnly'
+  );
+
+  const evalBar17 = evaluateCausalIctBarTriggers(candles, ict, 17, opts);
+  assert.equal(
+    evalBar17.bullishTrigger,
+    null,
+    'Second revisit after bar 14 bounce must be blocked by freshZoneOnly'
+  );
+});
+
+

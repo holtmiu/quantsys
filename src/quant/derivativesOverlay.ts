@@ -35,11 +35,12 @@ export interface MarketSessionCmeContext {
  */
 export function evaluateMarketSessionAndCmeAnchor(params: {
   candles?: Candle[] | null;
+  higherTimeframeCandles?: Candle[] | null;
   nowSec?: number | null;
   currentPrice: number;
   isCrypto?: boolean;
 }): MarketSessionCmeContext {
-  const { candles = null, currentPrice, isCrypto = true } = params;
+  const { candles = null, higherTimeframeCandles = null, currentPrice, isCrypto = true } = params;
   const lastCandleTime =
     candles && candles.length > 0 ? candles[candles.length - 1].time : null;
   const refSec =
@@ -78,14 +79,30 @@ export function evaluateMarketSessionAndCmeAnchor(params: {
         ? 0.9
         : 1.0;
 
-  // Locate most recent Friday 21:00 UTC anchor timestamp <= refSec
+  // Locate most recent Friday 21:00 UTC anchor timestamp <= refSec.
+  // If the primary chart spans < 36h (e.g. 5m/15m intraday window), upgrade to higherTimeframeCandles
+  // so Friday's 24h drop and CME Friday 21:00 UTC close are measured accurately instead of truncated.
+  const primarySpanSec =
+    candles && candles.length >= 2
+      ? candles[candles.length - 1].time - candles[0].time
+      : 0;
+  const htfSpanSec =
+    higherTimeframeCandles && higherTimeframeCandles.length >= 2
+      ? higherTimeframeCandles[higherTimeframeCandles.length - 1].time -
+        higherTimeframeCandles[0].time
+      : 0;
+  const cmeCandles =
+    primarySpanSec < 36 * 3600 && htfSpanSec > primarySpanSec
+      ? higherTimeframeCandles
+      : candles;
+
   let cmeReferencePrice: number | null = null;
   let cmeGapPct: number | null = null;
   let cmeGapNote: string | null = null;
   let fridayDumpDetected = false;
   let fridayDropPct: number | null = null;
 
-  if (isCrypto && candles && candles.length >= 2 && currentPrice > 0) {
+  if (isCrypto && cmeCandles && cmeCandles.length >= 2 && currentPrice > 0) {
     // Compute start of current UTC day
     const dayStartSec = Math.floor(refSec / 86400) * 86400;
     const daysSinceFriday = (utcDay - 5 + 7) % 7;
@@ -96,8 +113,8 @@ export function evaluateMarketSessionAndCmeAnchor(params: {
 
     // Find the last candle at or before Friday 21:00 UTC (within 24h prior to Fri 21:00 UTC)
     let cmeCandleIdx = -1;
-    for (let i = candles.length - 1; i >= 0; i--) {
-      const t = candles[i].time;
+    for (let i = cmeCandles.length - 1; i >= 0; i--) {
+      const t = cmeCandles[i].time;
       if (t <= friday21Sec + 300 && t >= friday21Sec - 24 * 3600) {
         cmeCandleIdx = i;
         break;
@@ -105,17 +122,20 @@ export function evaluateMarketSessionAndCmeAnchor(params: {
     }
 
     if (cmeCandleIdx >= 0) {
-      const cmeClose = candles[cmeCandleIdx].close;
+      const cmeClose = cmeCandles[cmeCandleIdx].close;
       if (Number.isFinite(cmeClose) && cmeClose > 0) {
         cmeReferencePrice = cmeClose;
         cmeGapPct = Number((((currentPrice - cmeClose) / cmeClose) * 100).toFixed(2));
 
-        // Check Friday pre-weekend 24h drop (from ~Thu 21:00 / Fri 00:00 UTC into Fri 21:00 UTC)
+        // Check Friday pre-weekend drop (require baseline candle at or before Fri 09:00 UTC
+        // so truncated late-Friday 5m/15m windows never produce false-negative -0.2% readings)
         const friWindowStart = friday21Sec - 24 * 3600;
+        const friWindowMaxStart = friday21Sec - 12 * 3600;
         let friStartClose: number | null = null;
         for (let i = 0; i <= cmeCandleIdx; i++) {
-          if (candles[i].time >= friWindowStart) {
-            friStartClose = candles[i].open;
+          const t = cmeCandles[i].time;
+          if (t >= friWindowStart && t <= friWindowMaxStart) {
+            friStartClose = cmeCandles[i].open;
             break;
           }
         }
@@ -167,6 +187,8 @@ export interface OverlayEvaluationInput {
   macroEventLabel?: string | null;
   /** Optional candles for UTC session, CME Friday close anchor, and 4h slow-grind return calculation */
   candles?: Candle[] | null;
+  /** Optional wider higher-timeframe candles used when primary candles span < 36h for Friday dump / CME close */
+  higherTimeframeCandles?: Candle[] | null;
   /** Optional explicit UTC unix timestamp in seconds (primarily for deterministic testing / replay) */
   nowSec?: number | null;
   /** Optional explicit 4h price return percentage (overrides candle-derived 4h return) */
@@ -221,6 +243,7 @@ export function evaluateDerivativesAndNewsOverlay(
     macroBlackoutActive = false,
     macroEventLabel = null,
     candles = null,
+    higherTimeframeCandles = null,
     nowSec = null,
     recent4hReturnPct: explicit4hReturn = null,
     isCrypto = derivatives ? derivatives.supported : true,
@@ -240,6 +263,7 @@ export function evaluateDerivativesAndNewsOverlay(
   // 0. Session Regime (US ETF Active vs Weekend Vacuum) + CME Friday 21:00 UTC Close Anchor
   const sessionCtx = evaluateMarketSessionAndCmeAnchor({
     candles,
+    higherTimeframeCandles,
     nowSec,
     currentPrice,
     isCrypto,
@@ -344,7 +368,8 @@ export function evaluateDerivativesAndNewsOverlay(
   const recent4hReturnPct =
     explicit4hReturn !== null && explicit4hReturn !== undefined && Number.isFinite(explicit4hReturn)
       ? explicit4hReturn
-      : deriveRecent4hReturnPct(candles, currentPrice);
+      : (deriveRecent4hReturnPct(candles, currentPrice) ??
+          deriveRecent4hReturnPct(higherTimeframeCandles, currentPrice));
 
   const isNegativeFunding = funding !== null && funding <= -0.00005; // <= -0.005%
   const isDeepNegativeFunding = funding !== null && funding <= -0.0001; // <= -0.01%

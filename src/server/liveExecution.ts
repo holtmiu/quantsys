@@ -2050,6 +2050,7 @@ export async function fetchLiveAccountSnapshot(
 
       let syncedViaPapi = false;
       let syncedViaFapi = false;
+      let papiDiagDetail = '';
 
       // Tier 1: Probe Binance Portfolio Margin (统一账户 PAPI) on Mainnet
       if (binanceCfg.environment === 'MAINNET') {
@@ -2112,6 +2113,24 @@ export async function fetchLiveAccountSnapshot(
           if (proxyPapiProbe.acctRes.status === 'fulfilled' && proxyPapiProbe.acctRes.value.ok) {
             papiProbe = proxyPapiProbe;
           }
+        }
+
+        if (papiProbe.acctRes.status === 'fulfilled' && !papiProbe.acctRes.value.ok) {
+          const rawMsg =
+            typeof papiProbe.acctRes.value.data.msg === 'string'
+              ? papiProbe.acctRes.value.data.msg
+              : papiProbe.acctRes.value.text.slice(0, 120);
+          const rawCode =
+            papiProbe.acctRes.value.data.code !== undefined
+              ? ` code=${String(papiProbe.acctRes.value.data.code)}`
+              : '';
+          papiDiagDetail = `[PAPI 通道: ${papiCfg.hostLabel} · HTTP ${papiProbe.acctRes.value.status}${rawCode}${rawMsg ? ` · ${rawMsg}` : ''}]`;
+        } else if (papiProbe.acctRes.status === 'rejected') {
+          const reasonMsg =
+            papiProbe.acctRes.reason instanceof Error
+              ? papiProbe.acctRes.reason.message
+              : '网络超时或无法解析域名';
+          papiDiagDetail = `[PAPI 通道: ${papiCfg.hostLabel} · 连接失败: ${reasonMsg}]`;
         }
 
         if (papiProbe.acctRes.status === 'fulfilled' && papiProbe.acctRes.value.ok) {
@@ -2524,7 +2543,7 @@ export async function fetchLiveAccountSnapshot(
           equityAcc += pmEquityFromSapi;
           futuresSyncNote =
             futuresAccountMode === 'PORTFOLIO_MARGIN'
-              ? `已通过币安主站 SAPI 同步统一账户权益 $${futuresWalletBalanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}；如需实时读取统一账户合约逐笔持仓并直接发合约单，请在 Secrets 配置 BINANCE_PAPI_BASE_URL 指向 papi.binance.com 固定 IP 反代（并在 API 管理勾选统一账户权限）。`
+              ? `已通过币安主站 SAPI 同步统一账户权益 $${futuresWalletBalanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}；${papiDiagDetail ? `${papiDiagDetail}。` : ''}如需实时读取统一账户合约逐笔持仓并直接发合约单，请在 Secrets 配置 BINANCE_PAPI_BASE_URL 指向 papi.binance.com 固定 IP 反代（并在 API 管理勾选统一账户权限）。`
               : `已通过币安主站 SAPI 同步合约钱包余额 $${futuresWalletBalanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}；如需直接发合约单与同步持仓明细，请配置 BINANCE_FUTURES_BASE_URL。`;
         }
       }

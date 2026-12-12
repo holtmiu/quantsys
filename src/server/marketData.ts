@@ -1008,7 +1008,7 @@ function getYahooIntervalParams(timeframe: Timeframe): { interval: string; range
 }
 
 const BINANCE_MAX_PER_CALL = 1000;
-const BINANCE_MAX_PAGES = 4;
+const BINANCE_MAX_PAGES = 6;
 
 async function fetchBinanceKlinesRaw(
   binancePair: string,
@@ -1017,7 +1017,7 @@ async function fetchBinanceKlinesRaw(
   fetchImpl: typeof fetch = fetch,
   isFutures = false
 ): Promise<Candle[] | null> {
-  const target = Math.max(60, Math.min(4000, Math.floor(limit)));
+  const target = Math.max(60, Math.min(6000, Math.floor(limit)));
   const maxPages = Math.min(BINANCE_MAX_PAGES, Math.ceil(target / BINANCE_MAX_PER_CALL));
   const byTime = new Map<number, Candle>();
   let endTimeMs: number | null = null;
@@ -1181,7 +1181,7 @@ export async function fetchRealKlines(
   fetchImpl: typeof fetch = fetch,
   options?: { bypassCache?: boolean }
 ): Promise<KlinesFetchResult> {
-  const safeLimit = Math.max(60, Math.min(4000, Math.floor(limit)));
+  const safeLimit = Math.max(60, Math.min(6000, Math.floor(limit)));
   const cacheKey = `${symbol}::${timeframe}::${safeLimit}`;
   const now = Date.now();
   if (!options?.bypassCache) {
@@ -1301,18 +1301,24 @@ async function fetchSingleYahooQuote(
   const meta = getSymbolMeta(symbol);
   const path = `/v8/finance/chart/${encodeURIComponent(
     yahooTicker
-  )}?interval=1d&range=5d&includePrePost=false`;
-  const payload = await fetchYahooJsonWithFailover(path, 3200, fetchImpl);
-  if (!payload) return null;
-  const parsed = parseYahooChartResponse(payload, '1d', 5, meta.precision);
+  )}?interval=1m&range=1d&includePrePost=true`;
+  let payload = await fetchYahooJsonWithFailover(path, 3200, fetchImpl);
+  let parsed = payload ? parseYahooChartResponse(payload, '1m', 5, meta.precision) : null;
+  if (!parsed?.quote) {
+    const fallbackPath = `/v8/finance/chart/${encodeURIComponent(
+      yahooTicker
+    )}?interval=1d&range=5d&includePrePost=true`;
+    payload = await fetchYahooJsonWithFailover(fallbackPath, 3200, fetchImpl);
+    parsed = payload ? parseYahooChartResponse(payload, '1d', 5, meta.precision) : null;
+  }
   if (!parsed?.quote) return null;
-  quoteCache.set(symbol, { value: parsed.quote, expiresAt: now + 45_000 });
+  quoteCache.set(symbol, { value: parsed.quote, expiresAt: now + 4_000 });
   return parsed.quote;
 }
 
 /**
  * Fetches live multi-asset tickers for any list of canonical symbols
- * (Binance batch 24hr API for Crypto + parallel Yahoo Finance quotes for Equities/HK/A-shares).
+ * (Binance real-time 24hr API for Spot & USDT-M Futures + parallel real-time Yahoo quotes for Equities/HK/A-shares).
  */
 export async function fetchRealMultiAssetTickers(
   requestedSymbols: SymbolId[] = SYMBOLS.map((s) => s.symbol),
@@ -1332,67 +1338,120 @@ export async function fetchRealMultiAssetTickers(
   let hasBinance = false;
   let hasYahoo = false;
 
-  // 1a. Batch fetch Binance Spot 24hr tickers (respecting static-IP proxy when configured)
+  // 1a. Batch fetch Binance Spot 24hr tickers (with automatic per-symbol fallback if any custom pair isn't listed on Spot)
   if (cryptoSpotSymbols.length > 0) {
     const pairs = cryptoSpotSymbols.map((s) => s.replace('/', ''));
     const spotEp = resolveBinancePublicSpotEndpoint();
     const qs = `symbols=${encodeURIComponent(JSON.stringify(pairs))}`;
     let raw = await fetchJsonWithTimeout(
       `${spotEp.baseUrl}/api/v3/ticker/24hr?${qs}`,
-      3200,
+      3000,
       fetchImpl,
       spotEp.headers
     );
     if (!Array.isArray(raw) && spotEp.baseUrl !== 'https://api.binance.com') {
-      raw = await fetchJsonWithTimeout(`https://api.binance.com/api/v3/ticker/24hr?${qs}`, 2800, fetchImpl);
+      raw = await fetchJsonWithTimeout(`https://api.binance.com/api/v3/ticker/24hr?${qs}`, 2600, fetchImpl);
     }
+
+    const ingestSpotRow = (
+      item: {
+        symbol?: string;
+        lastPrice?: string;
+        priceChangePercent?: string;
+        highPrice?: string;
+        lowPrice?: string;
+        quoteVolume?: string;
+      },
+      explicitSym?: SymbolId
+    ) => {
+      const matched = explicitSym ?? cryptoSpotSymbols.find((s) => s.replace('/', '') === item.symbol);
+      if (!matched) return;
+      const price = Number(item.lastPrice);
+      if (!Number.isFinite(price) || price <= 0) return;
+      hasBinance = true;
+      const snapshot: LiveQuoteSnapshot = {
+        price,
+        change24hPct: Number(Number(item.priceChangePercent ?? 0).toFixed(2)),
+        high24h: Number(item.highPrice ?? price),
+        low24h: Number(item.lowPrice ?? price),
+        volume24hQuote: Number(item.quoteVolume ?? 0),
+        source: 'live-binance',
+      };
+      combined[matched] = snapshot;
+      quoteCache.set(matched, { value: snapshot, expiresAt: Date.now() + 2_000 });
+    };
+
     if (Array.isArray(raw)) {
-      for (const item of raw as Array<{
-        symbol: string;
-        lastPrice: string;
-        priceChangePercent: string;
-        highPrice: string;
-        lowPrice: string;
-        quoteVolume: string;
-      }>) {
-        const matched = cryptoSpotSymbols.find((s) => s.replace('/', '') === item.symbol);
-        if (!matched) continue;
-        const price = Number(item.lastPrice);
-        if (!Number.isFinite(price) || price <= 0) continue;
-        hasBinance = true;
-        const snapshot: LiveQuoteSnapshot = {
-          price,
-          change24hPct: Number(Number(item.priceChangePercent).toFixed(2)),
-          high24h: Number(item.highPrice),
-          low24h: Number(item.lowPrice),
-          volume24hQuote: Number(item.quoteVolume),
-          source: 'live-binance',
-        };
-        combined[matched] = snapshot;
-        quoteCache.set(matched, { value: snapshot, expiresAt: Date.now() + 12_000 });
+      for (const item of raw as Array<Record<string, string>>) {
+        ingestSpotRow(item);
+      }
+    } else {
+      // Fallback: query each Spot pair independently so one delisted/non-spot token never breaks BTC/ETH/SOL
+      const settled = await Promise.allSettled(
+        cryptoSpotSymbols.map(async (sym) => {
+          const pair = sym.replace('/', '');
+          let row = await fetchJsonWithTimeout(
+            `${spotEp.baseUrl}/api/v3/ticker/24hr?symbol=${encodeURIComponent(pair)}`,
+            2400,
+            fetchImpl,
+            spotEp.headers
+          );
+          if ((!row || typeof row !== 'object' || !('lastPrice' in row)) && spotEp.baseUrl !== 'https://api.binance.com') {
+            row = await fetchJsonWithTimeout(
+              `https://api.binance.com/api/v3/ticker/24hr?symbol=${encodeURIComponent(pair)}`,
+              2400,
+              fetchImpl
+            );
+          }
+          return { sym, row };
+        })
+      );
+      for (const s of settled) {
+        if (s.status === 'fulfilled' && s.value.row && typeof s.value.row === 'object') {
+          ingestSpotRow(s.value.row as Record<string, string>, s.value.sym);
+        }
       }
     }
   }
 
-  // 1b. Fetch Binance USDT-M Perpetual tickers for :PERP symbols
+  // 1b. Fetch REAL-TIME Binance USDT-M Perpetual tickers directly per symbol (never stale 90s universe cache)
   if (cryptoPerpSymbols.length > 0) {
-    const futUniverse = await getBinanceFuturesUniverse(fetchImpl);
-    const byPair = new Map(futUniverse.map((u) => [u.symbol, u]));
-    for (const sym of cryptoPerpSymbols) {
-      const pair = sym.replace('/USDT:PERP', 'USDT');
-      const item = byPair.get(pair);
-      if (!item || !Number.isFinite(item.price) || item.price <= 0) continue;
+    const futEp = resolveBinancePublicFuturesEndpoint();
+    const settledPerps = await Promise.allSettled(
+      cryptoPerpSymbols.map(async (sym) => {
+        const pair = sym.replace('/USDT:PERP', 'USDT');
+        let row = await fetchJsonWithTimeout(
+          `${futEp.baseUrl}/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(pair)}`,
+          2600,
+          fetchImpl,
+          futEp.headers
+        );
+        if ((!row || typeof row !== 'object' || !('lastPrice' in row)) && futEp.baseUrl !== 'https://fapi.binance.com') {
+          row = await fetchJsonWithTimeout(
+            `https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(pair)}`,
+            2400,
+            fetchImpl
+          );
+        }
+        return { sym, row };
+      })
+    );
+    for (const res of settledPerps) {
+      if (res.status !== 'fulfilled' || !res.value.row || typeof res.value.row !== 'object') continue;
+      const item = res.value.row as Record<string, string>;
+      const price = Number(item.lastPrice);
+      if (!Number.isFinite(price) || price <= 0) continue;
       hasBinance = true;
       const snapshot: LiveQuoteSnapshot = {
-        price: item.price,
-        change24hPct: item.changePct,
-        high24h: item.high24h,
-        low24h: item.low24h,
-        volume24hQuote: item.quoteVolume,
+        price,
+        change24hPct: Number(Number(item.priceChangePercent ?? 0).toFixed(2)),
+        high24h: Number(item.highPrice ?? price),
+        low24h: Number(item.lowPrice ?? price),
+        volume24hQuote: Number(item.quoteVolume ?? 0),
         source: 'live-binance',
       };
-      combined[sym] = snapshot;
-      quoteCache.set(sym, { value: snapshot, expiresAt: Date.now() + 12_000 });
+      combined[res.value.sym] = snapshot;
+      quoteCache.set(res.value.sym, { value: snapshot, expiresAt: Date.now() + 2_000 });
     }
   }
 

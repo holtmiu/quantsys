@@ -1,0 +1,1253 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDownUp,
+  ArrowRight,
+  ArrowUpRight,
+  CheckCircle2,
+  Clock,
+  Layers,
+  Plug,
+  RefreshCw,
+  ShieldCheck,
+  Wallet,
+} from 'lucide-react';
+import {
+  TRANSFER_DIRECTION_META,
+  computeWalletAllocationSummary,
+  validateWalletTransfer,
+} from '../quant/walletTransfer';
+import { getSymbolMeta } from '../quant/marketGenerator';
+import type {
+  ExchangeId,
+  ExecutionMode,
+  ExecutionStatusPayload,
+  LiveAccountSnapshot,
+  PositionRecord,
+  SymbolId,
+  VenueBalanceItem,
+  WalletTransferDirection,
+  WalletTransferRecord,
+  WalletTransferResponse,
+} from '../quant/types';
+
+interface AccountAssetsViewProps {
+  executionMode: ExecutionMode;
+  executionStatus: ExecutionStatusPayload | null;
+  liveAccountSnapshot: LiveAccountSnapshot | null;
+  syncingLiveAccount: boolean;
+  paperSpotCashUsdt: number;
+  paperFuturesCashUsdt: number;
+  paperTotalEquityUsdt: number;
+  paperPositions: PositionRecord[];
+  prices: Record<SymbolId, number>;
+  transferHistory: WalletTransferRecord[];
+  liveTransferHistory: WalletTransferRecord[];
+  loadingTransferHistory: boolean;
+  presetDirection?: WalletTransferDirection | null;
+  onSyncLiveAccount: (venueId?: ExchangeId) => void;
+  onRefreshTransferHistory: (venueId?: ExchangeId) => void;
+  onExecuteTransfer: (params: {
+    mode: ExecutionMode;
+    venueId: ExchangeId;
+    direction: WalletTransferDirection;
+    asset: string;
+    amount: number;
+  }) => Promise<WalletTransferResponse>;
+  onJumpToSymbol: (symbol: SymbolId, marketType?: 'SPOT' | 'FUTURES') => void;
+  onOpenGateway: () => void;
+}
+
+type DetailTab = 'spot' | 'futures' | 'history';
+
+const fmtUsd = (v: number) =>
+  v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const fmtQty = (v: number) => {
+  if (!Number.isFinite(v)) return '0';
+  if (Math.abs(v) >= 1000) return v.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  if (Math.abs(v) >= 1) return v.toLocaleString('en-US', { maximumFractionDigits: 4 });
+  return v.toLocaleString('en-US', { maximumFractionDigits: 6 });
+};
+
+export function AccountAssetsView({
+  executionMode,
+  executionStatus,
+  liveAccountSnapshot,
+  syncingLiveAccount,
+  paperSpotCashUsdt,
+  paperFuturesCashUsdt,
+  paperTotalEquityUsdt,
+  paperPositions,
+  prices,
+  transferHistory,
+  liveTransferHistory,
+  loadingTransferHistory,
+  presetDirection,
+  onSyncLiveAccount,
+  onRefreshTransferHistory,
+  onExecuteTransfer,
+  onJumpToSymbol,
+  onOpenGateway,
+}: AccountAssetsViewProps) {
+  const hasLiveAccount = Boolean(liveAccountSnapshot?.ok);
+  const firstConfiguredVenue = useMemo<ExchangeId | null>(() => {
+    if (!executionStatus?.venues) return null;
+    const priority: ExchangeId[] = ['binance', 'okx', 'bybit', 'alpaca', 'ibkr', 'futu', 'qmt', 'ctp'];
+    return priority.find((id) => executionStatus.venues[id]?.configured) ?? null;
+  }, [executionStatus]);
+
+  const [viewMode, setViewMode] = useState<'LIVE' | 'PAPER'>(() =>
+    hasLiveAccount ? 'LIVE' : executionMode
+  );
+  const [detailTab, setDetailTab] = useState<DetailTab>('spot');
+  const [direction, setDirection] = useState<WalletTransferDirection>(
+    presetDirection ?? 'MAIN_UMFUTURE'
+  );
+  const [asset, setAsset] = useState<string>('USDT');
+  const [amountInput, setAmountInput] = useState<string>('');
+  const [submitting, setSubmitting] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+
+  useEffect(() => {
+    if (presetDirection) {
+      setDirection(presetDirection);
+      setFeedback(null);
+    }
+  }, [presetDirection]);
+
+  useEffect(() => {
+    if (viewMode === 'LIVE' && !hasLiveAccount && !firstConfiguredVenue) {
+      setViewMode('PAPER');
+    }
+  }, [viewMode, hasLiveAccount, firstConfiguredVenue]);
+
+  const isLiveView = viewMode === 'LIVE' && hasLiveAccount && liveAccountSnapshot !== null;
+  const activeVenueId: ExchangeId = isLiveView
+    ? liveAccountSnapshot.venueId
+    : firstConfiguredVenue ?? 'paper';
+
+  // Ensure Paper mode only uses supported Spot <-> Futures directions and USDT
+  useEffect(() => {
+    if (!isLiveView) {
+      if (direction === 'MAIN_FUNDING' || direction === 'FUNDING_MAIN') {
+        setDirection('MAIN_UMFUTURE');
+      }
+      if (asset !== 'USDT') {
+        setAsset('USDT');
+      }
+    }
+  }, [isLiveView, direction, asset]);
+
+  const liveSpotUsdt = useMemo(() => {
+    if (!liveAccountSnapshot) return 0;
+    const exact = liveAccountSnapshot.balances.find(
+      (b) => !b.isEarn && b.asset.toUpperCase() === 'USDT'
+    );
+    return exact ? exact.free : (liveAccountSnapshot.availableCashUsd ?? 0);
+  }, [liveAccountSnapshot]);
+
+  const spotAvailableUsd = isLiveView
+    ? (liveAccountSnapshot.availableCashUsd ?? 0)
+    : paperSpotCashUsdt;
+  const futuresAvailableUsd = isLiveView
+    ? (liveAccountSnapshot.futuresAvailableUsd ?? 0)
+    : paperFuturesCashUsdt;
+  const futuresWalletBalanceUsd = isLiveView
+    ? (liveAccountSnapshot.futuresWalletBalanceUsd ?? futuresAvailableUsd)
+    : paperFuturesCashUsdt;
+  const futuresUnrealizedPnlUsd = isLiveView
+    ? (liveAccountSnapshot.futuresUnrealizedPnlUsd ?? 0)
+    : paperPositions
+        .filter((p) => p.marketType === 'FUTURES' || p.side === 'SHORT')
+        .reduce((sum, p) => {
+          const mark = prices[p.symbol] ?? p.avgEntryPrice;
+          return (
+            sum +
+            (p.side === 'SHORT'
+              ? (p.avgEntryPrice - mark) * p.quantity
+              : (mark - p.avgEntryPrice) * p.quantity)
+          );
+        }, 0);
+  const earnUsd = isLiveView ? (liveAccountSnapshot.earnUsd ?? 0) : 0;
+  const totalEquityUsd = isLiveView
+    ? (liveAccountSnapshot.totalEquityUsd ?? 0)
+    : paperTotalEquityUsdt;
+
+  const allocation = useMemo(
+    () =>
+      computeWalletAllocationSummary({
+        totalEquityUsd,
+        spotAvailableUsd,
+        futuresAvailableUsd,
+        earnUsd,
+      }),
+    [totalEquityUsd, spotAvailableUsd, futuresAvailableUsd, earnUsd]
+  );
+
+  // Transferable asset options based on direction & active wallet
+  const assetOptions = useMemo(() => {
+    if (!isLiveView) {
+      return [{ asset: 'USDT', available: direction === 'MAIN_UMFUTURE' ? paperSpotCashUsdt : paperFuturesCashUsdt }];
+    }
+    const baseList =
+      direction === 'UMFUTURE_MAIN'
+        ? liveAccountSnapshot.futuresBalances ?? []
+        : liveAccountSnapshot.balances.filter((b) => !b.isEarn);
+
+    const map = new Map<string, number>();
+    map.set(
+      'USDT',
+      direction === 'UMFUTURE_MAIN'
+        ? (liveAccountSnapshot.futuresBalances?.find((b) => b.asset.toUpperCase() === 'USDT')?.free ??
+            liveAccountSnapshot.futuresAvailableUsd ??
+            0)
+        : liveSpotUsdt
+    );
+
+    for (const row of baseList) {
+      const code = row.asset.toUpperCase();
+      if (row.free > 0 || code === 'USDT' || code === 'USDC' || code === 'BNB' || code === 'BTC' || code === 'ETH') {
+        map.set(code, row.free);
+      }
+    }
+
+    return Array.from(map.entries())
+      .map(([code, free]) => ({ asset: code, available: free }))
+      .sort((a, b) => (a.asset === 'USDT' ? -1 : b.asset === 'USDT' ? 1 : b.available - a.available));
+  }, [isLiveView, direction, liveAccountSnapshot, liveSpotUsdt, paperSpotCashUsdt, paperFuturesCashUsdt]);
+
+  const sourceAvailable = useMemo(() => {
+    if (direction === 'FUNDING_MAIN' && isLiveView) {
+      // Binance Spot /api/v3/account doesn't expose Funding balance; allow entering explicit transfer amount
+      return Number.POSITIVE_INFINITY;
+    }
+    const found = assetOptions.find((a) => a.asset === asset);
+    return found ? found.available : 0;
+  }, [assetOptions, asset, direction, isLiveView]);
+
+  const directionMeta = TRANSFER_DIRECTION_META[direction];
+
+  const handleQuickPct = (pct: number) => {
+    if (!Number.isFinite(sourceAvailable) || sourceAvailable <= 0) {
+      setAmountInput('');
+      return;
+    }
+    const raw = sourceAvailable * pct;
+    const precision = asset === 'USDT' || asset === 'USDC' ? 2 : 6;
+    const floored = Math.floor(raw * Math.pow(10, precision)) / Math.pow(10, precision);
+    setAmountInput(floored > 0 ? String(floored) : '');
+    setFeedback(null);
+  };
+
+  const handleSwapDirection = () => {
+    setDirection(directionMeta.reverse);
+    setAmountInput('');
+    setFeedback(null);
+  };
+
+  const handleSubmitTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+
+    const parsedAmount = Number(amountInput);
+    const check = validateWalletTransfer({
+      direction,
+      asset,
+      amount: parsedAmount,
+      sourceAvailable: Number.isFinite(sourceAvailable) ? sourceAvailable : 1_000_000_000,
+    });
+
+    if (!check.valid) {
+      setFeedback({ ok: false, message: check.error ?? '划转参数校验未通过。' });
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await onExecuteTransfer({
+        mode: isLiveView ? 'LIVE' : 'PAPER',
+        venueId: isLiveView ? liveAccountSnapshot.venueId : 'paper',
+        direction,
+        asset: check.normalizedAsset,
+        amount: check.normalizedAmount,
+      });
+      setFeedback({ ok: res.ok, message: res.message });
+      if (res.ok) {
+        setAmountInput('');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Spot & Futures asset rows for the right-hand tables
+  const spotRows: VenueBalanceItem[] = useMemo(() => {
+    if (isLiveView) {
+      return liveAccountSnapshot.balances;
+    }
+    const rows: VenueBalanceItem[] = [
+      {
+        asset: 'USDT',
+        free: Number(paperSpotCashUsdt.toFixed(2)),
+        locked: 0,
+        unitPriceUsd: 1,
+        usdValue: Number(paperSpotCashUsdt.toFixed(2)),
+        avgCostUsd: 1,
+        unrealizedPnlUsd: 0,
+        unrealizedPnlPct: 0,
+      },
+    ];
+    for (const p of paperPositions) {
+      if (p.marketType === 'FUTURES' || p.side === 'SHORT') continue;
+      const mark = prices[p.symbol] ?? p.avgEntryPrice;
+      const usdValue = Number((p.quantity * mark).toFixed(2));
+      const uPnl = Number(((mark - p.avgEntryPrice) * p.quantity).toFixed(2));
+      const uPct =
+        p.avgEntryPrice > 0 ? Number((((mark - p.avgEntryPrice) / p.avgEntryPrice) * 100).toFixed(2)) : 0;
+      rows.push({
+        asset: p.symbol.split('/')[0],
+        free: p.quantity,
+        locked: 0,
+        unitPriceUsd: mark,
+        usdValue,
+        avgCostUsd: p.avgEntryPrice,
+        unrealizedPnlUsd: uPnl,
+        unrealizedPnlPct: uPct,
+      });
+    }
+    return rows;
+  }, [isLiveView, liveAccountSnapshot, paperSpotCashUsdt, paperPositions, prices]);
+
+  const futuresBalanceRows: VenueBalanceItem[] = useMemo(() => {
+    if (isLiveView) {
+      if (liveAccountSnapshot.futuresBalances && liveAccountSnapshot.futuresBalances.length > 0) {
+        return liveAccountSnapshot.futuresBalances;
+      }
+      if (liveAccountSnapshot.futuresWalletBalanceUsd !== undefined) {
+        const wb = liveAccountSnapshot.futuresWalletBalanceUsd;
+        const av = liveAccountSnapshot.futuresAvailableUsd ?? 0;
+        return [
+          {
+            asset: 'USDT',
+            free: av,
+            locked: Math.max(0, Number((wb - av).toFixed(2))),
+            unitPriceUsd: 1,
+            usdValue: Number((wb + (liveAccountSnapshot.futuresUnrealizedPnlUsd ?? 0)).toFixed(2)),
+            unrealizedPnlUsd: liveAccountSnapshot.futuresUnrealizedPnlUsd ?? 0,
+          },
+        ];
+      }
+      return [];
+    }
+    return [
+      {
+        asset: 'USDT',
+        free: Number(paperFuturesCashUsdt.toFixed(2)),
+        locked: Number(
+          paperPositions
+            .filter((p) => p.marketType === 'FUTURES' || p.side === 'SHORT')
+            .reduce((sum, p) => sum + (p.quantity * p.avgEntryPrice) / Math.max(1, p.leverage ?? 1), 0)
+            .toFixed(2)
+        ),
+        unitPriceUsd: 1,
+        usdValue: Number((paperFuturesCashUsdt + futuresUnrealizedPnlUsd).toFixed(2)),
+        unrealizedPnlUsd: Number(futuresUnrealizedPnlUsd.toFixed(2)),
+      },
+    ];
+  }, [isLiveView, liveAccountSnapshot, paperFuturesCashUsdt, paperPositions, futuresUnrealizedPnlUsd]);
+
+  const futuresPositions = useMemo(() => {
+    if (isLiveView) {
+      return liveAccountSnapshot.positions.filter((p) => p.marketType === 'FUTURES');
+    }
+    return paperPositions
+      .filter((p) => p.marketType === 'FUTURES' || p.side === 'SHORT')
+      .map((p) => {
+        const mark = prices[p.symbol] ?? p.avgEntryPrice;
+        const uPnl =
+          p.side === 'SHORT'
+            ? (p.avgEntryPrice - mark) * p.quantity
+            : (mark - p.avgEntryPrice) * p.quantity;
+        const lev = Math.max(1, p.leverage ?? 1);
+        const margin = (p.quantity * p.avgEntryPrice) / lev;
+        return {
+          symbol: p.symbol,
+          quantity: p.quantity,
+          avgEntryPrice: p.avgEntryPrice,
+          side: p.side,
+          marketType: 'FUTURES' as const,
+          leverage: lev,
+          marketValue: Number((p.quantity * mark).toFixed(2)),
+          unrealizedPnl: Number(uPnl.toFixed(2)),
+          unrealizedPnlPct: margin > 0 ? Number(((uPnl / margin) * 100).toFixed(2)) : 0,
+        };
+      });
+  }, [isLiveView, liveAccountSnapshot, paperPositions, prices]);
+
+  const mergedTransferHistory = useMemo(() => {
+    const combined = isLiveView
+      ? [...liveTransferHistory, ...transferHistory.filter((t) => t.executionChannel !== 'PAPER_SIM')]
+      : transferHistory.filter((t) => t.executionChannel === 'PAPER_SIM');
+    const seen = new Set<string>();
+    const deduped: WalletTransferRecord[] = [];
+    for (const item of combined) {
+      const key = item.tranId ? `tran_${item.tranId}` : item.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(item);
+    }
+    deduped.sort((a, b) => b.timestamp - a.timestamp);
+    return deduped;
+  }, [isLiveView, liveTransferHistory, transferHistory]);
+
+  return (
+    <div className="max-w-[1440px] w-full mx-auto px-4 lg:px-6 py-5 space-y-5">
+      {/* Top Account Mode & Live Sync Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1D2029] pb-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2.5">
+            <Wallet className="h-5 w-5 text-sky-400" />
+            <h1 className="text-lg font-semibold text-white tracking-tight">账户资产与资金划转</h1>
+            <span
+              data-testid="account-mode-badge"
+              className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
+                isLiveView
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : 'border-sky-500/40 bg-sky-500/10 text-sky-300'
+              }`}
+            >
+              {isLiveView
+                ? `${liveAccountSnapshot.venueId.toUpperCase()} ${liveAccountSnapshot.environment === 'MAINNET' ? '实盘主网' : '测试网'}`
+                : '模拟保证金账户 (Paper)'}
+            </span>
+          </div>
+          <p className="text-xs text-neutral-400">
+            统一监控现货钱包、U本位合约保证金与理财资产，支持现货与合约双向即时划转并在划转/成交后自动刷新余额。
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Paper vs Live Account Toggle */}
+          <div
+            role="group"
+            aria-label="账户视图模式切换"
+            className="inline-flex p-0.5 rounded bg-[#0F1117] border border-[#222633]"
+          >
+            <button
+              type="button"
+              data-testid="account-tab-live"
+              onClick={() => {
+                if (!hasLiveAccount && firstConfiguredVenue) {
+                  onSyncLiveAccount(firstConfiguredVenue);
+                }
+                setViewMode('LIVE');
+                setFeedback(null);
+              }}
+              disabled={!hasLiveAccount && !firstConfiguredVenue}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors disabled:opacity-40 ${
+                isLiveView
+                  ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/40'
+                  : 'text-neutral-400 hover:text-white'
+              }`}
+            >
+              实盘账户
+            </button>
+            <button
+              type="button"
+              data-testid="account-tab-paper"
+              onClick={() => {
+                setViewMode('PAPER');
+                setFeedback(null);
+              }}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+                !isLiveView
+                  ? 'bg-sky-500/20 text-sky-200 border border-sky-500/40'
+                  : 'text-neutral-400 hover:text-white'
+              }`}
+            >
+              模拟账户
+            </button>
+          </div>
+
+          {(hasLiveAccount || firstConfiguredVenue) && (
+            <button
+              type="button"
+              data-testid="account-refresh-btn"
+              onClick={() => {
+                const v = liveAccountSnapshot?.venueId ?? firstConfiguredVenue ?? 'binance';
+                onSyncLiveAccount(v);
+                onRefreshTransferHistory(v);
+              }}
+              disabled={syncingLiveAccount}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#141720] hover:bg-[#1B1F2B] border border-[#252A38] text-xs font-medium text-neutral-200 transition-colors disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingLiveAccount ? 'animate-spin text-sky-400' : ''}`} />
+              <span>{syncingLiveAccount ? '正在同步余额...' : '立即刷新余额'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onOpenGateway}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#232735] text-xs text-neutral-300 hover:text-white hover:border-neutral-500 transition-colors"
+          >
+            <Plug className="h-3.5 w-3.5" />
+            <span>API 网关配置</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Live Futures Sync Warning (if API key lacks Futures permission or Futures proxy) */}
+      {isLiveView && liveAccountSnapshot.futuresSyncNote && (
+        <div
+          role="status"
+          className="px-4 py-2.5 rounded border border-amber-500/35 bg-amber-950/25 flex items-start gap-2.5 text-xs text-amber-200"
+        >
+          <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <div className="font-medium text-amber-100">U本位合约钱包同步提示</div>
+            <p className="text-amber-200/85">{liveAccountSnapshot.futuresSyncNote}</p>
+          </div>
+        </div>
+      )}
+
+      {/* 4-Card Wallet KPI Overview */}
+      <section
+        data-testid="account-kpi-grid"
+        className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5"
+      >
+        <div className="rounded-lg border border-[#1E222C] bg-[#0F1117] p-4 space-y-2.5">
+          <div className="flex items-center justify-between text-xs text-neutral-400">
+            <span>账户总权益 (USD 折算)</span>
+            {isLiveView && (
+              <span className="inline-flex items-center gap-1 text-[10px] font-mono text-emerald-400">
+                <Clock className="h-3 w-3" />
+                {new Date(liveAccountSnapshot.timestamp * 1000).toLocaleTimeString('zh-CN', {
+                  hour12: false,
+                })}
+              </span>
+            )}
+          </div>
+          <div
+            data-testid="account-total-equity"
+            className="text-2xl font-bold font-mono tabular-nums text-white"
+          >
+            ${fmtUsd(allocation.totalUsd)}
+          </div>
+          {/* Allocation stacked progress bar */}
+          <div className="space-y-1">
+            <div className="h-1.5 w-full rounded-full bg-[#191D26] overflow-hidden flex">
+              <div
+                style={{ width: `${allocation.spotSharePct}%` }}
+                className="bg-emerald-500 h-full"
+                title={`现货可用 ${allocation.spotSharePct}%`}
+              />
+              <div
+                style={{ width: `${allocation.futuresSharePct}%` }}
+                className="bg-sky-500 h-full"
+                title={`合约保证金 ${allocation.futuresSharePct}%`}
+              />
+              <div
+                style={{ width: `${allocation.earnSharePct}%` }}
+                className="bg-amber-400 h-full"
+                title={`活期理财 ${allocation.earnSharePct}%`}
+              />
+              <div
+                style={{ width: `${allocation.investedSharePct}%` }}
+                className="bg-indigo-400/80 h-full"
+                title={`持仓占用 ${allocation.investedSharePct}%`}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[10px] font-mono text-neutral-500">
+              <span>现货 {allocation.spotSharePct}%</span>
+              <span>合约 {allocation.futuresSharePct}%</span>
+              <span>持仓 {allocation.investedSharePct}%</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#1E222C] bg-[#0F1117] p-4 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between text-xs text-neutral-400">
+            <span>现货钱包可用 (Spot)</span>
+            <span className="h-2 w-2 rounded-full bg-emerald-400" />
+          </div>
+          <div
+            data-testid="account-spot-available"
+            className="text-2xl font-bold font-mono tabular-nums text-emerald-300"
+          >
+            ${fmtUsd(spotAvailableUsd)}
+          </div>
+          <div className="flex items-center justify-between pt-1 border-t border-[#181C25] text-[11px]">
+            <span className="text-neutral-500">
+              {isLiveView ? `现货资产 ${spotRows.length} 项` : '模拟现货 USDT'}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setDirection('MAIN_UMFUTURE');
+                setAsset('USDT');
+                setFeedback(null);
+              }}
+              className="text-sky-400 hover:text-sky-300 font-medium inline-flex items-center gap-0.5"
+            >
+              <span>划转至合约</span>
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#1E222C] bg-[#0F1117] p-4 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between text-xs text-neutral-400">
+            <span>U本位合约可用保证金</span>
+            <span className="h-2 w-2 rounded-full bg-sky-400" />
+          </div>
+          <div
+            data-testid="account-futures-available"
+            className="text-2xl font-bold font-mono tabular-nums text-sky-300"
+          >
+            ${fmtUsd(futuresAvailableUsd)}
+          </div>
+          <div className="flex items-center justify-between pt-1 border-t border-[#181C25] text-[11px]">
+            <span className="font-mono text-neutral-400">
+              钱包 ${fmtUsd(futuresWalletBalanceUsd)} · 浮盈{' '}
+              <span
+                className={
+                  futuresUnrealizedPnlUsd >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                }
+              >
+                {futuresUnrealizedPnlUsd >= 0 ? '+' : ''}${fmtUsd(futuresUnrealizedPnlUsd)}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setDirection('UMFUTURE_MAIN');
+                setAsset('USDT');
+                setFeedback(null);
+              }}
+              className="text-emerald-400 hover:text-emerald-300 font-medium inline-flex items-center gap-0.5 shrink-0"
+            >
+              <span>转回现货</span>
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#1E222C] bg-[#0F1117] p-4 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between text-xs text-neutral-400">
+            <span>{earnUsd > 0 ? '活期理财 + 持仓占用' : '持仓市值与保证金占用'}</span>
+            <Layers className="h-3.5 w-3.5 text-amber-400" />
+          </div>
+          <div className="text-2xl font-bold font-mono tabular-nums text-white">
+            ${fmtUsd(allocation.investedPositionsUsd + earnUsd)}
+          </div>
+          <div className="flex items-center justify-between pt-1 border-t border-[#181C25] text-[11px] font-mono text-neutral-500">
+            <span>
+              {earnUsd > 0 ? `活期理财 $${fmtUsd(earnUsd)}` : `合约持仓 ${futuresPositions.length} 笔`}
+            </span>
+            <span>{isLiveView ? '20s 自动同步' : '本地即时撮合'}</span>
+          </div>
+        </div>
+      </section>
+
+      {/* Main Two-Column Workbench: Transfer Form + Wallet Assets / History */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Left: Internal Fund Transfer Workbench */}
+        <section
+          data-testid="transfer-workbench"
+          className="lg:col-span-5 rounded-lg border border-[#1E222C] bg-[#0F1117] p-5 space-y-4"
+        >
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-white">内部资金划转</h2>
+              <p className="text-[11px] text-neutral-400 mt-0.5">
+                {isLiveView
+                  ? '0 手续费秒级到账 · 服务端签名直连 Binance 万向划转'
+                  : '模拟现货与模拟 U本位合约钱包即时划转，实时同步至下单面板'}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-neutral-500">0 手续费</span>
+          </div>
+
+          {/* Direction Preset Selector */}
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded bg-[#090A0D] border border-[#1F2430]">
+            <button
+              type="button"
+              onClick={() => {
+                setDirection('MAIN_UMFUTURE');
+                setFeedback(null);
+              }}
+              className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                direction === 'MAIN_UMFUTURE'
+                  ? 'bg-sky-500/20 text-sky-200 border border-sky-500/45'
+                  : 'text-neutral-400 hover:text-white'
+              }`}
+            >
+              现货 → U本位合约
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDirection('UMFUTURE_MAIN');
+                setFeedback(null);
+              }}
+              className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                direction === 'UMFUTURE_MAIN'
+                  ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/45'
+                  : 'text-neutral-400 hover:text-white'
+              }`}
+            >
+              U本位合约 → 现货
+            </button>
+            {isLiveView && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDirection('MAIN_FUNDING');
+                    setFeedback(null);
+                  }}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                    direction === 'MAIN_FUNDING'
+                      ? 'bg-amber-500/20 text-amber-200 border border-amber-500/45'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  现货 → 资金账户
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDirection('FUNDING_MAIN');
+                    setFeedback(null);
+                  }}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                    direction === 'FUNDING_MAIN'
+                      ? 'bg-amber-500/20 text-amber-200 border border-amber-500/45'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  资金账户 → 现货
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* From -> To Visual Card + Swap Button */}
+          <div className="relative rounded-lg border border-[#222736] bg-[#0B0D12] p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-neutral-500">从 (转出账户)</span>
+              <span data-testid="transfer-from-label" className="text-xs font-semibold text-white">
+                {directionMeta.fromLabel}
+              </span>
+            </div>
+            <div className="border-t border-[#1A1E28] relative flex justify-center">
+              <button
+                type="button"
+                data-testid="swap-transfer-direction"
+                onClick={handleSwapDirection}
+                aria-label="互换划转方向"
+                title="互换转出与转入账户"
+                className="-my-3.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#151924] hover:bg-[#1E2434] border border-[#2A3142] text-[11px] text-sky-300 transition-colors"
+              >
+                <ArrowDownUp className="h-3 w-3" />
+                <span>方向互换</span>
+              </button>
+            </div>
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-[11px] text-neutral-500">到 (转入账户)</span>
+              <span data-testid="transfer-to-label" className="text-xs font-semibold text-sky-300">
+                {directionMeta.toLabel}
+              </span>
+            </div>
+          </div>
+
+          <form onSubmit={handleSubmitTransfer} className="space-y-3.5">
+            {/* Asset selector */}
+            <div className="space-y-1.5">
+              <label htmlFor="transfer-asset-select" className="block text-xs text-neutral-400">
+                划转币种
+              </label>
+              <select
+                id="transfer-asset-select"
+                value={asset}
+                onChange={(e) => {
+                  setAsset(e.target.value);
+                  setAmountInput('');
+                  setFeedback(null);
+                }}
+                className="w-full h-9 px-3 rounded bg-[#090A0D] border border-[#242938] text-xs font-mono text-white focus:outline-none focus:border-sky-500"
+              >
+                {assetOptions.map((opt) => (
+                  <option key={opt.asset} value={opt.asset}>
+                    {opt.asset}（可用 {fmtQty(opt.available)}）
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Amount input + Quick Percentage Buttons */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label htmlFor="transfer-amount-input" className="text-neutral-400">
+                  划转数量 ({asset})
+                </label>
+                <span className="font-mono tabular-nums text-[11px] text-neutral-400">
+                  {Number.isFinite(sourceAvailable)
+                    ? `可转 ${fmtQty(sourceAvailable)} ${asset}`
+                    : '由币安资金账户实时校验'}
+                </span>
+              </div>
+              <div className="relative">
+                <input
+                  id="transfer-amount-input"
+                  data-testid="transfer-amount-input"
+                  type="number"
+                  step="any"
+                  min="0"
+                  placeholder={`输入划转 ${asset} 数量`}
+                  value={amountInput}
+                  onChange={(e) => {
+                    setAmountInput(e.target.value);
+                    setFeedback(null);
+                  }}
+                  className="w-full h-10 pl-3 pr-16 rounded bg-[#090A0D] border border-[#242938] text-sm font-mono tabular-nums text-white placeholder:text-neutral-600 focus:outline-none focus:border-sky-500"
+                />
+                <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-mono text-neutral-500">
+                  {asset}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-4 gap-1.5 pt-0.5">
+                {[
+                  { label: '25%', val: 0.25 },
+                  { label: '50%', val: 0.5 },
+                  { label: '75%', val: 0.75 },
+                  { label: '全部', val: 1 },
+                ].map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    onClick={() => handleQuickPct(chip.val)}
+                    disabled={!Number.isFinite(sourceAvailable) || sourceAvailable <= 0}
+                    className="py-1 rounded bg-[#141721] hover:bg-[#1C2130] border border-[#232837] text-[11px] font-mono text-neutral-300 hover:text-white transition-colors disabled:opacity-40"
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Security & Permission Guidance */}
+            <div className="rounded border border-[#1E2330] bg-[#0B0D12] px-3 py-2 text-[11px] text-neutral-400 flex items-start gap-2">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+              <span>
+                {isLiveView
+                  ? '实盘划转需服务端开启 LIVE_TRADING_ENABLED=true 且币安 API 勾选「允许万向划转」；划转提交后系统会自动重新同步现货与合约余额。'
+                  : '模拟账户划转立即生效并持久化保存，可直接回到「实时盯盘」测试不同现货/合约保证金分配。'}
+              </span>
+            </div>
+
+            {feedback && (
+              <div
+                data-testid="transfer-feedback"
+                role="alert"
+                className={`rounded border px-3 py-2 text-xs flex items-start gap-2 ${
+                  feedback.ok
+                    ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
+                    : 'border-rose-500/45 bg-rose-950/35 text-rose-200'
+                }`}
+              >
+                {feedback.ok ? (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+                )}
+                <span>{feedback.message}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              data-testid="submit-transfer-btn"
+              disabled={submitting}
+              className={`w-full py-2.5 rounded text-xs font-semibold transition-colors disabled:opacity-50 ${
+                direction === 'MAIN_UMFUTURE'
+                  ? 'bg-sky-500 hover:bg-sky-400 text-[#04131E]'
+                  : 'bg-[#0ECB81] hover:bg-[#12dc8e] text-[#051810]'
+              }`}
+            >
+              {submitting
+                ? '正在提交划转...'
+                : `确认划转至 ${directionMeta.toLabel.split(' ')[0]}`}
+            </button>
+          </form>
+        </section>
+
+        {/* Right: Tabbed Asset Breakdown & Transfer History */}
+        <section
+          data-testid="account-details-panel"
+          className="lg:col-span-7 rounded-lg border border-[#1E222C] bg-[#0F1117] overflow-hidden"
+        >
+          <div className="px-4 border-b border-[#1D2029] flex flex-wrap items-center justify-between gap-2">
+            <div role="tablist" aria-label="账户明细切换" className="flex items-center gap-5">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === 'spot'}
+                onClick={() => setDetailTab('spot')}
+                className={`py-3 text-xs font-medium border-b-2 transition-colors ${
+                  detailTab === 'spot'
+                    ? 'border-emerald-400 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                现货钱包资产 ({spotRows.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === 'futures'}
+                onClick={() => setDetailTab('futures')}
+                className={`py-3 text-xs font-medium border-b-2 transition-colors ${
+                  detailTab === 'futures'
+                    ? 'border-sky-400 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                U本位合约资产与持仓 ({futuresBalanceRows.length + futuresPositions.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === 'history'}
+                data-testid="account-history-tab"
+                onClick={() => setDetailTab('history')}
+                className={`py-3 text-xs font-medium border-b-2 transition-colors ${
+                  detailTab === 'history'
+                    ? 'border-blue-400 text-white'
+                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                }`}
+              >
+                划转流水 ({mergedTransferHistory.length})
+              </button>
+            </div>
+
+            {detailTab === 'history' && isLiveView && (
+              <button
+                type="button"
+                onClick={() => onRefreshTransferHistory(activeVenueId)}
+                disabled={loadingTransferHistory}
+                className="inline-flex items-center gap-1 text-[11px] text-neutral-400 hover:text-white transition-colors"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingTransferHistory ? 'animate-spin text-sky-400' : ''}`} />
+                <span>刷新流水</span>
+              </button>
+            )}
+          </div>
+
+          {/* Spot Wallet Assets Table */}
+          {detailTab === 'spot' && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#0B0D12] text-[11px] text-neutral-500 border-b border-[#1A1E28]">
+                  <tr>
+                    <th className="py-2.5 px-4 font-medium">币种</th>
+                    <th className="py-2.5 px-3 font-medium text-right">可用数量</th>
+                    <th className="py-2.5 px-3 font-medium text-right">冻结/挂单</th>
+                    <th className="py-2.5 px-3 font-medium text-right">USD 估值</th>
+                    <th className="py-2.5 px-3 font-medium text-right">成本 / 浮盈亏</th>
+                    <th className="py-2.5 px-4 font-medium text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#171A23] font-mono tabular-nums">
+                  {spotRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-neutral-500 font-sans">
+                        暂无现货资产余额。
+                      </td>
+                    </tr>
+                  ) : (
+                    spotRows.map((row) => {
+                      const cleanBase = row.isEarn ? row.asset.slice(2) : row.asset;
+                      const isStable = cleanBase === 'USDT' || cleanBase === 'USDC' || cleanBase === 'FDUSD';
+                      const pairSym = `${cleanBase}/USDT`;
+                      return (
+                        <tr key={`${row.asset}-${row.isEarn ? 'earn' : 'spot'}`} className="hover:bg-[#131722]/60">
+                          <td className="py-2.5 px-4 font-sans">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-semibold text-white">{row.asset}</span>
+                              {row.isEarn && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                  活期理财
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-neutral-200">{fmtQty(row.free)}</td>
+                          <td className="py-2.5 px-3 text-right text-neutral-500">{fmtQty(row.locked)}</td>
+                          <td className="py-2.5 px-3 text-right text-white font-medium">
+                            ${fmtUsd(row.usdValue ?? 0)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            {isStable ? (
+                              <span className="text-neutral-500">—</span>
+                            ) : row.avgCostUsd ? (
+                              <div>
+                                <div className="text-neutral-300">${row.avgCostUsd.toFixed(2)}</div>
+                                {row.unrealizedPnlUsd !== null && row.unrealizedPnlUsd !== undefined && (
+                                  <div
+                                    className={`text-[10px] ${
+                                      row.unrealizedPnlUsd >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                                    }`}
+                                  >
+                                    {row.unrealizedPnlUsd >= 0 ? '+' : ''}${row.unrealizedPnlUsd.toFixed(2)}
+                                    {row.unrealizedPnlPct !== null && row.unrealizedPnlPct !== undefined
+                                      ? ` (${row.unrealizedPnlPct >= 0 ? '+' : ''}${row.unrealizedPnlPct.toFixed(2)}%)`
+                                      : ''}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-neutral-500 text-[11px]">无成交成本</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-sans">
+                            {isStable ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDirection('MAIN_UMFUTURE');
+                                  setAsset(cleanBase);
+                                }}
+                                className="text-[11px] text-sky-400 hover:text-sky-300"
+                              >
+                                转入合约
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => onJumpToSymbol(pairSym, 'SPOT')}
+                                className="inline-flex items-center gap-0.5 text-[11px] text-emerald-400 hover:text-emerald-300"
+                              >
+                                <span>去交易</span>
+                                <ArrowUpRight className="h-3 w-3" />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Futures Margin Balances & Open Perpetual Positions */}
+          {detailTab === 'futures' && (
+            <div className="divide-y divide-[#1D2029]">
+              <div className="p-4 space-y-2.5">
+                <div className="text-xs font-medium text-neutral-300">U本位合约保证金资产</div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-[#0B0D12] text-[11px] text-neutral-500 border-b border-[#1A1E28]">
+                      <tr>
+                        <th className="py-2 px-3 font-medium">保证金币种</th>
+                        <th className="py-2 px-3 font-medium text-right">可用保证金</th>
+                        <th className="py-2 px-3 font-medium text-right">持仓/挂单占用</th>
+                        <th className="py-2 px-3 font-medium text-right">未实现盈亏</th>
+                        <th className="py-2 px-3 font-medium text-right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#171A23] font-mono tabular-nums">
+                      {futuresBalanceRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-5 text-center text-neutral-500 font-sans">
+                            暂无 U本位合约保证金资产，可在左侧从现货划转 USDT 至合约钱包。
+                          </td>
+                        </tr>
+                      ) : (
+                        futuresBalanceRows.map((row) => (
+                          <tr key={`fut-${row.asset}`} className="hover:bg-[#131722]/60">
+                            <td className="py-2.5 px-3 font-semibold text-white font-sans">{row.asset}</td>
+                            <td className="py-2.5 px-3 text-right text-sky-300">{fmtQty(row.free)}</td>
+                            <td className="py-2.5 px-3 text-right text-neutral-400">{fmtQty(row.locked)}</td>
+                            <td
+                              className={`py-2.5 px-3 text-right ${
+                                (row.unrealizedPnlUsd ?? 0) >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                              }`}
+                            >
+                              {(row.unrealizedPnlUsd ?? 0) >= 0 ? '+' : ''}$
+                              {fmtUsd(row.unrealizedPnlUsd ?? 0)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-sans">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDirection('UMFUTURE_MAIN');
+                                  setAsset(row.asset);
+                                }}
+                                className="text-[11px] text-emerald-400 hover:text-emerald-300"
+                              >
+                                转回现货
+                              </button>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="p-4 space-y-2.5">
+                <div className="text-xs font-medium text-neutral-300">
+                  当前永续合约持仓 ({futuresPositions.length})
+                </div>
+                {futuresPositions.length === 0 ? (
+                  <p className="text-xs text-neutral-500 py-3">
+                    当前无活跃 U本位合约持仓，划转保证金后可在「实时盯盘」切换永续合约开多/开空。
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#0B0D12] text-[11px] text-neutral-500 border-b border-[#1A1E28]">
+                        <tr>
+                          <th className="py-2 px-3 font-medium">合约标的</th>
+                          <th className="py-2 px-3 font-medium">方向 / 杠杆</th>
+                          <th className="py-2 px-3 font-medium text-right">持仓量</th>
+                          <th className="py-2 px-3 font-medium text-right">开仓均价</th>
+                          <th className="py-2 px-3 font-medium text-right">未实现盈亏</th>
+                          <th className="py-2 px-3 font-medium text-right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#171A23] font-mono tabular-nums">
+                        {futuresPositions.map((p) => {
+                          const prec = getSymbolMeta(p.symbol).precision;
+                          return (
+                            <tr key={`fp-${p.symbol}-${p.side}`} className="hover:bg-[#131722]/60">
+                              <td className="py-2.5 px-3 font-semibold text-white">{p.symbol}</td>
+                              <td className="py-2.5 px-3 font-sans">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                    p.side === 'SHORT'
+                                      ? 'bg-rose-500/20 text-rose-300'
+                                      : 'bg-emerald-500/20 text-emerald-300'
+                                  }`}
+                                >
+                                  {p.side === 'SHORT' ? '做空' : '做多'} {p.leverage ?? 1}x
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-neutral-200">{fmtQty(p.quantity)}</td>
+                              <td className="py-2.5 px-3 text-right text-neutral-300">
+                                {p.avgEntryPrice.toFixed(prec)}
+                              </td>
+                              <td
+                                className={`py-2.5 px-3 text-right ${
+                                  (p.unrealizedPnl ?? 0) >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                                }`}
+                              >
+                                {(p.unrealizedPnl ?? 0) >= 0 ? '+' : ''}${fmtUsd(p.unrealizedPnl ?? 0)}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-sans">
+                                <button
+                                  type="button"
+                                  onClick={() => onJumpToSymbol(p.symbol.replace(':PERP', ''), 'FUTURES')}
+                                  className="inline-flex items-center gap-0.5 text-[11px] text-sky-400 hover:text-sky-300"
+                                >
+                                  <span>去盯盘</span>
+                                  <ArrowUpRight className="h-3 w-3" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Transfer History Table */}
+          {detailTab === 'history' && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#0B0D12] text-[11px] text-neutral-500 border-b border-[#1A1E28]">
+                  <tr>
+                    <th className="py-2.5 px-4 font-medium">时间</th>
+                    <th className="py-2.5 px-3 font-medium">划转方向</th>
+                    <th className="py-2.5 px-3 font-medium">币种</th>
+                    <th className="py-2.5 px-3 font-medium text-right">划转数量</th>
+                    <th className="py-2.5 px-3 font-medium">通道</th>
+                    <th className="py-2.5 px-4 font-medium text-right">状态</th>
+                  </tr>
+                </thead>
+                <tbody
+                  data-testid="transfer-history-rows"
+                  className="divide-y divide-[#171A23] font-mono tabular-nums"
+                >
+                  {mergedTransferHistory.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-neutral-500 font-sans">
+                        暂无资金划转记录，在左侧提交划转后将实时记录流水。
+                      </td>
+                    </tr>
+                  ) : (
+                    mergedTransferHistory.map((rec) => {
+                      const dMeta = TRANSFER_DIRECTION_META[rec.direction];
+                      return (
+                        <tr key={rec.id} className="hover:bg-[#131722]/60">
+                          <td className="py-2.5 px-4 text-neutral-400">
+                            {new Date(rec.timestamp * 1000).toLocaleString('zh-CN', {
+                              month: '2-digit',
+                              day: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                              hour12: false,
+                            })}
+                          </td>
+                          <td className="py-2.5 px-3 font-sans text-neutral-200">
+                            {dMeta?.shortLabel ?? rec.direction}
+                          </td>
+                          <td className="py-2.5 px-3 font-semibold text-white">{rec.asset}</td>
+                          <td className="py-2.5 px-3 text-right text-white font-medium">
+                            {fmtQty(rec.amount)}
+                          </td>
+                          <td className="py-2.5 px-3 font-sans text-[11px] text-neutral-400">
+                            {rec.executionChannel === 'LIVE_API' ? '币安实盘' : '模拟账户'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-sans">
+                            <span
+                              className={`text-[11px] px-1.5 py-0.5 rounded ${
+                                rec.status === 'CONFIRMED'
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : rec.status === 'FAILED'
+                                    ? 'bg-rose-500/15 text-rose-300'
+                                    : 'bg-amber-500/15 text-amber-300'
+                              }`}
+                            >
+                              {rec.status === 'CONFIRMED'
+                                ? '已到账'
+                                : rec.status === 'FAILED'
+                                  ? '失败'
+                                  : '处理中'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

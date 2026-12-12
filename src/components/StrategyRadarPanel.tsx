@@ -7,6 +7,7 @@ import {
   ArrowUpRight,
   Crosshair,
   Loader2,
+  Maximize2,
   Pause,
   Play,
   Radar,
@@ -18,10 +19,13 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { formatFundingRatePct } from '../quant/derivativesOverlay';
 import type {
   AddPositionPlan,
   ChartAiPriceLevel,
+  DerivativesSentimentSnapshot,
   MarketTicker,
+  OverlayModulationVerdict,
   RadarRotationCandidate,
   RadarScanResult,
   RadarSignalItem,
@@ -44,6 +48,10 @@ interface StrategyRadarPanelProps {
   monitoredSymbols: SymbolId[];
   availableSymbols: Array<{ symbol: SymbolId; name: string; isHeld: boolean }>;
   tickers?: Record<SymbolId, MarketTicker>;
+  derivatives?: DerivativesSentimentSnapshot | null;
+  overlayVerdict?: OverlayModulationVerdict | null;
+  macroBlackoutActive?: boolean;
+  onToggleMacroBlackout?: () => void;
   onToggleAutoScan: () => void;
   onToggleSyncChartTimeframe?: () => void;
   onChangeScanTimeframe: (tf: Timeframe) => void;
@@ -56,6 +64,7 @@ interface StrategyRadarPanelProps {
   onPinLevelOnChart: (symbol: SymbolId, level: ChartAiPriceLevel) => void;
   onJumpToSymbol: (symbol: SymbolId) => void;
   onAskAiAboutSignal: (symbol: SymbolId, prompt: string) => void;
+  onPopoutFloating?: () => void;
 }
 
 const RADAR_TIMEFRAMES: Timeframe[] = ['5m', '15m', '1h', '4h', '1d'];
@@ -92,6 +101,10 @@ export function StrategyRadarPanel({
   monitoredSymbols,
   availableSymbols,
   tickers,
+  derivatives,
+  overlayVerdict,
+  macroBlackoutActive = false,
+  onToggleMacroBlackout,
   onToggleAutoScan,
   onToggleSyncChartTimeframe,
   onChangeScanTimeframe,
@@ -104,6 +117,7 @@ export function StrategyRadarPanel({
   onPinLevelOnChart,
   onJumpToSymbol,
   onAskAiAboutSignal,
+  onPopoutFloating,
 }: StrategyRadarPanelProps) {
   const [subView, setSubView] = useState<'all' | 'reduce' | 'rotation' | 'add_map'>('all');
   const [showSymbolPicker, setShowSymbolPicker] = useState(false);
@@ -147,28 +161,38 @@ export function StrategyRadarPanel({
     });
   };
 
-  const triggerPrefillFromRotation = (cand: RadarRotationCandidate) => {
+  const triggerPrefillFromRotation = (
+    cand: RadarRotationCandidate,
+    overrideMarketType?: 'SPOT' | 'FUTURES'
+  ) => {
     const isShort = cand.direction === 'SHORT';
     const isPullback = cand.entryMode === 'PULLBACK_LIMIT';
+    const resolvedMarketType: 'SPOT' | 'FUTURES' = isShort
+      ? 'FUTURES'
+      : overrideMarketType ?? 'SPOT';
     onApplyPrefill({
-      id: `prefill-${cand.id}-${Date.now()}`,
+      id: `prefill-${cand.id}-${resolvedMarketType}-${Date.now()}`,
       symbol: cand.targetSymbol,
       timeframe: scanTimeframe,
       side: isShort ? 'SELL' : 'BUY',
-      marketType: isShort ? 'FUTURES' : 'SPOT',
-      futuresAction: isShort ? 'OPEN_SHORT' : undefined,
-      leverage: isShort ? 1 : undefined,
+      marketType: resolvedMarketType,
+      futuresAction:
+        resolvedMarketType === 'FUTURES' ? (isShort ? 'OPEN_SHORT' : 'OPEN_LONG') : undefined,
+      leverage: resolvedMarketType === 'FUTURES' ? (isShort ? 1 : 2) : undefined,
       orderType: 'LIMIT',
       limitPrice: cand.entryPrice,
-      quantity: cand.suggestedQty,
+      allocationPct: 0.25,
+      allowFuturesAutoRoute: !isShort && !overrideMarketType,
       stopLossPrice: cand.stopLossPrice,
-      takeProfitPrice: cand.targetPrice,
+      takeProfitPrice: cand.tp1Price ?? cand.targetPrice,
       badge: isShort
-        ? '反抽遇阻短空观察 (默认 1x · 自动带止损)'
-        : isPullback
-          ? '强势回调挂单 (勿追高 · 自动带结构止损)'
-          : '轮动顺势做多 (自动带结构止损)',
-      reason: `${cand.headline} · 止损 ${fmtNum(cand.stopLossPrice, cand.precision)} / 目标 ${fmtNum(cand.targetPrice, cand.precision)} (盈亏比 ${cand.riskRewardRatio}:1)`,
+        ? '反抽遇阻短空观察 (合约 1x · 自动带止损)'
+        : resolvedMarketType === 'FUTURES'
+          ? '永续合约开多 (默认 2x · 自动带结构止损)'
+          : isPullback
+            ? '强势回调挂单 (勿追高 · 自动带结构止损)'
+            : '轮动顺势做多 (自动带结构止损)',
+      reason: `${cand.headline} · 止损 ${fmtNum(cand.stopLossPrice, cand.precision)} / 目标 ${fmtNum(cand.tp1Price ?? cand.targetPrice, cand.precision)} (盈亏比 ${cand.riskRewardRatio}:1)`,
       pinLevel: {
         label: isShort ? '参考空点' : isPullback ? '回调限价买点' : '参考买点',
         price: cand.entryPrice,
@@ -192,6 +216,8 @@ export function StrategyRadarPanel({
       orderType: 'LIMIT',
       limitPrice: tier.price,
       quantity: suggestedQty,
+      allocationPct: tier.suggestedAddRatioPct / 100,
+      allowFuturesAutoRoute: true,
       badge: `第${tier.tier}批限价加仓`,
       reason: `${plan.symbol} ${tier.label}（${tier.basis}），若成交预计均价${
         tier.projectedAvgCost !== null
@@ -304,7 +330,7 @@ export function StrategyRadarPanel({
             }`}
           >
             <SlidersHorizontal className="h-3 w-3" />
-            <span>监控标的 ({monitoredSymbols.length})</span>
+            <span>监控标的 ({monitoredSymbols.length}/24)</span>
           </button>
 
           <button
@@ -330,6 +356,18 @@ export function StrategyRadarPanel({
               {new Date(scanResult.scannedAt * 1000).toLocaleTimeString('zh-CN', { hour12: false })}
             </span>
           )}
+          {onPopoutFloating && (
+            <button
+              type="button"
+              onClick={onPopoutFloating}
+              aria-label="以悬浮弹窗打开盯盘雷达"
+              title="以悬浮弹窗打开雷达，不遮挡底部持仓与委托明细"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-200 text-[11px] font-medium transition-colors"
+            >
+              <Maximize2 className="h-3 w-3" />
+              <span>悬浮弹窗</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onScanNow}
@@ -343,16 +381,85 @@ export function StrategyRadarPanel({
         </div>
       </div>
 
+      {/* Decoupled Macro + Derivatives Crowding + News Overlay Strip */}
+      {overlayVerdict && (
+        <div
+          data-testid="radar-overlay-bar"
+          className="px-5 py-2 bg-[#090C13] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span
+              className={`px-1.5 py-0.5 rounded border font-semibold ${
+                overlayVerdict.regime === 'MACRO_BLACKOUT'
+                  ? 'border-rose-500/50 bg-rose-500/20 text-rose-200'
+                  : overlayVerdict.regime === 'SHORT_SQUEEZE_RISK'
+                    ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                    : overlayVerdict.regime === 'LONG_OVERHEAT_RISK'
+                      ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
+                      : 'border-sky-500/35 bg-sky-500/10 text-sky-300'
+              }`}
+            >
+              {overlayVerdict.label}
+            </span>
+            {derivatives?.supported && derivatives.fundingRate !== null && (
+              <span className="font-mono tabular-nums text-neutral-400">
+                {derivatives.futuresPair} 费率{' '}
+                <strong className={derivatives.fundingRate < 0 ? 'text-[#0ECB81]' : 'text-neutral-200'}>
+                  {formatFundingRatePct(derivatives.fundingRate)}
+                </strong>
+                {derivatives.oiChangePct24h !== null && (
+                  <>
+                    {' '}· 24h OI{' '}
+                    <strong className={derivatives.oiChangePct24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>
+                      {derivatives.oiChangePct24h >= 0 ? '+' : ''}
+                      {derivatives.oiChangePct24h.toFixed(1)}%
+                    </strong>
+                  </>
+                )}
+                {derivatives.globalLongShortRatio !== null && (
+                  <>
+                    {' '}· 多空比 <strong className="text-neutral-200">{derivatives.globalLongShortRatio.toFixed(2)}</strong>
+                  </>
+                )}
+              </span>
+            )}
+            <span className="text-neutral-400">
+              {overlayVerdict.pricedInNote ?? overlayVerdict.summary}
+            </span>
+          </div>
+          {onToggleMacroBlackout && (
+            <button
+              type="button"
+              onClick={onToggleMacroBlackout}
+              className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors shrink-0 ${
+                macroBlackoutActive
+                  ? 'border-rose-500/60 bg-rose-500/20 text-rose-200'
+                  : 'border-[#252A38] bg-[#12151E] text-neutral-400 hover:text-amber-200 hover:border-amber-500/40'
+              }`}
+            >
+              {macroBlackoutActive ? '静默闸门开启中' : 'CPI/FOMC 静默闸门'}
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Optional Collapsible Symbol Watch Pool Editor */}
       {showSymbolPicker && (
-        <div className="px-5 py-2.5 bg-[#0F121A] flex flex-wrap items-center gap-1.5 text-[11px]">
-          <span className="text-neutral-400 mr-1">勾选参与自动盯盘的标的（持仓会自动纳入）：</span>
+        <div
+          data-testid="radar-symbol-picker"
+          className="px-5 py-2.5 bg-[#0F121A] flex flex-wrap items-center gap-1.5 text-[11px]"
+        >
+          <span className="text-neutral-400 mr-1">
+            勾选参与自动盯盘的标的（最多 24 个 · 当前已选 {monitoredSymbols.length}/24 · 持仓自动纳入）：
+          </span>
           {availableSymbols.map((item) => {
             const active = monitoredSymbols.includes(item.symbol);
             return (
               <button
                 key={item.symbol}
                 type="button"
+                data-testid={`radar-sym-toggle-${item.symbol}`}
+                aria-pressed={active}
                 onClick={() => onToggleSymbol(item.symbol)}
                 className={`px-2 py-0.5 rounded border font-mono transition-colors ${
                   active
@@ -464,7 +571,7 @@ export function StrategyRadarPanel({
                     : isShort
                       ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                       : isAdd
-                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
                         : isLong
                           ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                           : 'bg-sky-500/20 text-sky-300 border-sky-500/40';
@@ -476,7 +583,7 @@ export function StrategyRadarPanel({
                     : isShort
                       ? '反抽短空观察'
                       : isAdd
-                        ? '临近加仓支撑'
+                        ? '现货/波段补仓区'
                         : isPullbackLong
                           ? '强势回调挂单'
                           : isLong
@@ -575,9 +682,10 @@ export function StrategyRadarPanel({
                                   leverage: 1,
                                   orderType: 'LIMIT',
                                   limitPrice: sig.tradeSetup!.entryPrice,
+                                  allocationPct: 0.25,
                                   stopLossPrice: sig.tradeSetup!.stopLossPrice,
-                                  takeProfitPrice: sig.tradeSetup!.targetPrice,
-                                  badge: '短空观察预填 (默认 1x · 自动带止损)',
+                                  takeProfitPrice: sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice,
+                                  badge: '合约开空预填 (默认 1x · 自动带止损)',
                                   reason: sig.headline,
                                   pinLevel: {
                                     label: '短线空点',
@@ -595,45 +703,84 @@ export function StrategyRadarPanel({
                           )}
 
                           {(isAdd || isLong) && sig.tradeSetup && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onApplyPrefill({
-                                  id: `prefill-${sig.id}-${Date.now()}`,
-                                  symbol: sig.symbol,
-                                  timeframe: sig.timeframe,
-                                  side: 'BUY',
-                                  orderType: 'LIMIT',
-                                  limitPrice: sig.tradeSetup!.entryPrice,
-                                  stopLossPrice: sig.tradeSetup!.stopLossPrice,
-                                  takeProfitPrice: sig.tradeSetup!.targetPrice,
-                                  badge: isAdd
-                                    ? '支撑位限价加仓 (自动带止损)'
-                                    : isPullbackLong
-                                      ? '强势回调挂单 (勿追高 · 自动带结构止损)'
-                                      : '顺势做多预填 (自动带结构止损)',
-                                  reason: sig.headline,
-                                  pinLevel: {
-                                    label: isAdd
-                                      ? '加仓支撑位'
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onApplyPrefill({
+                                    id: `prefill-${sig.id}-spot-${Date.now()}`,
+                                    symbol: sig.symbol,
+                                    timeframe: sig.timeframe,
+                                    side: 'BUY',
+                                    marketType: 'SPOT',
+                                    orderType: 'LIMIT',
+                                    limitPrice: sig.tradeSetup!.entryPrice,
+                                    allocationPct: 0.25,
+                                    allowFuturesAutoRoute: true,
+                                    stopLossPrice: sig.tradeSetup!.stopLossPrice,
+                                    takeProfitPrice: sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice,
+                                    badge: isAdd
+                                      ? '支撑位限价加仓 (自动带止损)'
                                       : isPullbackLong
-                                        ? '回调限价买点'
-                                        : '做多观察位',
-                                    price: sig.tradeSetup!.entryPrice,
-                                    kind: 'SUPPORT',
-                                    reason: sig.tradeSetup!.entryBasis ?? sig.summary,
-                                  },
-                                })
-                              }
-                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-white text-[11px] font-medium transition-colors ${
-                                isPullbackLong
-                                  ? 'bg-teal-600 hover:bg-teal-500'
-                                  : 'bg-emerald-600 hover:bg-emerald-500'
-                              }`}
-                            >
-                              <ArrowUpRight className="h-3.5 w-3.5" />
-                              <span>{sig.actionLabel}</span>
-                            </button>
+                                        ? '强势回调挂单 (勿追高 · 自动带结构止损)'
+                                        : '顺势做多预填 (自动带结构止损)',
+                                    reason: sig.headline,
+                                    pinLevel: {
+                                      label: isAdd
+                                        ? '加仓支撑位'
+                                        : isPullbackLong
+                                          ? '回调限价买点'
+                                          : '做多观察位',
+                                      price: sig.tradeSetup!.entryPrice,
+                                      kind: 'SUPPORT',
+                                      reason: sig.tradeSetup!.entryBasis ?? sig.summary,
+                                    },
+                                  })
+                                }
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-white text-[11px] font-medium transition-colors ${
+                                  isPullbackLong
+                                    ? 'bg-teal-600 hover:bg-teal-500'
+                                    : 'bg-emerald-600 hover:bg-emerald-500'
+                                }`}
+                              >
+                                <ArrowUpRight className="h-3.5 w-3.5" />
+                                <span>{sig.actionLabel}</span>
+                              </button>
+                              {sig.symbol.includes('/USDT') && (
+                                <button
+                                  type="button"
+                                  data-testid={`radar-futures-long-${sig.symbol}`}
+                                  onClick={() =>
+                                    onApplyPrefill({
+                                      id: `prefill-${sig.id}-fut-long-${Date.now()}`,
+                                      symbol: sig.symbol,
+                                      timeframe: sig.timeframe,
+                                      side: 'BUY',
+                                      marketType: 'FUTURES',
+                                      futuresAction: 'OPEN_LONG',
+                                      leverage: 2,
+                                      orderType: 'LIMIT',
+                                      limitPrice: sig.tradeSetup!.entryPrice,
+                                      allocationPct: 0.25,
+                                      stopLossPrice: sig.tradeSetup!.stopLossPrice,
+                                      takeProfitPrice: sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice,
+                                      badge: '永续合约开多 (2x · 自动带结构止损)',
+                                      reason: `${sig.headline}（已切换 U本位合约开多）`,
+                                      pinLevel: {
+                                        label: '合约开多点',
+                                        price: sig.tradeSetup!.entryPrice,
+                                        kind: 'SUPPORT',
+                                        reason: sig.tradeSetup!.entryBasis ?? sig.summary,
+                                      },
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-sky-500/45 bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 text-[11px] font-medium transition-colors"
+                                >
+                                  <TrendingUp className="h-3 w-3" />
+                                  <span>合约开多</span>
+                                </button>
+                              )}
+                            </>
                           )}
 
                           {sig.addPlan && (
@@ -677,6 +824,147 @@ export function StrategyRadarPanel({
                           <span key={i}>• {r}</span>
                         ))}
                       </div>
+
+                      {/* Structured Execution Matrix (TP1/TP2 + Split Entries + TTL Invalidation) on Long/Short Signals */}
+                      {(isLong || isShort) && sig.tradeSetup && (
+                        <div className="space-y-2 pt-2 border-t border-white/5 text-[11px]">
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono tabular-nums bg-[#0C0F16] border border-[#1E2534] rounded px-2.5 py-2">
+                            <div>
+                              <span className="text-neutral-500 block font-sans text-[10px]">
+                                {isShort ? '参考空点' : isPullbackLong ? '一档回调挂单' : '参考买点'}
+                              </span>
+                              <span className={isShort ? 'text-amber-300 font-semibold' : 'text-emerald-300 font-semibold'}>
+                                {fmtNum(sig.tradeSetup.entryPrice, sig.precision)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-neutral-500 block font-sans text-[10px]">结构止损</span>
+                              <span className="text-rose-400 font-semibold">
+                                {fmtNum(sig.tradeSetup.stopLossPrice, sig.precision)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-neutral-500 block font-sans text-[10px]">
+                                TP1 · 止盈50%推保本
+                              </span>
+                              <span className="text-teal-300 font-semibold">
+                                {fmtNum(sig.tradeSetup.tp1Price ?? sig.tradeSetup.targetPrice, sig.precision)}
+                                {sig.tradeSetup.tp1Rr ? ` (${sig.tradeSetup.tp1Rr}R)` : ''}
+                              </span>
+                              {sig.tradeSetup.tp1Basis && (
+                                <span
+                                  className="block font-sans text-[9px] text-teal-400/80 truncate"
+                                  title={sig.tradeSetup.tp1Basis}
+                                >
+                                  {sig.tradeSetup.tp1Basis.split('（')[0]}
+                                </span>
+                              )}
+                            </div>
+                            <div>
+                              <span className="text-neutral-500 block font-sans text-[10px]">
+                                TP2 · 扩展完整目标
+                              </span>
+                              <span className="text-sky-300 font-semibold">
+                                {fmtNum(sig.tradeSetup.tp2Price ?? sig.tradeSetup.targetPrice, sig.precision)} ({sig.tradeSetup.riskRewardRatio}R)
+                              </span>
+                            </div>
+                          </div>
+
+                          {sig.tradeSetup.mtfConstraint && (
+                            <div
+                              data-testid={`radar-mtf-warning-${sig.symbol}`}
+                              className="rounded border border-orange-500/35 bg-orange-500/10 px-2.5 py-1.5 text-[11px] text-orange-200 flex items-start gap-1.5"
+                            >
+                              <span className="shrink-0 font-semibold text-orange-300">
+                                大周期联防 ({sig.tradeSetup.mtfConstraint.higherTimeframe}
+                                {sig.tradeSetup.mtfConstraint.scorePenalty > 0
+                                  ? ` · 评分-${sig.tradeSetup.mtfConstraint.scorePenalty}`
+                                  : ''}
+                                ):
+                              </span>
+                              <span>{sig.tradeSetup.mtfConstraint.warning}</span>
+                            </div>
+                          )}
+
+                          {sig.tradeSetup.splitEntries && sig.tradeSetup.splitEntries.length === 2 && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              {sig.tradeSetup.splitEntries.map((tr) => (
+                                <div
+                                  key={tr.tranche}
+                                  className="rounded border border-teal-500/25 bg-[#0D1517] px-2.5 py-1.5 flex items-center justify-between gap-2"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="text-teal-300 font-medium font-mono tabular-nums">
+                                      分批第{tr.tranche}档 ({tr.ratioPct}%) · {fmtNum(tr.price, sig.precision)}
+                                    </div>
+                                    <div className="text-[10px] text-neutral-400 truncate" title={tr.basis}>
+                                      {tr.basis}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onApplyPrefill({
+                                        id: `prefill-${sig.id}-tr${tr.tranche}-${Date.now()}`,
+                                        symbol: sig.symbol,
+                                        timeframe: sig.timeframe,
+                                        side: 'BUY',
+                                        marketType: 'SPOT',
+                                        orderType: 'LIMIT',
+                                        limitPrice: tr.price,
+                                        allocationPct: tr.ratioPct / 100,
+                                        allowFuturesAutoRoute: true,
+                                        stopLossPrice: sig.tradeSetup!.stopLossPrice,
+                                        takeProfitPrice: sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice,
+                                        badge: `分批第${tr.tranche}档 (${tr.ratioPct}%) · 回调限价挂单`,
+                                        reason: `${sig.symbol} 分批接单第${tr.tranche}档 (${tr.basis})，止损 ${fmtNum(sig.tradeSetup!.stopLossPrice, sig.precision)} / TP1 ${fmtNum(sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice, sig.precision)}`,
+                                        pinLevel: {
+                                          label: `回调第${tr.tranche}档`,
+                                          price: tr.price,
+                                          kind: 'SUPPORT',
+                                          reason: tr.basis,
+                                        },
+                                      })
+                                    }
+                                    className="shrink-0 px-2 py-1 rounded border border-teal-500/40 bg-teal-500/15 hover:bg-teal-500/25 text-teal-200 text-[10px] font-medium transition-colors"
+                                  >
+                                    预填 {tr.ratioPct}%
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {sig.tradeSetup.expiryNote && (() => {
+                            const livePx = tickers?.[sig.symbol]?.price ?? sig.currentPrice;
+                            const isLiveBreached =
+                              sig.tradeSetup!.cancelIfPriceExceeds !== undefined &&
+                              livePx >= sig.tradeSetup!.cancelIfPriceExceeds;
+                            return (
+                              <div
+                                className={`rounded border px-2.5 py-1.5 text-[11px] flex items-start gap-1.5 ${
+                                  isLiveBreached
+                                    ? 'border-rose-500/45 bg-rose-500/15 text-rose-200'
+                                    : 'border-amber-500/25 bg-amber-500/10 text-amber-200/90'
+                                }`}
+                              >
+                                <span
+                                  className={`shrink-0 font-semibold ${
+                                    isLiveBreached ? 'text-rose-300' : 'text-amber-300'
+                                  }`}
+                                >
+                                  {isLiveBreached ? '实时已触发突破失效:' : '失效条件:'}
+                                </span>
+                                <span>
+                                  {isLiveBreached
+                                    ? `实时现价 (${fmtNum(livePx, sig.precision)}) 已突破失效阈值 ${fmtNum(sig.tradeSetup!.cancelIfPriceExceeds!, sig.precision)}，建议点击「立即扫描」刷新最新点位。`
+                                    : sig.tradeSetup!.expiryNote}
+                                </span>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      )}
 
                       {/* Inline Add-Back Zones Preview on Reduce Alerts */}
                       {isReduce && sig.addPlan && (
@@ -760,15 +1048,39 @@ export function StrategyRadarPanel({
                                       R:R {cand.riskRewardRatio}:1
                                     </span>
                                   </div>
-                                  <div className="font-mono text-[11px] text-neutral-300 tabular-nums">
-                                    {cand.entryMode === 'PULLBACK_LIMIT' ? '挂单' : '入场'}{' '}
-                                    {fmtNum(cand.entryPrice, cand.precision)} · 止损{' '}
-                                    {fmtNum(cand.stopLossPrice, cand.precision)} · 目标{' '}
-                                    {fmtNum(cand.targetPrice, cand.precision)}
+                                  <div className="font-mono text-[11px] text-neutral-300 tabular-nums space-y-0.5">
+                                    <div>
+                                      {cand.entryMode === 'PULLBACK_LIMIT' ? '挂单' : '入场'}{' '}
+                                      {fmtNum(cand.entryPrice, cand.precision)} · 止损{' '}
+                                      {fmtNum(cand.stopLossPrice, cand.precision)}
+                                    </div>
+                                    <div className="text-[10px] text-neutral-400">
+                                      {cand.tp1Price ? `TP1 ${fmtNum(cand.tp1Price, cand.precision)} (50%保本) · ` : ''}
+                                      TP2 {fmtNum(cand.tp2Price ?? cand.targetPrice, cand.precision)}
+                                    </div>
                                   </div>
-                                  <p className="text-[11px] text-neutral-400 line-clamp-1">
-                                    {cand.reasons[0] ?? cand.headline}
-                                  </p>
+                                  {cand.splitEntries && cand.splitEntries.length === 2 && (
+                                    <div className="text-[10px] font-mono text-teal-300/90">
+                                      分批: 50%@{fmtNum(cand.splitEntries[0].price, cand.precision)} + 50%@{fmtNum(cand.splitEntries[1].price, cand.precision)}
+                                    </div>
+                                  )}
+                                  {cand.mtfConstraint && (
+                                    <p
+                                      className="text-[10px] text-orange-300/95 line-clamp-2"
+                                      title={cand.mtfConstraint.warning}
+                                    >
+                                      联防({cand.mtfConstraint.higherTimeframe}): {cand.mtfConstraint.warning}
+                                    </p>
+                                  )}
+                                  {cand.expiryNote ? (
+                                    <p className="text-[10px] text-amber-300/85 line-clamp-1" title={cand.expiryNote}>
+                                      失效: {cand.expiryNote}
+                                    </p>
+                                  ) : !cand.mtfConstraint ? (
+                                    <p className="text-[11px] text-neutral-400 line-clamp-1">
+                                      {cand.reasons[0] ?? cand.headline}
+                                    </p>
+                                  ) : null}
                                 </div>
                                 <button
                                   type="button"
@@ -919,19 +1231,30 @@ export function StrategyRadarPanel({
                               评分 {cand.convictionScore} · R:R {cand.riskRewardRatio}:1
                             </span>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => triggerPrefillFromRotation(cand)}
-                            className={`shrink-0 whitespace-nowrap px-2.5 py-1 rounded text-white text-[11px] font-medium transition-colors ${
-                              isPullback
-                                ? 'bg-teal-600 hover:bg-teal-500'
-                                : 'bg-emerald-600 hover:bg-emerald-500'
-                            }`}
-                          >
-                            {isPullback ? '预填回调挂单' : '切换并预填买入'}
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => triggerPrefillFromRotation(cand)}
+                              className={`whitespace-nowrap px-2.5 py-1 rounded text-white text-[11px] font-medium transition-colors ${
+                                isPullback
+                                  ? 'bg-teal-600 hover:bg-teal-500'
+                                  : 'bg-emerald-600 hover:bg-emerald-500'
+                              }`}
+                            >
+                              {isPullback ? '预填回调挂单' : '现货买入'}
+                            </button>
+                            {cand.targetSymbol.includes('/USDT') && (
+                              <button
+                                type="button"
+                                onClick={() => triggerPrefillFromRotation(cand, 'FUTURES')}
+                                className="whitespace-nowrap px-2 py-1 rounded border border-sky-500/45 bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 text-[11px] font-medium transition-colors"
+                              >
+                                合约开多
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums bg-[#12151E] rounded px-2.5 py-1.5">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px] tabular-nums bg-[#12151E] rounded px-2.5 py-1.5">
                           <div>
                             <span className="text-neutral-500 block font-sans text-[10px]">
                               {isPullback ? '回调限价买点' : '参考买点'}
@@ -950,17 +1273,51 @@ export function StrategyRadarPanel({
                           </div>
                           <div>
                             <span className="text-neutral-500 block font-sans text-[10px]">
-                              波段目标
+                              TP1 (50%保本)
+                            </span>
+                            <span className="text-teal-300">
+                              {fmtNum(cand.tp1Price ?? cand.targetPrice, cand.precision)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-neutral-500 block font-sans text-[10px]">
+                              TP2 (完整目标)
                             </span>
                             <span className="text-sky-300">
-                              {fmtNum(cand.targetPrice, cand.precision)}
+                              {fmtNum(cand.tp2Price ?? cand.targetPrice, cand.precision)}
                             </span>
                           </div>
                         </div>
+                        {cand.splitEntries && cand.splitEntries.length === 2 && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                            {cand.splitEntries.map((tr) => (
+                              <span
+                                key={tr.tranche}
+                                className="px-1.5 py-0.5 rounded border border-teal-500/30 bg-teal-500/10 text-teal-200"
+                                title={tr.basis}
+                              >
+                                分批{tr.tranche} ({tr.ratioPct}%): {fmtNum(tr.price, cand.precision)}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {cand.mtfConstraint && (
+                          <div className="rounded border border-orange-500/35 bg-orange-500/10 px-2 py-1 text-[10px] text-orange-200">
+                            <span className="font-semibold text-orange-300">
+                              大周期联防 ({cand.mtfConstraint.higherTimeframe}):{' '}
+                            </span>
+                            {cand.mtfConstraint.warning}
+                          </div>
+                        )}
                         <div className="text-[11px] text-neutral-400 space-y-0.5">
                           {cand.reasons.map((r, i) => (
                             <div key={i}>• {r}</div>
                           ))}
+                          {cand.expiryNote && (
+                            <div className="text-[10px] text-amber-300/90 pt-0.5">
+                              失效条件: {cand.expiryNote}
+                            </div>
+                          )}
                           {(cand.entryBasis || cand.stopBasis) && (
                             <div className="text-[10px] text-neutral-500 pt-0.5">
                               {cand.entryBasis ? `挂单锚点: ${cand.entryBasis}` : ''}
@@ -981,6 +1338,11 @@ export function StrategyRadarPanel({
         {/* VIEW 4: Staged Add-Position Support Ladder ("到什么位置可以去加仓") */}
         {subView === 'add_map' && scanResult && (
           <div className="space-y-2.5">
+            <div className="rounded border border-cyan-500/25 bg-cyan-500/10 px-3 py-2 text-[11px] text-cyan-200/90 flex items-center justify-between gap-2 flex-wrap">
+              <span>
+                以下分批加仓位与放弃补仓警戒线已按当前雷达周期（<strong className="font-mono text-white">{scanTimeframe}</strong>）波动幅度动态校准，适用于<strong>现货 / 波段持仓分批低吸</strong>（与短线合约单结构止损相互独立）。
+              </span>
+            </div>
             {addPlans.map((plan) => (
               <div
                 key={plan.symbol}

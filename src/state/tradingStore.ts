@@ -9,6 +9,7 @@ import type {
   RiskConfig,
   SymbolId,
   Timeframe,
+  WalletTransferRecord,
 } from '../quant/types';
 
 export interface PersistedTradingState {
@@ -16,9 +17,11 @@ export interface PersistedTradingState {
   activeTimeframe: Timeframe;
   activeExchange: ExchangeId;
   cashUsdt: number;
+  futuresCashUsdt: number;
   dailyStartEquityUsdt: number;
   positions: PositionRecord[];
   orders: OrderRecord[];
+  transferHistory: WalletTransferRecord[];
   strategyConfig: MaStrategyConfig;
   riskConfig: RiskConfig;
   riskEvents: RiskAuditEvent[];
@@ -35,9 +38,11 @@ export function createSeedTradingState(): PersistedTradingState {
     activeSymbol: 'BTC/USDT',
     activeTimeframe: '1h',
     activeExchange: 'paper',
-    cashUsdt: 72800,
+    cashUsdt: 52800,
+    futuresCashUsdt: 20000,
     dailyStartEquityUsdt: 100000,
     seedAnchored: false,
+    transferHistory: [],
     positions: [
       {
         symbol: 'BTC/USDT',
@@ -187,10 +192,15 @@ export function loadTradingState(): PersistedTradingState {
     return {
       ...seed,
       ...parsed,
+      futuresCashUsdt:
+        typeof parsed.futuresCashUsdt === 'number' && Number.isFinite(parsed.futuresCashUsdt) && parsed.futuresCashUsdt >= 0
+          ? parsed.futuresCashUsdt
+          : seed.futuresCashUsdt,
       strategyConfig: { ...seed.strategyConfig, ...(parsed.strategyConfig ?? {}) },
       riskConfig: { ...seed.riskConfig, ...(parsed.riskConfig ?? {}) },
       positions: Array.isArray(parsed.positions) ? parsed.positions : seed.positions,
       orders: Array.isArray(parsed.orders) ? parsed.orders : seed.orders,
+      transferHistory: Array.isArray(parsed.transferHistory) ? parsed.transferHistory : seed.transferHistory,
       riskEvents: Array.isArray(parsed.riskEvents) ? parsed.riskEvents : seed.riskEvents,
     };
   } catch {

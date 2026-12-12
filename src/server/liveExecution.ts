@@ -30,7 +30,15 @@ import type {
   VenueDiagnosticCheck,
   VenuePositionItem,
   VenueReadinessItem,
+  WalletTransferDirection,
+  WalletTransferRecord,
+  WalletTransferResponse,
 } from '../quant/types.ts';
+import {
+  TRANSFER_ASSET_RE,
+  TRANSFER_DIRECTION_META,
+  VALID_TRANSFER_DIRECTIONS,
+} from '../quant/walletTransfer.ts';
 
 export interface SignedHttpRequest {
   url: string;
@@ -413,6 +421,7 @@ export function buildBinanceSignedRequest(params: {
     | '/api/v3/order'
     | '/api/v3/myTrades'
     | '/sapi/v1/convert/tradeFlow'
+    | '/sapi/v1/asset/transfer'
     | '/fapi/v1/order'
     | '/fapi/v1/leverage'
     | '/fapi/v1/marginType'
@@ -1578,6 +1587,12 @@ export async function fetchLiveAccountSnapshot(
   let positions: VenuePositionItem[] = [];
   let totalEquityUsd: number | undefined;
   let availableCashUsd: number | undefined;
+  let futuresAvailableUsd: number | undefined;
+  let futuresWalletBalanceUsd: number | undefined;
+  let futuresUnrealizedPnlUsd: number | undefined;
+  let futuresBalances: VenueBalanceItem[] | undefined;
+  let futuresSyncStatus: 'OK' | 'NO_PERMISSION' | 'UNAVAILABLE' | undefined;
+  let futuresSyncNote: string | undefined;
   let earnUsd: number | undefined;
 
   if (venueId === 'binance') {
@@ -1771,22 +1786,112 @@ export async function fetchLiveAccountSnapshot(
       };
     });
 
-    // Best-effort sync of open Binance USDT-M Futures positions (never breaks Spot sync)
+    // Best-effort parallel sync of Binance USDT-M Futures positions & wallet margin (never breaks Spot sync)
     try {
       const futuresCfg = resolveBinanceFuturesConfig(env);
+      const binanceApiKey = sanitizeSecret(env.BINANCE_API_KEY);
+      const binanceApiSecret = sanitizeSecret(env.BINANCE_API_SECRET);
       const posReq = buildBinanceSignedRequest({
         method: 'GET',
         path: '/fapi/v2/positionRisk',
         queryParams: {},
-        apiKey: sanitizeSecret(env.BINANCE_API_KEY),
-        apiSecret: sanitizeSecret(env.BINANCE_API_SECRET),
+        apiKey: binanceApiKey,
+        apiSecret: binanceApiSecret,
         useTestnet: futuresCfg.useTestnet,
         baseUrlOverride: futuresCfg.baseUrl,
         proxyToken: futuresCfg.proxyToken,
       });
-      const posRes = await sendSignedRequest(posReq, fetchImpl);
-      if (posRes.ok) {
-        const parsedRows = JSON.parse(posRes.text) as unknown;
+      const acctReq = buildBinanceSignedRequest({
+        method: 'GET',
+        path: '/fapi/v2/account',
+        queryParams: {},
+        apiKey: binanceApiKey,
+        apiSecret: binanceApiSecret,
+        useTestnet: futuresCfg.useTestnet,
+        baseUrlOverride: futuresCfg.baseUrl,
+        proxyToken: futuresCfg.proxyToken,
+      });
+      const [posSettled, acctSettled] = await Promise.allSettled([
+        sendSignedRequest(posReq, fetchImpl),
+        sendSignedRequest(acctReq, fetchImpl),
+      ]);
+
+      if (acctSettled.status === 'fulfilled' && acctSettled.value.ok) {
+        futuresSyncStatus = 'OK';
+        const fData = acctSettled.value.data as Record<string, unknown>;
+        let avail = Number(fData.availableBalance ?? 0);
+        let walletBal = Number(fData.totalWalletBalance ?? 0);
+        const unrealized = Number(fData.totalUnrealizedProfit ?? 0);
+        const marginBal = Number(fData.totalMarginBalance ?? 0);
+
+        if (Array.isArray(fData.assets)) {
+          const parsedFuturesBalances: VenueBalanceItem[] = [];
+          let stableAvail = 0;
+          let stableWallet = 0;
+          for (const a of fData.assets as Array<Record<string, string | number>>) {
+            const code = String(a.asset ?? '').toUpperCase();
+            if (!code) continue;
+            const av = Number(a.availableBalance ?? 0);
+            const wb = Number(a.walletBalance ?? 0);
+            const up = Number(a.unrealizedProfit ?? 0);
+            const initMargin = Number(a.initialMargin ?? 0);
+            if (code === 'USDT' || code === 'USDC' || code === 'FDUSD' || code === 'BFUSD') {
+              if (Number.isFinite(av) && av > 0) stableAvail += av;
+              if (Number.isFinite(wb) && wb > 0) stableWallet += wb;
+            }
+            if ((Number.isFinite(wb) && wb > 1e-8) || (Number.isFinite(av) && av > 1e-8)) {
+              const metaPx = resolveAssetUsdPrice(code, priceMap);
+              const unitPx = metaPx.unitPriceUsd > 0 ? metaPx.unitPriceUsd : STABLECOIN_ASSETS.has(code) ? 1 : 0;
+              const locked = Math.max(0, Number((Math.max(0, wb - av, initMargin)).toFixed(6)));
+              parsedFuturesBalances.push({
+                asset: code,
+                free: Number(Math.max(0, av).toFixed(6)),
+                locked,
+                unitPriceUsd: unitPx,
+                usdValue: Number(((wb + (Number.isFinite(up) ? up : 0)) * (unitPx || 1)).toFixed(2)),
+                unrealizedPnlUsd: Number.isFinite(up) ? Number(up.toFixed(2)) : 0,
+              });
+            }
+          }
+          parsedFuturesBalances.sort((a, b) => (b.usdValue ?? 0) - (a.usdValue ?? 0));
+          futuresBalances = parsedFuturesBalances;
+          if ((!Number.isFinite(avail) || avail <= 0) && stableAvail > 0) avail = stableAvail;
+          if (walletBal <= 0 && stableWallet > 0) walletBal = stableWallet;
+        }
+
+        if (Number.isFinite(avail)) {
+          futuresAvailableUsd = Number(Math.max(0, avail).toFixed(2));
+        }
+        if (Number.isFinite(walletBal)) {
+          futuresWalletBalanceUsd = Number(Math.max(0, walletBal).toFixed(2));
+        }
+        if (Number.isFinite(unrealized)) {
+          futuresUnrealizedPnlUsd = Number(unrealized.toFixed(2));
+        }
+        const futuresEquityContribution =
+          Number.isFinite(marginBal) && marginBal > 0
+            ? marginBal
+            : Math.max(0, (Number.isFinite(walletBal) ? walletBal : 0) + (Number.isFinite(unrealized) ? unrealized : 0));
+        if (futuresEquityContribution > 0) {
+          equityAcc += futuresEquityContribution;
+        }
+      } else if (acctSettled.status === 'fulfilled') {
+        const fCode = acctSettled.value.data.code !== undefined ? Number(acctSettled.value.data.code) : null;
+        if (fCode === -2015 || acctSettled.value.status === 401 || acctSettled.value.status === 403) {
+          futuresSyncStatus = 'NO_PERMISSION';
+          futuresSyncNote =
+            '尚未同步 U本位合约余额：请在币安 API 管理中勾选「允许合约」，若使用 IP 白名单请配置 BINANCE_FUTURES_BASE_URL 指向合约反代。';
+        } else {
+          futuresSyncStatus = 'UNAVAILABLE';
+          futuresSyncNote = `U本位合约接口暂未响应 (HTTP ${acctSettled.value.status})，现货余额已正常同步。`;
+        }
+      } else {
+        futuresSyncStatus = 'UNAVAILABLE';
+        futuresSyncNote = 'U本位合约接口连接超时，现货余额已正常同步。';
+      }
+
+      if (posSettled.status === 'fulfilled' && posSettled.value.ok) {
+        const parsedRows = JSON.parse(posSettled.value.text) as unknown;
         if (Array.isArray(parsedRows)) {
           for (const raw of parsedRows as Array<Record<string, string | number>>) {
             const rawSym = String(raw.symbol ?? '').toUpperCase();
@@ -1821,7 +1926,7 @@ export async function fetchLiveAccountSnapshot(
         }
       }
     } catch {
-      // Optional Futures position sync (e.g. key without Futures permission or IP restriction on fapi)
+      // Optional Futures sync (e.g. key without Futures permission or IP restriction on fapi)
     }
 
     positions.sort((a, b) => (b.marketValue ?? 0) - (a.marketValue ?? 0));
@@ -1869,6 +1974,12 @@ export async function fetchLiveAccountSnapshot(
     timestamp: now,
     totalEquityUsd,
     availableCashUsd,
+    futuresAvailableUsd,
+    futuresWalletBalanceUsd,
+    futuresUnrealizedPnlUsd,
+    futuresBalances,
+    futuresSyncStatus,
+    futuresSyncNote,
     earnUsd,
     balances,
     positions,
@@ -2228,10 +2339,17 @@ export async function executeUnifiedOrder(
 
         if (!res.ok) {
           const code = res.data.code !== undefined ? Number(res.data.code) : null;
+          const rawMsg = String(res.data.msg ?? '').toLowerCase();
           const hint =
             code === -2015 || res.status === 401 || res.status === 403
               ? '（请确认币安 API 已勾选「允许合约」权限；若开启了 IP 白名单，请在 Secrets 配置 BINANCE_FUTURES_BASE_URL 指向 fapi.binance.com 的固定 IP 反代）'
-              : '';
+              : code === -2019 || rawMsg.includes('margin is insufficient') || rawMsg.includes('insufficient')
+                ? '（U本位合约钱包可用保证金不足：请调小数量/调高杠杆，或在币安将现货/理财 USDT 划转至「U本位合约账户」）'
+                : code === -4164 || rawMsg.includes('notional')
+                  ? '（低于币安 U本位合约最小名义下单额，例如 BTCUSDT 永续最低需 100 USDT 名义价值，可调高数量或切换现货下单）'
+                  : code === -1111 || rawMsg.includes('precision')
+                    ? '（数量或价格精度超出币安合约步长限制，请按 0.001 步长调整后重试）'
+                    : '';
           return {
             approved: false,
             executed: false,
@@ -2387,6 +2505,14 @@ export async function executeUnifiedOrder(
       });
       const res = await sendSignedRequest(signedReq, fetchImpl);
       if (!res.ok) {
+        const spotCode = res.data.code !== undefined ? Number(res.data.code) : null;
+        const spotRawMsg = String(res.data.msg ?? '').toLowerCase();
+        const spotHint =
+          spotCode === -2010 || spotRawMsg.includes('insufficient balance')
+            ? '（现货可用余额不足：若资金在币安「U本位合约钱包」，可切换上方「永续合约」直接开多/开空；若 USDT 在活期理财，请先赎回至现货钱包）'
+            : spotRawMsg.includes('notional')
+              ? '（低于币安现货最小下单金额，请确保单笔委托额 >= 6 USDT）'
+              : '';
         return {
           approved: false,
           executed: false,
@@ -2399,7 +2525,7 @@ export async function executeUnifiedOrder(
           status: 'REJECTED',
           rejectCode: 'EXCHANGE_REJECTED',
           marketType: 'SPOT',
-          message: extractExchangeError(res.data, res.status, 'Binance 下单被拒绝'),
+          message: `${extractExchangeError(res.data, res.status, 'Binance 下单被拒绝')}${spotHint}`,
         };
       }
       const exOrderId = String(res.data.orderId ?? clientOrderId);
@@ -2830,5 +2956,268 @@ export async function cancelUnifiedOrder(
     return { ok: false, message: '该通道需通过本地券商桥接撤单。' };
   } catch {
     return { ok: false, message: '撤单请求超时或网络异常。' };
+  }
+}
+
+// ============================================================================
+// Server-Side Internal Wallet Transfer (Binance Universal Transfer SAPI)
+// ============================================================================
+
+export interface ExecuteWalletTransferParams {
+  venueId: ExchangeId;
+  direction: WalletTransferDirection;
+  asset: string;
+  amount: number;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+}
+
+export async function executeVenueWalletTransfer(
+  params: ExecuteWalletTransferParams
+): Promise<WalletTransferResponse> {
+  const env = params.env ?? process.env;
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const normalizedAsset = String(params.asset ?? '').trim().toUpperCase();
+  const rawAmount = Number(params.amount);
+  const amount = Number.isFinite(rawAmount) ? Number(rawAmount.toFixed(6)) : 0;
+
+  const execStatus = evaluateExecutionStatus(env);
+  const venueInfo = execStatus.venues[params.venueId];
+  const channel = venueInfo?.environment === 'MAINNET' ? 'LIVE_API' : 'TESTNET_API';
+
+  if (!VALID_TRANSFER_DIRECTIONS.has(params.direction)) {
+    return {
+      ok: false,
+      venueId: params.venueId,
+      direction: params.direction,
+      asset: normalizedAsset,
+      amount,
+      executionChannel: channel,
+      status: 'FAILED',
+      message: '不支持的划转方向，仅支持现货、U本位合约与资金账户之间互转。',
+    };
+  }
+  if (!TRANSFER_ASSET_RE.test(normalizedAsset)) {
+    return {
+      ok: false,
+      venueId: params.venueId,
+      direction: params.direction,
+      asset: normalizedAsset,
+      amount,
+      executionChannel: channel,
+      status: 'FAILED',
+      message: '无效的划转币种代码，请使用标准币种（如 USDT、USDC、BNB、BTC）。',
+    };
+  }
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return {
+      ok: false,
+      venueId: params.venueId,
+      direction: params.direction,
+      asset: normalizedAsset,
+      amount: 0,
+      executionChannel: channel,
+      status: 'FAILED',
+      message: '划转数量必须为大于 0 的有效数字。',
+    };
+  }
+
+  if (params.venueId !== 'binance') {
+    return {
+      ok: false,
+      venueId: params.venueId,
+      direction: params.direction,
+      asset: normalizedAsset,
+      amount,
+      executionChannel: channel,
+      status: 'FAILED',
+      message: `当前实盘一键划转已接入 Binance 万向划转接口；${params.venueId.toUpperCase()} 通道请暂在交易所客户端划转后点击刷新余额。`,
+    };
+  }
+
+  if (!execStatus.liveTradingArmed) {
+    return {
+      ok: false,
+      venueId: params.venueId,
+      direction: params.direction,
+      asset: normalizedAsset,
+      amount,
+      executionChannel: channel,
+      status: 'FAILED',
+      missingEnvVars: ['LIVE_TRADING_ENABLED'],
+      message:
+        '服务端实盘操作总开关未启用：请在 AI Studio Secrets 中设置 LIVE_TRADING_ENABLED=true 后再执行实盘资金划转。',
+    };
+  }
+
+  if (!venueInfo.configured) {
+    return {
+      ok: false,
+      venueId: params.venueId,
+      direction: params.direction,
+      asset: normalizedAsset,
+      amount,
+      executionChannel: channel,
+      status: 'FAILED',
+      missingEnvVars: venueInfo.missingEnvVars,
+      message: `Binance API 凭据尚未配置：请在 Secrets 中设置 ${venueInfo.missingEnvVars.join('、')}。`,
+    };
+  }
+
+  const binanceCfg = resolveBinanceConfig(env);
+  if (binanceCfg.environment !== 'MAINNET') {
+    return {
+      ok: false,
+      venueId: params.venueId,
+      direction: params.direction,
+      asset: normalizedAsset,
+      amount,
+      executionChannel: 'TESTNET_API',
+      status: 'FAILED',
+      message:
+        'Binance 现货测试网 (Testnet) 不提供 /sapi/v1/asset/transfer 万向划转接口；主网实盘账户（BINANCE_USE_TESTNET=false）可直接划转，或切换至「模拟账户」体验即时划转。',
+    };
+  }
+
+  try {
+    const req = buildBinanceSignedRequest({
+      method: 'POST',
+      path: '/sapi/v1/asset/transfer',
+      queryParams: {
+        type: params.direction,
+        asset: normalizedAsset,
+        amount: String(amount),
+      },
+      apiKey: sanitizeSecret(env.BINANCE_API_KEY),
+      apiSecret: sanitizeSecret(env.BINANCE_API_SECRET),
+      useTestnet: false,
+      baseUrlOverride: binanceCfg.baseUrl,
+      proxyToken: binanceCfg.proxyToken,
+    });
+
+    const res = await sendSignedRequest(req, fetchImpl);
+    if (!res.ok) {
+      const code = res.data.code !== undefined ? Number(res.data.code) : null;
+      const rawMsg = String(res.data.msg ?? '').toLowerCase();
+      const hint =
+        code === -2015 || res.status === 401 || res.status === 403
+          ? '（请在币安 API 管理中勾选「允许万向划转 (Permits Universal Transfer)」，并确认出口 IP 在白名单内或固定 IP 反代已放行 /sapi/v1/asset/transfer）'
+          : rawMsg.includes('insufficient') || code === -3041 || code === -2010
+            ? '（源账户可用余额不足：请确认资金不在挂单冻结或活期理财中，并调小划转金额）'
+            : '';
+      return {
+        ok: false,
+        venueId: params.venueId,
+        direction: params.direction,
+        asset: normalizedAsset,
+        amount,
+        executionChannel: 'LIVE_API',
+        status: 'FAILED',
+        message: `${extractExchangeError(res.data, res.status, 'Binance 万向划转被拒绝')}${hint}`,
+      };
+    }
+
+    const tranId = res.data.tranId !== undefined ? String(res.data.tranId) : undefined;
+    const meta = TRANSFER_DIRECTION_META[params.direction];
+    return {
+      ok: true,
+      venueId: params.venueId,
+      direction: params.direction,
+      asset: normalizedAsset,
+      amount,
+      executionChannel: 'LIVE_API',
+      status: 'CONFIRMED',
+      tranId,
+      message: `[Binance 实盘划转成功] ${meta.shortLabel} ${amount} ${normalizedAsset}${tranId ? ` · 流水号 #${tranId}` : ''}`,
+    };
+  } catch (err) {
+    const reason = err instanceof Error && err.name === 'AbortError' ? '请求超时 (8s)' : '网络异常';
+    return {
+      ok: false,
+      venueId: params.venueId,
+      direction: params.direction,
+      asset: normalizedAsset,
+      amount,
+      executionChannel: 'LIVE_API',
+      status: 'FAILED',
+      message: `Binance 万向划转请求失败：${reason}，请刷新账户余额确认状态后重试。`,
+    };
+  }
+}
+
+export async function fetchVenueTransferHistory(
+  venueId: ExchangeId,
+  env: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: boolean; records: WalletTransferRecord[]; message?: string }> {
+  const execStatus = evaluateExecutionStatus(env);
+  const info = execStatus.venues[venueId];
+  if (venueId !== 'binance' || !info?.configured) {
+    return { ok: false, records: [], message: '当前通道未配置实盘划转历史查询。' };
+  }
+  const binanceCfg = resolveBinanceConfig(env);
+  if (binanceCfg.environment !== 'MAINNET') {
+    return { ok: true, records: [], message: '测试网暂不提供万向划转历史记录。' };
+  }
+
+  const apiKey = sanitizeSecret(env.BINANCE_API_KEY);
+  const apiSecret = sanitizeSecret(env.BINANCE_API_SECRET);
+  const directions: WalletTransferDirection[] = ['MAIN_UMFUTURE', 'UMFUTURE_MAIN'];
+
+  try {
+    const settled = await Promise.allSettled(
+      directions.map((dir) =>
+        sendSignedRequest(
+          buildBinanceSignedRequest({
+            method: 'GET',
+            path: '/sapi/v1/asset/transfer',
+            queryParams: { type: dir, size: 15 },
+            apiKey,
+            apiSecret,
+            useTestnet: false,
+            baseUrlOverride: binanceCfg.baseUrl,
+            proxyToken: binanceCfg.proxyToken,
+          }),
+          fetchImpl
+        )
+      )
+    );
+
+    const records: WalletTransferRecord[] = [];
+    for (let i = 0; i < directions.length; i++) {
+      const dir = directions[i];
+      const item = settled[i];
+      if (item.status !== 'fulfilled' || !item.value.ok) continue;
+      const rows = Array.isArray(item.value.data.rows)
+        ? (item.value.data.rows as Array<Record<string, unknown>>)
+        : [];
+      for (const row of rows) {
+        const tranId = row.tranId !== undefined ? String(row.tranId) : `${dir}_${row.timestamp ?? Date.now()}`;
+        const rawStatus = String(row.status ?? 'CONFIRMED').toUpperCase();
+        const status: WalletTransferRecord['status'] =
+          rawStatus === 'CONFIRMED'
+            ? 'CONFIRMED'
+            : rawStatus === 'FAILED'
+              ? 'FAILED'
+              : 'PENDING';
+        const tsMs = Number(row.timestamp ?? Date.now());
+        records.push({
+          id: `bn_tr_${tranId}`,
+          venueId: 'binance',
+          direction: dir,
+          asset: String(row.asset ?? 'USDT').toUpperCase(),
+          amount: Number(row.amount ?? 0),
+          status,
+          executionChannel: 'LIVE_API',
+          timestamp: Number.isFinite(tsMs) ? Math.floor(tsMs / 1000) : Math.floor(Date.now() / 1000),
+          tranId,
+        });
+      }
+    }
+
+    records.sort((a, b) => b.timestamp - a.timestamp);
+    return { ok: true, records: records.slice(0, 30) };
+  } catch {
+    return { ok: false, records: [], message: '拉取 Binance 划转历史失败。' };
   }
 }

@@ -6,6 +6,7 @@ import {
   computeBlendedAvgCost,
   DEFAULT_RADAR_THRESHOLDS,
   evaluateSymbolRadar,
+  getHigherTimeframe,
   isTradableRadarSymbol,
   normalizeBalanceAssetToRadarSymbol,
 } from './radarEngine.ts';
@@ -442,4 +443,431 @@ test('evaluateSymbolRadar avoids 0.0x/0.1x volumeSpikeRatio distortion on newly 
     `Expected fallback to previous completed candle volume ratio (>=0.8), got ${sig.volumeSpikeRatio}`
   );
 });
+
+test('evaluateSymbolRadar emits TP1/TP2, TTL expiry, splitEntries, lowVolumeWarning, and syncs identically across rotation views', () => {
+  // Build a 5m high-premium low-volume bullish structure matching the real 5m BTC pullback case
+  const candles: Candle[] = [];
+  const startTime = 1_700_000_000;
+  for (let i = 0; i < 40; i++) {
+    const close = 46600 + (i / 39) * 600 + Math.sin(i * 0.4) * 35;
+    const open = i === 0 ? 46600 : candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 300,
+      open,
+      high: Math.max(open, close) + 45,
+      low: Math.min(open, close) - 45,
+      close,
+      volume: 100,
+    });
+  }
+  for (let i = 40; i < 55; i++) {
+    const close = 47200 - ((i - 40) / 14) * 350;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 300,
+      open,
+      high: Math.max(open, close) + 35,
+      low: Math.min(open, close) - 35,
+      close,
+      volume: 110,
+    });
+  }
+  for (let i = 55; i < 80; i++) {
+    const t = (i - 55) / 24;
+    const close = 46850 + t * 720;
+    const open = candles[i - 1].close;
+    // Last few bars show low volume (0.4x avg) near high premium
+    const volume = i >= 77 ? 42 : 120;
+    candles.push({
+      time: startTime + i * 300,
+      open,
+      high: Math.max(open, close) + 35,
+      low: Math.min(open, close) - 25,
+      close,
+      volume,
+    });
+  }
+
+  const livePrice = candles[candles.length - 1].close;
+  const btcRes = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '5m',
+    candles,
+    livePrice,
+    change24hPct: 0.85,
+    strategyConfig: TEST_STRATEGY,
+    thresholds: DEFAULT_RADAR_THRESHOLDS,
+  });
+
+  const cand = btcRes.longCandidate;
+  assert.ok(cand, 'Should produce a 5m longCandidate');
+  assert.equal(cand.entryMode, 'PULLBACK_LIMIT');
+  assert.ok(cand.tp1Price && cand.tp2Price, 'Must emit both TP1 and TP2');
+  assert.ok(cand.tp1Price > cand.entryPrice, 'TP1 must be above entry');
+  assert.ok(cand.tp1Price < cand.tp2Price, 'TP1 must be strictly below TP2');
+  assert.ok(
+    (cand.tp1Rr ?? 0) >= 0.3 && (cand.tp1Rr ?? 0) < cand.riskRewardRatio,
+    `TP1 R:R must sit between 0.3R and TP2 (${cand.riskRewardRatio}R), got ${cand.tp1Rr}`
+  );
+  assert.ok(cand.expiryNote && cand.expiryNote.includes('12 根 5m'), '5m pullback must include 12-bar TTL expiryNote');
+  assert.ok((cand.cancelIfPriceExceeds ?? 0) > livePrice, 'Breakout invalidation must be above live price');
+  assert.ok(cand.lowVolumeWarning && cand.lowVolumeWarning.includes('量比'), 'Low volume must emit warning');
+  assert.ok(cand.splitEntries && cand.splitEntries.length === 2, 'High-premium / low-volume pullback must emit 2 split tranches');
+  assert.equal(cand.splitEntries[0].ratioPct, 50);
+  assert.equal(cand.splitEntries[1].ratioPct, 50);
+  assert.ok(
+    cand.splitEntries[1].price < cand.splitEntries[0].price &&
+      cand.splitEntries[1].price > cand.stopLossPrice,
+    'Tranche 2 price must sit strictly between Tranche 1 and structural stop-loss'
+  );
+
+  // Verify cross-module sync via buildPortfolioRadarScan (REDUCE_RISK inline rotation === rotationLongCandidates === LONG_OPPORTUNITY.tradeSetup)
+  const googlDrop = makeTrendCandles({
+    startPrice: 300,
+    endPrice: 268,
+    count: 80,
+    lastDropPct: -2.5,
+  });
+  const scan = buildPortfolioRadarScan({
+    timeframe: '5m',
+    items: [
+      { symbol: 'GOOGLB/USDT', candles: googlDrop, livePrice: 268, change24hPct: -4.2 },
+      { symbol: 'BTC/USDT', candles, livePrice, change24hPct: 0.85 },
+    ],
+    holdings: [{ symbol: 'GOOGLB/USDT', quantity: 2, avgCostPrice: 290, source: 'LIVE' }],
+    strategyConfig: TEST_STRATEGY,
+    thresholds: DEFAULT_RADAR_THRESHOLDS,
+  });
+
+  const reduceSig = scan.signals.find((s) => s.symbol === 'GOOGLB/USDT' && s.kind === 'REDUCE_RISK');
+  const btcInlineRot = reduceSig?.rotationCandidates?.find((c) => c.targetSymbol === 'BTC/USDT');
+  const btcLongCol = scan.rotationLongCandidates.find((c) => c.targetSymbol === 'BTC/USDT');
+  const btcSignal = scan.signals.find((s) => s.symbol === 'BTC/USDT' && s.kind === 'LONG_OPPORTUNITY');
+  assert.ok(btcInlineRot && btcLongCol && btcSignal?.tradeSetup, 'All three views must contain BTC/USDT');
+  assert.equal(btcInlineRot.entryMode, btcLongCol.entryMode);
+  assert.equal(btcInlineRot.entryPrice, btcLongCol.entryPrice);
+  assert.equal(btcInlineRot.entryPrice, btcSignal.tradeSetup.entryPrice);
+  assert.equal(btcInlineRot.stopLossPrice, btcSignal.tradeSetup.stopLossPrice);
+  assert.equal(btcInlineRot.tp1Price, btcSignal.tradeSetup.tp1Price);
+  assert.equal(btcInlineRot.tp2Price, btcSignal.tradeSetup.tp2Price);
+});
+
+test('MTF guardrail penalizes 5m direct long when 15m is in high premium (>=70%) and warns of stop-hunt pullback', () => {
+  assert.equal(getHigherTimeframe('5m'), '15m');
+  assert.equal(getHigherTimeframe('15m'), '1h');
+  assert.equal(getHigherTimeframe('1d'), null);
+
+  // 5m candles: wave up -> swing dip -> bullish BOS breakout to 47680 -> crisp 3-bar pullback to 47435
+  // so 5m has BULLISH ICT bias + EMA(9)>EMA(26) + equilibrium (~52%), while 15m is still >=75% premium!
+  const ltfCandles: Candle[] = [];
+  const startTime = 1_700_000_000;
+  for (let i = 0; i < 35; i++) {
+    const close = 47050 + (i / 34) * 320 + Math.sin(i * 0.45) * 25;
+    const open = i === 0 ? 47050 : ltfCandles[i - 1].close;
+    ltfCandles.push({
+      time: startTime + i * 300,
+      open,
+      high: Math.max(open, close) + 28,
+      low: Math.min(open, close) - 28,
+      close,
+      volume: 100,
+    });
+  }
+  // Swing dip down to 47120 (creates clean swing low for BOS/CHoCH)
+  for (let i = 35; i < 47; i++) {
+    const close = 47370 - ((i - 35) / 11) * 250;
+    const open = ltfCandles[i - 1].close;
+    ltfCandles.push({
+      time: startTime + i * 300,
+      open,
+      high: Math.max(open, close) + 22,
+      low: Math.min(open, close) - 22,
+      close,
+      volume: 110,
+    });
+  }
+  // Bullish BOS breakout rally from 47120 -> 47670
+  for (let i = 47; i < 69; i++) {
+    const close = 47120 + ((i - 47) / 21) * 550;
+    const open = ltfCandles[i - 1].close;
+    ltfCandles.push({
+      time: startTime + i * 300,
+      open,
+      high: Math.max(open, close) + 25,
+      low: Math.min(open, close) - 20,
+      close,
+      volume: 130,
+    });
+  }
+  // Crisp 3-bar low-volume pullback to ~47455 (above EMA26 & near 5m equilibrium)
+  const pullbackCloses = [47590, 47505, 47455];
+  for (let j = 0; j < pullbackCloses.length; j++) {
+    const open = ltfCandles[ltfCandles.length - 1].close;
+    const close = pullbackCloses[j];
+    ltfCandles.push({
+      time: startTime + (69 + j) * 300,
+      open,
+      high: Math.max(open, close) + 18,
+      low: Math.min(open, close) - 18,
+      close,
+      volume: 45,
+    });
+  }
+
+  // 15m candles: major swing low at 46250 -> rally to 47680 so 47455 is STILL ~82% high premium on 15m!
+  const htfCandles: Candle[] = [];
+  for (let i = 0; i < 20; i++) {
+    const close = 46800 - (i / 19) * 550;
+    const open = i === 0 ? 46800 : htfCandles[i - 1].close;
+    htfCandles.push({
+      time: startTime - 30 * 900 + i * 900,
+      open,
+      high: Math.max(open, close) + 40,
+      low: Math.min(open, close) - 35,
+      close,
+      volume: 200,
+    });
+  }
+  for (let i = 20; i < 46; i++) {
+    const close = 46250 + ((i - 20) / 25) * 1420;
+    const open = htfCandles[i - 1].close;
+    htfCandles.push({
+      time: startTime - 30 * 900 + i * 900,
+      open,
+      high: Math.max(open, close) + 45,
+      low: Math.min(open, close) - 35,
+      close,
+      volume: 260,
+    });
+  }
+  for (let i = 46; i < 48; i++) {
+    const close = i === 46 ? 47560 : 47455;
+    const open = htfCandles[i - 1].close;
+    htfCandles.push({
+      time: startTime - 30 * 900 + i * 900,
+      open,
+      high: Math.max(open, close) + 25,
+      low: Math.min(open, close) - 20,
+      close,
+      volume: 160,
+    });
+  }
+
+  const livePrice = ltfCandles[ltfCandles.length - 1].close;
+  const withoutHtf = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '5m',
+    candles: ltfCandles,
+    livePrice,
+    change24hPct: 0.6,
+    strategyConfig: TEST_STRATEGY,
+  });
+  const withHtf = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '5m',
+    candles: ltfCandles,
+    higherTimeframe: '15m',
+    higherTimeframeCandles: htfCandles,
+    livePrice,
+    change24hPct: 0.6,
+    strategyConfig: TEST_STRATEGY,
+  });
+
+  assert.ok(withoutHtf.longCandidate && withHtf.longCandidate, 'Both runs should emit a 5m longCandidate');
+  assert.ok(
+    withHtf.longCandidate.convictionScore <= 74,
+    `Expected MTF-constrained 5m score <= 74, got ${withHtf.longCandidate.convictionScore}`
+  );
+  assert.ok(
+    withHtf.longCandidate.convictionScore < withoutHtf.longCandidate.convictionScore,
+    `MTF premium penalty must lower score (${withHtf.longCandidate.convictionScore} vs ${withoutHtf.longCandidate.convictionScore})`
+  );
+  assert.ok(withHtf.longCandidate.mtfConstraint, 'Must populate mtfConstraint on longCandidate');
+  assert.equal(withHtf.longCandidate.mtfConstraint.higherTimeframe, '15m');
+  assert.ok(withHtf.longCandidate.mtfConstraint.higherPremiumPct >= 70);
+  assert.ok(withHtf.longCandidate.mtfConstraint.warning.includes('15m'));
+
+  const longSig = withHtf.signals.find((s) => s.kind === 'LONG_OPPORTUNITY');
+  assert.deepEqual(longSig?.tradeSetup?.mtfConstraint, withHtf.longCandidate.mtfConstraint);
+});
+
+test('5m TP1 front-runs overhead bearish Order Block / prior high instead of punching past resistance', () => {
+  // Build a 5m bullish BOS structure that topped at ~47640 (creating overhead resistance/bearish OB)
+  // then pulled back cleanly onto EMA(26) around 47435.
+  const candles: Candle[] = [];
+  const startTime = 1_700_000_000;
+  for (let i = 0; i < 30; i++) {
+    const close = 47040 + (i / 29) * 300 + Math.sin(i * 0.45) * 20;
+    const open = i === 0 ? 47040 : candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 300,
+      open,
+      high: Math.max(open, close) + 22,
+      low: Math.min(open, close) - 22,
+      close,
+      volume: 100,
+    });
+  }
+  for (let i = 30; i < 42; i++) {
+    const close = 47340 - ((i - 30) / 11) * 220;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 300,
+      open,
+      high: Math.max(open, close) + 20,
+      low: Math.min(open, close) - 20,
+      close,
+      volume: 105,
+    });
+  }
+  for (let i = 42; i < 62; i++) {
+    const close = 47120 + ((i - 42) / 19) * 505;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 300,
+      open,
+      high: Math.max(open, close) + 22,
+      low: Math.min(open, close) - 18,
+      close,
+      volume: 130,
+    });
+  }
+  const dipCloses = [47560, 47485, 47455];
+  for (let j = 0; j < dipCloses.length; j++) {
+    const open = candles[candles.length - 1].close;
+    const close = dipCloses[j];
+    candles.push({
+      time: startTime + (62 + j) * 300,
+      open,
+      high: Math.max(open, close) + 14,
+      low: Math.min(open, close) - 14,
+      close,
+      volume: j === 0 ? 220 : 60,
+    });
+  }
+
+  const livePrice = candles[candles.length - 1].close;
+  const res = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '5m',
+    candles,
+    livePrice,
+    change24hPct: 0.5,
+    strategyConfig: TEST_STRATEGY,
+  });
+
+  const cand = res.longCandidate;
+  assert.ok(cand && cand.tp1Price, 'Expected a 5m long candidate with TP1');
+  const recentHigh = Math.max(...candles.slice(-24).map((c) => c.high));
+  assert.ok(
+    cand.tp1Price <= recentHigh,
+    `Expected TP1 (${cand.tp1Price}) to sit at or below overhead resistance (${recentHigh}), not punch past it`
+  );
+});
+
+test('buildAddPositionPlan calibrates 5m invalidation depth realistically and avoids intraday conflict with directional signals', () => {
+  const candles = makeTrendCandles({
+    startPrice: 47000,
+    endPrice: 47400,
+    count: 60,
+  });
+  const plan5m = buildAddPositionPlan({
+    symbol: 'BTC/USDT',
+    timeframe: '5m',
+    candles,
+    currentPrice: 47400,
+  });
+  const invDepthPct = ((47400 - plan5m.invalidationPrice) / 47400) * 100;
+  assert.ok(
+    invDepthPct > 1.0 && invDepthPct <= 6.8,
+    `5m add-plan invalidation depth should be realistic (1%~6.8%), got -${invDepthPct.toFixed(2)}% (${plan5m.invalidationPrice})`
+  );
+  assert.ok(plan5m.tiers[0].price > plan5m.tiers[1].price && plan5m.tiers[1].price > plan5m.invalidationPrice);
+
+  // When a 5m symbol has a directional LONG_OPPORTUNITY and is NOT a losing holding, do not emit conflicting ADD_ZONE_READY
+  const eval5m = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '5m',
+    candles,
+    livePrice: 47400,
+    change24hPct: 0.7,
+    strategyConfig: TEST_STRATEGY,
+  });
+  if (eval5m.longCandidate) {
+    const hasAddSignal = eval5m.signals.some((s) => s.kind === 'ADD_ZONE_READY');
+    assert.equal(hasAddSignal, false, 'Intraday directional long must not emit conflicting ADD_ZONE_READY on same symbol');
+  }
+});
+
+test('evaluateSymbolRadar filters out already-broken historical highs from TP1 and anchors breakout invalidation above candle High', () => {
+  const candles: Candle[] = [];
+  const startTime = 1_700_000_000;
+  // Phase 1: rally to early peak ~47350
+  for (let i = 0; i < 35; i++) {
+    const close = 46600 + (i / 34) * 750 + Math.sin(i * 0.45) * 30;
+    const open = i === 0 ? 46600 : candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 900,
+      open,
+      high: Math.max(open, close) + 40,
+      low: Math.min(open, close) - 35,
+      close,
+      volume: 120,
+    });
+  }
+  // Phase 2: clean swing pullback down to ~46850 (creates swing high at ~47380)
+  for (let i = 35; i < 50; i++) {
+    const close = 47350 - ((i - 35) / 14) * 500;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 900,
+      open,
+      high: Math.max(open, close) + 30,
+      low: Math.min(open, close) - 30,
+      close,
+      volume: 115,
+    });
+  }
+  // Phase 3: strong bullish BOS breakout past 47380 up to 47620, with tall upper wick at 47800 on last bar
+  for (let i = 50; i < 78; i++) {
+    const t = (i - 50) / 27;
+    const close = 46850 + t * 770;
+    const open = candles[i - 1].close;
+    const extraWick = i === 77 ? 180 : 35;
+    candles.push({
+      time: startTime + i * 900,
+      open,
+      high: Math.max(open, close) + extraWick,
+      low: Math.min(open, close) - 25,
+      close,
+      volume: 165,
+    });
+  }
+
+  const lastBar = candles[candles.length - 1];
+  const res = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '15m',
+    candles,
+    livePrice: lastBar.close,
+    change24hPct: 1.5,
+    strategyConfig: TEST_STRATEGY,
+  });
+
+  const cand = res.longCandidate;
+  assert.ok(cand && cand.tp1Price, 'Expected a 15m long candidate');
+  assert.ok(
+    cand.tp1Price >= lastBar.close,
+    `TP1 (${cand.tp1Price}) must NOT anchor to an already-broken historical high below livePrice (${lastBar.close})`
+  );
+  if (cand.cancelIfPriceExceeds !== undefined) {
+    assert.ok(
+      cand.cancelIfPriceExceeds > lastBar.high,
+      `cancelIfPriceExceeds (${cand.cancelIfPriceExceeds}) must be strictly above lastBar.high (${lastBar.high})`
+    );
+  }
+});
+
+
+
 

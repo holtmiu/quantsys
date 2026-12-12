@@ -7,13 +7,16 @@ import {
   Plug,
   RotateCcw,
   ShieldAlert,
+  Wallet,
 } from 'lucide-react';
 import { MarketTerminalView } from './components/MarketTerminalView';
+import { AccountAssetsView } from './components/AccountAssetsView';
 import { StrategyBacktestView } from './components/StrategyBacktestView';
 import { ExchangeGatewayView } from './components/ExchangeGatewayView';
 import { RiskControlView } from './components/RiskControlView';
 import { ArchitectureView } from './components/ArchitectureView';
 import { runMaTrendBacktest } from './quant/backtest';
+import { applyPaperWalletTransfer } from './quant/walletTransfer';
 import {
   DEFAULT_CHART_INDICATORS,
   evaluateStrategyStudyAlert,
@@ -72,6 +75,9 @@ import type {
   SymbolId,
   SymbolTradeHistoryPayload,
   UnifiedSentimentFeedPayload,
+  WalletTransferDirection,
+  WalletTransferRecord,
+  WalletTransferResponse,
 } from './quant/types';
 
 const SA_CUSTOM_NOTES_STORAGE_KEY = 'quantdesk_sa_custom_events_v1';
@@ -208,7 +214,7 @@ function loadStudyAlerts(): StrategyStudyAlert[] {
   }
 }
 
-type WorkspaceTab = 'terminal' | 'strategy' | 'exchanges' | 'risk' | 'architecture';
+type WorkspaceTab = 'terminal' | 'account' | 'strategy' | 'exchanges' | 'risk' | 'architecture';
 
 const FALLBACK_ADAPTERS: ExchangeAdapterInfo[] = buildVenueCatalog();
 
@@ -239,6 +245,7 @@ function buildInitialTickers(catalog: SymbolMeta[]): Record<SymbolId, MarketTick
 
 const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof Activity }[] = [
   { id: 'terminal', label: '实时盯盘', icon: Activity },
+  { id: 'account', label: '账户资产', icon: Wallet },
   { id: 'strategy', label: '策略与回测', icon: FlaskConical },
   { id: 'exchanges', label: '接入网关', icon: Plug },
   { id: 'risk', label: '风控中心', icon: ShieldAlert },
@@ -266,6 +273,12 @@ export default function App() {
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('PAPER');
   const [liveAccountSnapshot, setLiveAccountSnapshot] = useState<LiveAccountSnapshot | null>(null);
   const [syncingLiveAccount, setSyncingLiveAccount] = useState(false);
+  const [liveTransferHistory, setLiveTransferHistory] = useState<WalletTransferRecord[]>([]);
+  const [loadingTransferHistory, setLoadingTransferHistory] = useState(false);
+  const [accountPresetDirection, setAccountPresetDirection] = useState<WalletTransferDirection | null>(
+    null
+  );
+  const [backtestKlineLimit, setBacktestKlineLimit] = useState<number | null>(null);
   const [liveTradeHistory, setLiveTradeHistory] = useState<SymbolTradeHistoryPayload | null>(null);
   const [loadingLiveTrades, setLoadingLiveTrades] = useState(false);
   const [manualCostOverrides, setManualCostOverrides] = useState<Record<string, number>>(() =>
@@ -537,6 +550,161 @@ export default function App() {
     void syncLiveAccount(preferred);
   }, [executionStatus, state.activeExchange, syncLiveAccount]);
 
+  const fetchLiveTransferHistory = useCallback(
+    async (explicitVenueId?: ExchangeId) => {
+      const targetVenue =
+        explicitVenueId ??
+        liveAccountSnapshot?.venueId ??
+        (state.activeExchange !== 'paper' ? state.activeExchange : 'binance');
+      if (!targetVenue || targetVenue === 'paper') return;
+      setLoadingTransferHistory(true);
+      try {
+        const res = await fetch(`/api/venues/${encodeURIComponent(targetVenue)}/transfers?limit=30`);
+        if (!res.ok) return;
+        const payload = (await res.json()) as { ok?: boolean; records?: WalletTransferRecord[] };
+        if (payload?.ok && Array.isArray(payload.records)) {
+          setLiveTransferHistory(payload.records);
+        }
+      } catch {
+        // Keep previous history on transient errors
+      } finally {
+        setLoadingTransferHistory(false);
+      }
+    },
+    [liveAccountSnapshot?.venueId, state.activeExchange]
+  );
+
+  const handleExecuteWalletTransfer = useCallback(
+    async (params: {
+      mode: ExecutionMode;
+      venueId: ExchangeId;
+      direction: WalletTransferDirection;
+      asset: string;
+      amount: number;
+    }): Promise<WalletTransferResponse> => {
+      if (params.mode === 'PAPER') {
+        const cur = stateRef.current;
+        const normalizedAsset = String(params.asset ?? 'USDT').trim().toUpperCase();
+        const result = applyPaperWalletTransfer({
+          spotCashUsdt: cur.cashUsdt,
+          futuresCashUsdt: cur.futuresCashUsdt,
+          direction: params.direction,
+          amount: params.amount,
+          asset: normalizedAsset,
+        });
+        if (!result.ok) {
+          return {
+            ok: false,
+            venueId: params.venueId,
+            direction: params.direction,
+            asset: normalizedAsset,
+            amount: params.amount,
+            executionChannel: 'PAPER_SIM',
+            status: 'FAILED',
+            message: result.message || '模拟划转校验未通过',
+          };
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const transferRecord: WalletTransferRecord = {
+          id: `TRF-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`,
+          venueId: params.venueId,
+          direction: params.direction,
+          asset: normalizedAsset,
+          amount: result.transferredAmount,
+          status: 'CONFIRMED',
+          executionChannel: 'PAPER_SIM',
+          timestamp: nowSec,
+          message: result.message,
+        };
+        const auditEvent: RiskAuditEvent = {
+          id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+          timestamp: nowSec,
+          severity: 'INFO',
+          rule: 'PAPER_WALLET_TRANSFER',
+          symbol: 'SYSTEM',
+          detail: result.message,
+        };
+        setState((prev) => ({
+          ...prev,
+          cashUsdt: result.nextSpotCashUsdt,
+          futuresCashUsdt: result.nextFuturesCashUsdt,
+          transferHistory: [transferRecord, ...(prev.transferHistory ?? [])].slice(0, 80),
+          riskEvents: [auditEvent, ...prev.riskEvents].slice(0, 80),
+        }));
+        return {
+          ok: true,
+          venueId: params.venueId,
+          direction: params.direction,
+          asset: normalizedAsset,
+          amount: result.transferredAmount,
+          executionChannel: 'PAPER_SIM',
+          status: 'CONFIRMED',
+          record: transferRecord,
+          message: result.message,
+        };
+      }
+
+      const normalizedAsset = String(params.asset ?? 'USDT').trim().toUpperCase();
+      try {
+        const res = await fetch(`/api/venues/${encodeURIComponent(params.venueId)}/transfer`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            direction: params.direction,
+            asset: normalizedAsset,
+            amount: params.amount,
+          }),
+        });
+        const payload = (await res.json()) as WalletTransferResponse;
+        if (payload.ok) {
+          const liveRecord: WalletTransferRecord = payload.record ?? {
+            id: payload.tranId ? `LIVE-${payload.tranId}` : `LIVE-${Date.now()}`,
+            venueId: params.venueId,
+            direction: payload.direction ?? params.direction,
+            asset: payload.asset ?? normalizedAsset,
+            amount: payload.amount ?? params.amount,
+            status: payload.status ?? 'CONFIRMED',
+            executionChannel: payload.executionChannel ?? 'LIVE_API',
+            timestamp: Math.floor(Date.now() / 1000),
+            tranId: payload.tranId,
+            message: payload.message,
+          };
+          setLiveTransferHistory((prev) => [liveRecord, ...prev].slice(0, 50));
+          const auditEvent: RiskAuditEvent = {
+            id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+            timestamp: Math.floor(Date.now() / 1000),
+            severity: 'INFO',
+            rule: 'LIVE_WALLET_TRANSFER',
+            symbol: 'SYSTEM',
+            detail: payload.message,
+          };
+          setState((prev) => ({
+            ...prev,
+            riskEvents: [auditEvent, ...prev.riskEvents].slice(0, 80),
+          }));
+          void syncLiveAccount(params.venueId);
+          window.setTimeout(() => {
+            void syncLiveAccount(params.venueId);
+            void fetchLiveTransferHistory(params.venueId);
+          }, 1500);
+        }
+        return payload;
+      } catch {
+        return {
+          ok: false,
+          venueId: params.venueId,
+          direction: params.direction,
+          asset: normalizedAsset,
+          amount: params.amount,
+          executionChannel: 'LIVE_API',
+          status: 'FAILED',
+          message: '无法连接服务端资金划转接口，请检查服务端连接。',
+        };
+      }
+    },
+    [syncLiveAccount, fetchLiveTransferHistory]
+  );
+
   useEffect(() => {
     if (!liveAccountSnapshot?.ok) {
       setLiveTradeHistory(null);
@@ -544,6 +712,22 @@ export default function App() {
     }
     void fetchLiveTradesForSymbol(liveAccountSnapshot.venueId, state.activeSymbol);
   }, [liveAccountSnapshot?.ok, liveAccountSnapshot?.venueId, liveAccountSnapshot?.timestamp, state.activeSymbol, fetchLiveTradesForSymbol]);
+
+  useEffect(() => {
+    if (activeTab !== 'account' || !liveAccountSnapshot?.ok) return;
+    void fetchLiveTransferHistory(liveAccountSnapshot.venueId);
+  }, [activeTab, liveAccountSnapshot?.ok, liveAccountSnapshot?.venueId, fetchLiveTransferHistory]);
+
+  // Silent periodic 20s live account balance & positions sync when tab is visible
+  useEffect(() => {
+    if (!liveAccountSnapshot?.ok) return;
+    const venueId = liveAccountSnapshot.venueId;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void syncLiveAccount(venueId);
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [liveAccountSnapshot?.ok, liveAccountSnapshot?.venueId, syncLiveAccount]);
 
   const refreshExecutionStatus = useCallback(() => {
     fetch('/api/venues/execution-status')
@@ -739,10 +923,15 @@ export default function App() {
               takeProfitPrice: Number((entryPrice * 1.08).toFixed(meta.precision)),
             };
           });
-          const anchoredCash = Math.max(10000, Number((100180 - allocatedNotional).toFixed(2)));
+          const anchoredFutures = Number.isFinite(prev.futuresCashUsdt) ? prev.futuresCashUsdt : 20000;
+          const anchoredCash = Math.max(
+            10000,
+            Number((100180 - anchoredFutures - allocatedNotional).toFixed(2))
+          );
           return {
             ...prev,
             cashUsdt: anchoredCash,
+            futuresCashUsdt: anchoredFutures,
             dailyStartEquityUsdt: 100000,
             positions: anchoredPositions,
             orders: anchoredOrders,
@@ -757,12 +946,12 @@ export default function App() {
     };
   }, []);
 
-  // Fetch klines on symbol or timeframe change + silently refresh live bars periodically
+  // Fetch klines on symbol, timeframe, or depth override change + silently refresh live bars periodically
   useEffect(() => {
     let cancelled = false;
     const sym = state.activeSymbol;
     const tf = state.activeTimeframe;
-    const targetLimit = DEFAULT_KLINE_LIMIT_BY_TIMEFRAME[tf] ?? 1000;
+    const targetLimit = backtestKlineLimit ?? (DEFAULT_KLINE_LIMIT_BY_TIMEFRAME[tf] ?? 1000);
 
     const loadKlines = (forceRefresh: boolean) => {
       fetch(
@@ -828,10 +1017,10 @@ export default function App() {
     loadKlines(false);
     const refreshMs =
       tf === '1m' || tf === '5m' || tf === '15m'
-        ? 15_000
+        ? 8_000
         : tf === '1h' || tf === '4h'
-          ? 30_000
-          : 60_000;
+          ? 20_000
+          : 45_000;
     const refreshTimer = window.setInterval(() => {
       loadKlines(true);
     }, refreshMs);
@@ -840,7 +1029,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(refreshTimer);
     };
-  }, [state.activeSymbol, state.activeTimeframe]);
+  }, [state.activeSymbol, state.activeTimeframe, backtestKlineLimit]);
 
   // Fetch unified multi-source sentiment feed when activeSymbol or enabled providers change
   const fetchSentimentForSymbol = useCallback(
@@ -958,10 +1147,109 @@ export default function App() {
 
     const timer = window.setInterval(() => {
       void pollLiveTickers();
-    }, 4000);
+    }, 2000);
+
+    // Real-time sub-second WebSocket stream for Binance Spot & USDT-M Futures symbols
+    // (silently falls back to the 2s server-side proxy poll if direct WS is geo-restricted)
+    const sockets: WebSocket[] = [];
+    const spotCrypto = catalogSymbols.filter((s) => s.symbol.endsWith('/USDT'));
+    const perpCrypto = catalogSymbols.filter((s) => isPerpetualSymbol(s.symbol));
+
+    const connectBinanceStream = (
+      wsBase: string,
+      entries: Array<{ symbol: SymbolId; pairLower: string; meta: SymbolMeta }>
+    ) => {
+      if (entries.length === 0 || typeof WebSocket === 'undefined') return;
+      const byPair = new Map(entries.map((e) => [e.pairLower.toUpperCase(), e]));
+      const streams = entries.map((e) => `${e.pairLower}@miniTicker`).join('/');
+      try {
+        const ws = new WebSocket(`${wsBase}?streams=${streams}`);
+        sockets.push(ws);
+        ws.onmessage = (evt) => {
+          if (!mounted) return;
+          try {
+            const parsed = JSON.parse(String(evt.data)) as {
+              data?: { s?: string; c?: string; o?: string; h?: string; l?: string; q?: string };
+            };
+            const d = parsed?.data;
+            if (!d?.s) return;
+            const entry = byPair.get(d.s.toUpperCase());
+            if (!entry) return;
+            const lastPrice = Number(d.c);
+            const openPrice = Number(d.o);
+            const highPrice = Number(d.h);
+            const lowPrice = Number(d.l);
+            const quoteVol = Number(d.q);
+            if (!Number.isFinite(lastPrice) || lastPrice <= 0) return;
+            const change24hPct =
+              Number.isFinite(openPrice) && openPrice > 0
+                ? Number((((lastPrice - openPrice) / openPrice) * 100).toFixed(2))
+                : undefined;
+
+            setTickers((prev) => {
+              const existing = prev[entry.symbol];
+              if (existing && existing.price === lastPrice && existing.exchangeSource === 'live-binance') {
+                return prev;
+              }
+              return {
+                ...prev,
+                [entry.symbol]: {
+                  symbol: entry.symbol,
+                  name: entry.meta.name,
+                  assetClass: entry.meta.assetClass,
+                  currency: entry.meta.currency,
+                  price: lastPrice,
+                  change24hPct: change24hPct ?? existing?.change24hPct ?? 0,
+                  high24h: Number.isFinite(highPrice) && highPrice > 0 ? highPrice : Math.max(existing?.high24h ?? lastPrice, lastPrice),
+                  low24h: Number.isFinite(lowPrice) && lowPrice > 0 ? lowPrice : Math.min(existing?.low24h ?? lastPrice, lastPrice),
+                  volume24hQuote: Number.isFinite(quoteVol) && quoteVol > 0 ? quoteVol : (existing?.volume24hQuote ?? 0),
+                  exchangeSource: 'live-binance',
+                },
+              };
+            });
+          } catch {
+            // Ignore malformed stream tick
+          }
+        };
+        ws.onerror = () => {
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+        };
+      } catch {
+        // Fallback to 2s server polling
+      }
+    };
+
+    connectBinanceStream(
+      'wss://stream.binance.com:9443/stream',
+      spotCrypto.slice(0, 20).map((m) => ({
+        symbol: m.symbol,
+        pairLower: m.symbol.replace('/', '').toLowerCase(),
+        meta: m,
+      }))
+    );
+    connectBinanceStream(
+      'wss://fstream.binance.com/stream',
+      perpCrypto.slice(0, 12).map((m) => ({
+        symbol: m.symbol,
+        pairLower: m.symbol.replace('/USDT:PERP', 'USDT').toLowerCase(),
+        meta: m,
+      }))
+    );
+
     return () => {
       mounted = false;
       window.clearInterval(timer);
+      for (const ws of sockets) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore
+        }
+      }
     };
   }, [catalogSymbols]);
 
@@ -1011,7 +1299,7 @@ export default function App() {
     }, 0);
   }, [state.positions, priceMap]);
 
-  const totalEquityUsdt = state.cashUsdt + positionsMarketValue;
+  const totalEquityUsdt = state.cashUsdt + state.futuresCashUsdt + positionsMarketValue;
   const dailyPnlPct =
     state.dailyStartEquityUsdt > 0
       ? ((totalEquityUsdt - state.dailyStartEquityUsdt) / state.dailyStartEquityUsdt) * 100
@@ -1221,8 +1509,10 @@ export default function App() {
           : effectiveMarketType === 'SPOT' && finalReq.side === 'BUY'
             ? notional + normalized.totalEstimatedCost
             : 0;
-        if (requiredCash > 0 && requiredCash > cur.cashUsdt) {
-          const msg = `可用资金不足：所需${isOpeningFutures ? '保证金+费用' : ''} $${requiredCash.toFixed(2)}，当前可用 $${cur.cashUsdt.toFixed(2)}。`;
+        const availableWalletUsd = isOpeningFutures ? cur.futuresCashUsdt : cur.cashUsdt;
+        if (requiredCash > 0 && requiredCash > availableWalletUsd) {
+          const walletLabel = isOpeningFutures ? '模拟U本位合约保证金' : '模拟现货可用余额';
+          const msg = `${walletLabel}不足：所需 $${requiredCash.toFixed(2)}，当前可用 $${availableWalletUsd.toFixed(2)}（可前往「账户资产」免费划转）。`;
           return { approved: false, message: msg };
         }
       }
@@ -1394,6 +1684,7 @@ export default function App() {
 
       setState((prev) => {
         let nextCash = prev.cashUsdt;
+        let nextFuturesCash = prev.futuresCashUsdt;
         const nextPositions = [...prev.positions];
 
         // Update local position ledger when filled
@@ -1412,7 +1703,7 @@ export default function App() {
             if (isOpening) {
               const marginUsed = execNotional / effectiveLeverage;
               if (serverResult.executionChannel === 'PAPER_SIM') {
-                nextCash -= marginUsed + feeUsdt;
+                nextFuturesCash = Math.max(0, nextFuturesCash - (marginUsed + feeUsdt));
               }
               if (idx >= 0) {
                 const existing = nextPositions[idx];
@@ -1474,7 +1765,7 @@ export default function App() {
                   ? (existing.avgEntryPrice - execPrice) * closedQty
                   : (execPrice - existing.avgEntryPrice) * closedQty;
               if (serverResult.executionChannel === 'PAPER_SIM') {
-                nextCash += releasedMargin + realizedPnl - feeUsdt;
+                nextFuturesCash = Math.max(0, nextFuturesCash + releasedMargin + realizedPnl - feeUsdt);
               }
               const remaining = existing.quantity - closedQty;
               if (remaining <= 1e-6) {
@@ -1549,6 +1840,7 @@ export default function App() {
         return {
           ...prev,
           cashUsdt: nextCash,
+          futuresCashUsdt: nextFuturesCash,
           positions: nextPositions,
           orders: [recordedOrder, ...prev.orders].slice(0, 60),
           riskEvents: [auditEvent, ...prev.riskEvents].slice(0, 80),
@@ -1557,6 +1849,9 @@ export default function App() {
 
       if (serverResult.executionChannel !== 'PAPER_SIM') {
         void syncLiveAccount(finalReq.exchange);
+        window.setTimeout(() => {
+          void syncLiveAccount(finalReq.exchange);
+        }, 1500);
       }
 
       return {
@@ -1618,6 +1913,9 @@ export default function App() {
           }));
           if (order.executionChannel) {
             void syncLiveAccount(order.exchange);
+            window.setTimeout(() => {
+              void syncLiveAccount(order.exchange);
+            }, 1500);
           }
         }
         return data;
@@ -1831,6 +2129,7 @@ export default function App() {
     const cur = stateRef.current;
     const now = Math.floor(Date.now() / 1000);
     let recoveredCash = cur.cashUsdt;
+    let recoveredFuturesCash = cur.futuresCashUsdt;
     const flattenOrders: OrderRecord[] = [];
 
     for (const pos of cur.positions) {
@@ -1845,7 +2144,7 @@ export default function App() {
           pos.side === 'SHORT'
             ? (pos.avgEntryPrice - mktPrice) * pos.quantity
             : (mktPrice - pos.avgEntryPrice) * pos.quantity;
-        recoveredCash += margin + pnl - fee;
+        recoveredFuturesCash = Math.max(0, recoveredFuturesCash + margin + pnl - fee);
       } else {
         recoveredCash += notional - fee;
       }
@@ -1881,6 +2180,7 @@ export default function App() {
     setState((prev) => ({
       ...prev,
       cashUsdt: recoveredCash,
+      futuresCashUsdt: recoveredFuturesCash,
       positions: [],
       orders: [...flattenOrders, ...prev.orders].slice(0, 60),
       riskEvents: [cbEvent, ...prev.riskEvents].slice(0, 80),
@@ -2032,6 +2332,7 @@ export default function App() {
             orders={state.orders}
             riskEvents={state.riskEvents}
             cashUsdt={state.cashUsdt}
+            futuresCashUsdt={state.futuresCashUsdt}
             totalEquityUsdt={totalEquityUsdt}
             dailyPnlPct={dailyPnlPct}
             liveAccountSnapshot={liveAccountSnapshot}
@@ -2081,12 +2382,45 @@ export default function App() {
             onClosePosition={handleClosePosition}
             liveTpSlOverrides={liveTpSlOverrides}
             onUpdatePositionTpSl={handleUpdatePositionTpSl}
+            onOpenAccount={(presetDir?: WalletTransferDirection) => {
+              setAccountPresetDirection(presetDir ?? null);
+              setActiveTab('account');
+            }}
             onOpenGateway={() => {
               setGatewaySubTab('venues');
               setActiveTab('exchanges');
             }}
             onOpenSentimentGateway={() => {
               setGatewaySubTab('sentiment');
+              setActiveTab('exchanges');
+            }}
+          />
+        )}
+
+        {activeTab === 'account' && (
+          <AccountAssetsView
+            executionMode={executionMode}
+            executionStatus={executionStatus}
+            liveAccountSnapshot={liveAccountSnapshot}
+            syncingLiveAccount={syncingLiveAccount}
+            paperSpotCashUsdt={state.cashUsdt}
+            paperFuturesCashUsdt={state.futuresCashUsdt}
+            paperTotalEquityUsdt={totalEquityUsdt}
+            paperPositions={state.positions}
+            prices={priceMap}
+            transferHistory={state.transferHistory ?? []}
+            liveTransferHistory={liveTransferHistory}
+            loadingTransferHistory={loadingTransferHistory}
+            presetDirection={accountPresetDirection}
+            onSyncLiveAccount={syncLiveAccount}
+            onRefreshTransferHistory={fetchLiveTransferHistory}
+            onExecuteTransfer={handleExecuteWalletTransfer}
+            onJumpToSymbol={(sym) => {
+              setState((prev) => ({ ...prev, activeSymbol: sym }));
+              setActiveTab('terminal');
+            }}
+            onOpenGateway={() => {
+              setGatewaySubTab('venues');
               setActiveTab('exchanges');
             }}
           />
@@ -2099,6 +2433,8 @@ export default function App() {
             catalogSymbols={catalogSymbols}
             candles={candles}
             strategyConfig={state.strategyConfig}
+            backtestKlineLimit={backtestKlineLimit}
+            onChangeBacktestKlineLimit={setBacktestKlineLimit}
             onSelectSymbol={(s) => setState((prev) => ({ ...prev, activeSymbol: s }))}
             onSelectTimeframe={(tf) => setState((prev) => ({ ...prev, activeTimeframe: tf }))}
             onApplyStrategyConfig={(cfg: MaStrategyConfig) =>

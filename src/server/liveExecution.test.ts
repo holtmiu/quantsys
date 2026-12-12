@@ -992,5 +992,136 @@ test('Binance Futures attaches TAKE_PROFIT_MARKET and STOP_MARKET conditional or
   assert.equal(Number((bybitPayload as Record<string, unknown> | null)?.stopLoss), 2850);
 });
 
+test('fetchLiveAccountSnapshot syncs Binance USD-M Futures /fapi/v2/account available balance into totalEquityUsd', async () => {
+  const { fetchLiveAccountSnapshot } = await import('./liveExecution.ts');
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('/api/v3/account')) {
+      return new Response(
+        JSON.stringify({ canTrade: true, balances: [{ asset: 'USDT', free: '12.5', locked: '0' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/fapi/v2/account')) {
+      return new Response(
+        JSON.stringify({
+          availableBalance: '320.45',
+          totalWalletBalance: '350.00',
+          totalUnrealizedProfit: '15.20',
+          totalMarginBalance: '365.20',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/fapi/v2/positionRisk')) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/api/v3/ticker/price')) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const snap = await fetchLiveAccountSnapshot(
+    'binance',
+    {
+      BINANCE_API_KEY: 'a'.repeat(64),
+      BINANCE_API_SECRET: 'b'.repeat(64),
+      BINANCE_USE_TESTNET: 'false',
+    },
+    mockFetch
+  );
+
+  assert.equal(snap.ok, true);
+  assert.equal(snap.availableCashUsd, 12.5);
+  assert.equal(snap.futuresAvailableUsd, 320.45);
+  assert.equal(snap.futuresWalletBalanceUsd, 350);
+  assert.equal(snap.futuresUnrealizedPnlUsd, 15.2);
+  // Spot 12.5 + Futures MarginBalance 365.2 = 377.7
+  assert.equal(snap.totalEquityUsd, 377.7);
+});
+
+test('executeVenueWalletTransfer enforces LIVE_TRADING_ENABLED gate, signs /sapi/v1/asset/transfer, and surfaces -2015 permission hints', async () => {
+  const { executeVenueWalletTransfer } = await import('./liveExecution.ts');
+
+  const disarmed = await executeVenueWalletTransfer({
+    venueId: 'binance',
+    direction: 'MAIN_UMFUTURE',
+    asset: 'USDT',
+    amount: 50,
+    env: {
+      LIVE_TRADING_ENABLED: 'false',
+      BINANCE_API_KEY: 'a'.repeat(64),
+      BINANCE_API_SECRET: 'b'.repeat(64),
+      BINANCE_USE_TESTNET: 'false',
+    },
+  });
+  assert.equal(disarmed.ok, false);
+  assert.deepEqual(disarmed.missingEnvVars, ['LIVE_TRADING_ENABLED']);
+
+  let calledUrl = '';
+  let calledMethod = '';
+  const okFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    calledUrl = String(input);
+    calledMethod = init?.method ?? 'GET';
+    return new Response(JSON.stringify({ tranId: 99887766 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const res = await executeVenueWalletTransfer({
+    venueId: 'binance',
+    direction: 'MAIN_UMFUTURE',
+    asset: 'usdt',
+    amount: 120.5,
+    env: {
+      LIVE_TRADING_ENABLED: 'true',
+      BINANCE_API_KEY: 'a'.repeat(64),
+      BINANCE_API_SECRET: 'b'.repeat(64),
+      BINANCE_USE_TESTNET: 'false',
+      BINANCE_API_BASE_URL: 'https://relay.example.com',
+      BINANCE_PROXY_TOKEN: 'tok',
+    },
+    fetchImpl: okFetch,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.tranId, '99887766');
+  assert.equal(calledMethod, 'POST');
+  assert.ok(calledUrl.startsWith('https://relay.example.com/sapi/v1/asset/transfer?'));
+  assert.ok(calledUrl.includes('type=MAIN_UMFUTURE'));
+  assert.ok(calledUrl.includes('asset=USDT'));
+  assert.ok(calledUrl.includes('amount=120.5'));
+
+  const errFetch = (async () =>
+    new Response(JSON.stringify({ code: -2015, msg: 'Invalid API-key, IP, or permissions for action' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
+
+  const denied = await executeVenueWalletTransfer({
+    venueId: 'binance',
+    direction: 'UMFUTURE_MAIN',
+    asset: 'USDT',
+    amount: 20,
+    env: {
+      LIVE_TRADING_ENABLED: 'true',
+      BINANCE_API_KEY: 'a'.repeat(64),
+      BINANCE_API_SECRET: 'b'.repeat(64),
+      BINANCE_USE_TESTNET: 'false',
+    },
+    fetchImpl: errFetch,
+  });
+  assert.equal(denied.ok, false);
+  assert.match(denied.message, /允许万向划转/);
+});
+
+
 
 

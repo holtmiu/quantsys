@@ -186,8 +186,8 @@ export const TIMEFRAME_BARS_PER_YEAR: Record<Timeframe, number> = {
 
 export const DEFAULT_KLINE_LIMIT_BY_TIMEFRAME: Record<Timeframe, number> = {
   '1m': 720,
-  '5m': 1000,
-  '15m': 1000,
+  '5m': 1500,
+  '15m': 2000,
   '1h': 1500,
   '4h': 2000,
   '1d': 3650,

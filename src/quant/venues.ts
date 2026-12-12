@@ -363,6 +363,12 @@ export function normalizeVenueOrder(params: {
     lotSize = 1;
   } else if ((venueId === 'ibkr' || venueId === 'alpaca') && symbol.endsWith('.US')) {
     lotSize = 1;
+  } else if (venueId === 'binance' && marketType === 'FUTURES') {
+    if (nativeSymbol === 'BTCUSDT' || nativeSymbol === 'ETHUSDT') {
+      lotSize = Math.max(lotSize, 0.001);
+    } else if (nativeSymbol === 'SOLUSDT' || nativeSymbol === 'BNBUSDT') {
+      lotSize = Math.max(lotSize, 0.01);
+    }
   }
 
   let normalizedQty = Math.max(0, quantity);

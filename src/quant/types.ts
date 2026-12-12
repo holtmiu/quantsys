@@ -67,7 +67,12 @@ export interface MarketSearchHit {
 
 export type MaType = 'EMA' | 'SMA';
 
-export type StrategyMode = 'MA_ONLY' | 'ICT_PRICE_ACTION' | 'MA_ICT_CONFLUENCE';
+export type StrategyMode =
+  | 'MA_ONLY'
+  | 'ICT_PRICE_ACTION'
+  | 'MA_ICT_CONFLUENCE'
+  | 'SWING_VOL_TREND'
+  | 'INTRADAY_ICT_SNIPER';
 
 export interface MaStrategyConfig {
   strategyMode?: StrategyMode;
@@ -89,6 +94,8 @@ export interface MaStrategyConfig {
   ictUseFvgEntry?: boolean;
   ictUseOrderBlockEntry?: boolean;
   ictUseLiquiditySweep?: boolean;
+  /** Higher-timeframe EMA200 regime lock (blocks counter-trend left-side catches in INTRADAY_ICT_SNIPER) */
+  htfTrendFilterEnabled?: boolean;
 }
 
 export type IctDirection = 'BULLISH' | 'BEARISH';
@@ -212,7 +219,14 @@ export interface BacktestTrade {
   pnlUsdt: number;
   pnlPct: number;
   commissionUsdt: number;
-  exitReason: 'MA_CROSS' | 'ICT_REVERSAL' | 'STOP_LOSS' | 'TAKE_PROFIT' | 'END_OF_DATA';
+  exitReason:
+    | 'MA_CROSS'
+    | 'ICT_REVERSAL'
+    | 'STOP_LOSS'
+    | 'TAKE_PROFIT'
+    | 'TRAILING_STOP'
+    | 'TP1_PARTIAL'
+    | 'END_OF_DATA';
   entryTag?: string;
   barsHeld: number;
 }
@@ -231,6 +245,14 @@ export interface EquityPoint {
   benchmarkEquity: number;
 }
 
+export interface DirectionPerfStats {
+  trades: number;
+  wins: number;
+  winRatePct: number;
+  profitFactor: number;
+  netPnlUsdt: number;
+}
+
 export interface BacktestMetrics {
   totalReturnPct: number;
   annualizedReturnPct: number;
@@ -245,6 +267,8 @@ export interface BacktestMetrics {
   avgHoldBars: number;
   totalCommissionUsdt: number;
   finalEquity: number;
+  longStats?: DirectionPerfStats;
+  shortStats?: DirectionPerfStats;
 }
 
 export interface BacktestResult {
@@ -349,6 +373,7 @@ export interface VenueBalanceItem {
   unitPriceUsd?: number;
   usdValue?: number;
   isEarn?: boolean;
+  category?: 'SPOT' | 'EARN' | 'CASH' | 'FUTURES';
   avgCostUsd?: number | null;
   breakevenCostUsd?: number | null;
   unrealizedPnlUsd?: number | null;
@@ -446,10 +471,49 @@ export interface LiveAccountSnapshot {
   timestamp: number;
   totalEquityUsd?: number;
   availableCashUsd?: number;
+  futuresAvailableUsd?: number;
+  futuresWalletBalanceUsd?: number;
+  futuresUnrealizedPnlUsd?: number;
+  futuresBalances?: VenueBalanceItem[];
+  futuresSyncStatus?: 'OK' | 'NO_PERMISSION' | 'UNAVAILABLE';
+  futuresSyncNote?: string;
   earnUsd?: number;
   balances: VenueBalanceItem[];
   positions: VenuePositionItem[];
   message: string;
+  missingEnvVars?: string[];
+}
+
+export type WalletTransferDirection =
+  | 'MAIN_UMFUTURE'
+  | 'UMFUTURE_MAIN'
+  | 'MAIN_FUNDING'
+  | 'FUNDING_MAIN';
+
+export interface WalletTransferRecord {
+  id: string;
+  venueId: ExchangeId;
+  direction: WalletTransferDirection;
+  asset: string;
+  amount: number;
+  status: 'CONFIRMED' | 'PENDING' | 'FAILED';
+  executionChannel: OrderExecutionChannel;
+  timestamp: number;
+  tranId?: string;
+  message?: string;
+}
+
+export interface WalletTransferResponse {
+  ok: boolean;
+  venueId: ExchangeId;
+  direction: WalletTransferDirection;
+  asset: string;
+  amount: number;
+  executionChannel: OrderExecutionChannel;
+  status: 'CONFIRMED' | 'PENDING' | 'FAILED';
+  tranId?: string;
+  message: string;
+  record?: WalletTransferRecord;
   missingEnvVars?: string[];
 }
 
@@ -773,6 +837,7 @@ export interface AddPositionTier {
 export interface AddPositionPlan {
   symbol: SymbolId;
   symbolName: string;
+  timeframe?: Timeframe;
   currentPrice: number;
   precision: number;
   currency: 'USDT' | 'USD' | 'HKD' | 'CNY';
@@ -787,6 +852,24 @@ export interface AddPositionPlan {
   invalidationReason: string;
 }
 
+export interface RadarSplitEntry {
+  tranche: 1 | 2;
+  ratioPct: number;
+  price: number;
+  basis: string;
+}
+
+export interface RadarMtfConstraint {
+  higherTimeframe: Timeframe;
+  higherBias: 'BULLISH' | 'BEARISH' | 'RANGING';
+  higherPremiumPct: number;
+  anchorPrice?: number;
+  anchorBasis?: string;
+  scorePenalty: number;
+  stopHuntRisk?: boolean;
+  warning: string;
+}
+
 export interface RadarRotationCandidate {
   id: string;
   targetSymbol: SymbolId;
@@ -799,6 +882,11 @@ export interface RadarRotationCandidate {
   entryPrice: number;
   stopLossPrice: number;
   targetPrice: number;
+  tp1Price?: number;
+  tp1Basis?: string;
+  tp1Rr?: number;
+  tp2Price?: number;
+  tp2Basis?: string;
   riskRewardRatio: number;
   changePct: number;
   suggestedCapitalUsd: number;
@@ -810,6 +898,12 @@ export interface RadarRotationCandidate {
   entryBasis?: string;
   stopBasis?: string;
   premiumPct?: number;
+  cancelIfPriceExceeds?: number;
+  validForBars?: number;
+  expiryNote?: string;
+  splitEntries?: RadarSplitEntry[];
+  lowVolumeWarning?: string;
+  mtfConstraint?: RadarMtfConstraint;
 }
 
 export interface RadarSignalItem {
@@ -846,11 +940,22 @@ export interface RadarSignalItem {
     entryPrice: number;
     stopLossPrice: number;
     targetPrice: number;
+    tp1Price?: number;
+    tp1Basis?: string;
+    tp1Rr?: number;
+    tp2Price?: number;
+    tp2Basis?: string;
     riskRewardRatio: number;
     entryMode?: 'DIRECT' | 'PULLBACK_LIMIT';
     entryBasis?: string;
     stopBasis?: string;
     premiumPct?: number;
+    cancelIfPriceExceeds?: number;
+    validForBars?: number;
+    expiryNote?: string;
+    splitEntries?: RadarSplitEntry[];
+    lowVolumeWarning?: string;
+    mtfConstraint?: RadarMtfConstraint;
   };
   addPlan?: AddPositionPlan;
   rotationCandidates?: RadarRotationCandidate[];
@@ -881,6 +986,8 @@ export interface RadarTicketPrefill {
   orderType: OrderType;
   limitPrice: number;
   quantity?: number;
+  allocationPct?: number;
+  allowFuturesAutoRoute?: boolean;
   marketType?: MarketType;
   futuresAction?: FuturesOrderAction;
   leverage?: number;
@@ -890,5 +997,45 @@ export interface RadarTicketPrefill {
   reason: string;
   pinLevel?: ChartAiPriceLevel;
 }
+
+export interface DerivativesSentimentSnapshot {
+  symbol: SymbolId;
+  futuresPair: string | null;
+  supported: boolean;
+  source: 'live-binance-fapi' | 'unsupported' | 'unavailable';
+  fetchedAt: number;
+  markPrice: number | null;
+  fundingRate: number | null; // decimal, e.g. 0.0001 = 0.01%
+  nextFundingTime: number | null;
+  openInterestContracts: number | null;
+  openInterestUsd: number | null;
+  oiChangePct24h: number | null;
+  globalLongShortRatio: number | null;
+  topTraderLongShortRatio: number | null;
+  message?: string;
+}
+
+export type CrowdingRegime =
+  | 'SHORT_SQUEEZE_RISK'
+  | 'LONG_OVERHEAT_RISK'
+  | 'MACRO_BLACKOUT'
+  | 'BALANCED';
+
+export interface OverlayModulationVerdict {
+  regime: CrowdingRegime;
+  label: string;
+  summary: string;
+  vetoShort: boolean;
+  vetoChaseLong: boolean;
+  pauseShortTermLimits: boolean;
+  longScoreDelta: number;
+  shortScoreDelta: number;
+  sizeMultiplier: number;
+  pricedInStatus: 'NONE' | 'PRICED_IN_LOCK' | 'NEWS_FADE_RECLAIM' | 'EVENT_ACTIVE';
+  pricedInNote: string | null;
+  eventDeviationAtr: number | null;
+  signals: string[];
+}
+
 
 

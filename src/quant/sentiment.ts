@@ -85,12 +85,18 @@ export function decodeXmlEntities(input: string): string {
   return input
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
     .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;|&#x27;/g, "'")
-    .replace(/&#xA9;/gi, '©')
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
+    .replace(/&#x([0-9a-fA-F]+);/gi, (_m, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code >= 32 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
+    })
     .replace(/&#(\d+);/g, (_m, dec) => {
       const code = Number(dec);
       return Number.isFinite(code) && code >= 32 && code <= 0x10ffff
@@ -293,7 +299,13 @@ export function parseSeekingAlphaRssXml(
           ? 'ANALYSIS'
           : 'NEWS';
 
-    const baseline = scoreBaselineSentiment(title);
+    const rawSummary = extract('description') || extract('content:encoded') || extract('sa:summary');
+    const summary =
+      rawSummary && rawSummary.toLowerCase() !== title.toLowerCase()
+        ? rawSummary.slice(0, 320)
+        : undefined;
+
+    const baseline = scoreBaselineSentiment(summary ? `${title} ${summary}` : title);
     const idSeed = guid.replace(/[^a-zA-Z0-9_-]/g, '').slice(-16) || String(publishedAt);
 
     items.push({
@@ -305,6 +317,7 @@ export function parseSeekingAlphaRssXml(
       source: 'SEEKING_ALPHA_RSS',
       eventType,
       title,
+      summary,
       author,
       link: sanitizeSeekingAlphaUrl(rawLink),
       publishedAt,
@@ -450,3 +463,114 @@ export function summarizeChartSentiment(events: AnchoredSentimentEvent[]): {
     compositeBias,
   };
 }
+
+/**
+ * Generates an instant, zero-latency structured Chinese quantitative verdict for an anchored
+ * sentiment event so users immediately see actionable analysis before/while Gemini deep analysis runs.
+ */
+export function buildInstantSentimentAnalysis(ev: AnchoredSentimentEvent): {
+  chineseHeadline: string;
+  polarity: SentimentPolarity;
+  score: number;
+  impactLevel: SentimentImpactLevel;
+  eventSummary: string;
+  priceReactionAnalysis: string;
+  tradingThesis: string;
+  keyRisks: string[];
+  analyzedAt: number;
+  model: string;
+} {
+  const polarity = ev.baselinePolarity;
+  const score = ev.baselineScore;
+  const impactLevel = ev.baselineImpact;
+  const srcLabel = ev.providerName ?? 'Seeking Alpha';
+  const kindLabel =
+    ev.eventType === 'SUBSCRIBER_NOTE'
+      ? '订阅深度研报'
+      : ev.eventType === 'ANALYSIS'
+        ? '专栏深度研报'
+        : '实时市场快讯';
+  const biasText =
+    polarity === 'BULLISH' ? '偏多催化' : polarity === 'BEARISH' ? '偏空压制' : '中性观察';
+
+  const eventSummary = ev.summary
+    ? `${srcLabel}${kindLabel}（${ev.author}）释放${biasText}信号（初始情绪分 ${score >= 0 ? `+${score}` : score}），正文要点指向「${ev.summary.slice(0, 90)}${ev.summary.length > 90 ? '...' : ''}」。`
+    : `${srcLabel}${kindLabel}（${ev.author}）聚焦 ${ev.symbol}，文本情绪判定为${biasText}（评分 ${score >= 0 ? `+${score}` : score}，影响度 ${impactLevel}），核心议题围绕原文标题展开。`;
+
+  const p1 = ev.post1BarReturnPct;
+  const pNow = ev.postToNowReturnPct;
+  const vol = ev.volumeSpikeRatio;
+
+  let priceReactionAnalysis: string;
+  let tradingThesis: string;
+  const keyRisks: string[] = [];
+
+  if (!ev.inChartWindow || ev.eventBarPrice === null) {
+    priceReactionAnalysis =
+      '该事件发布时间早于当前 K 线视野窗口，可切换 4h / 1d 周期查看历史锚点上的完整价量反应。';
+    tradingThesis =
+      '暂仅作背景情绪参考，以当前周期均线排列、ICT 折溢价位置与关键支撑/阻力反应作为实际下单依据。';
+    keyRisks.push('历史消息可能已被市场充分定价，切忌滞后追单');
+  } else {
+    const moveDesc = `锚定价 ${ev.eventBarPrice}，发后首根 ${
+      p1 !== null ? `${p1 >= 0 ? '+' : ''}${p1.toFixed(2)}%` : '—'
+    }，累计至今 ${pNow !== null ? `${pNow >= 0 ? '+' : ''}${pNow.toFixed(2)}%` : '—'}`;
+    const volDesc =
+      vol !== null
+        ? vol >= 1.5
+          ? `，伴随放量 ${vol.toFixed(2)}x（资金真实介入）`
+          : vol < 0.65
+            ? `，但量能仅 ${vol.toFixed(2)}x（偏缩量，延续性待放量验证）`
+            : `，量能 ${vol.toFixed(2)}x（温和换手）`
+        : '';
+
+    const confirmedBull = polarity === 'BULLISH' && (pNow ?? 0) > 0.25;
+    const confirmedBear = polarity === 'BEARISH' && (pNow ?? 0) < -0.25;
+    const divergedBull = polarity === 'BULLISH' && (pNow ?? 0) < -0.35;
+    const divergedBear = polarity === 'BEARISH' && (pNow ?? 0) > 0.35;
+
+    if (confirmedBull) {
+      priceReactionAnalysis = `${moveDesc}${volDesc}，盘面顺势走高验证了多头情绪催化。`;
+      tradingThesis =
+        '消息面与盘面形成正向共振，但不宜情绪冲高直接追涨，优先等回踩均线或 ICT 支撑位结合止损分批介入。';
+    } else if (confirmedBear) {
+      priceReactionAnalysis = `${moveDesc}${volDesc}，价格同步承压走弱，空头情绪已传导至盘面。`;
+      tradingThesis =
+        '利空已引发下探，持仓建议严守结构防守位或反抽阻力减仓；未持仓者切忌急跌途中盲目抄底，待放量止跌再观察。';
+    } else if (divergedBull) {
+      priceReactionAnalysis = `${moveDesc}${volDesc}，呈现「利好发布但价格走弱」的典型背离/利好出尽特征。`;
+      tradingThesis =
+        '警惕“买预期、卖事实”抛压，切勿仅凭偏多标题逆势重仓接盘，需观察下方支撑是否出现真实承接阳线。';
+      keyRisks.push('情绪与价格走势背离，谨防利好兑现后的持续回调');
+    } else if (divergedBear) {
+      priceReactionAnalysis = `${moveDesc}${volDesc}，呈现「利空落地反涨」的韧性特征，下方买盘承接较强。`;
+      tradingThesis =
+        '盘面对偏空言论消化良好，切忌看空标题地板追空；若能稳守均线支撑，可顺盘面结构而非单一消息交易。';
+      keyRisks.push('消息面仍存分歧，短线反弹遇前高压力时注意分批止盈');
+    } else {
+      priceReactionAnalysis = `${moveDesc}${volDesc}，市场对单条消息反应相对克制，仍按原有技术结构运行。`;
+      tradingThesis =
+        '单条舆情尚未扭转主趋势，建议将其作为辅助参考，严格以盯盘雷达的折溢价区间与结构止损计划为准。';
+    }
+
+    if (vol !== null && vol < 0.65) {
+      keyRisks.push(`当前量能仅 ${vol.toFixed(2)}x 偏低，警惕缩量浅插针洗盘`);
+    }
+  }
+
+  keyRisks.push('单一研报/快讯观点具有时效性与立场偏差，实盘下单务必附带结构止损');
+
+  return {
+    chineseHeadline: ev.title,
+    polarity,
+    score,
+    impactLevel,
+    eventSummary,
+    priceReactionAnalysis,
+    tradingThesis,
+    keyRisks: keyRisks.slice(0, 3),
+    analyzedAt: Math.floor(Date.now() / 1000),
+    model: 'instant-quant-baseline',
+  };
+}
+

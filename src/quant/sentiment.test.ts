@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   anchorEventsToCandles,
+  buildInstantSentimentAnalysis,
+  decodeXmlEntities,
   mapSymbolToSeekingAlphaTicker,
   parseSeekingAlphaRssXml,
   summarizeChartSentiment,
@@ -87,3 +89,32 @@ test('mapSymbolToSeekingAlphaTicker maps multi-asset symbols to Seeking Alpha ti
   assert.equal(mapSymbolToSeekingAlphaTicker('NVDA.US').saTicker, 'NVDA');
   assert.equal(mapSymbolToSeekingAlphaTicker('00700.HK').saTicker, 'TCEHY');
 });
+
+test('decodeXmlEntities decodes hex apostrophes and buildInstantSentimentAnalysis generates structured verdict immediately', () => {
+  assert.equal(decodeXmlEntities('Micron&#x2019;s buyback &amp; Q4&nbsp;guide'), 'Micron’s buyback & Q4 guide');
+
+  const rssWithDesc = `<?xml version="1.0"?><rss xmlns:sa="https://seekingalpha.com/api/1.0"><channel><item>
+    <title>Micron&#x2019;s buyback lifts chip sentiment</title>
+    <description><![CDATA[<p>Micron expanded its buyback program citing resilient HBM demand.</p>]]></description>
+    <link>https://seekingalpha.com/news/12345</link>
+    <guid>https://seekingalpha.com/MarketCurrent:12345</guid>
+    <pubDate>Thu, 10 Dec 2026 02:15:00 GMT</pubDate>
+  </item></channel></rss>`;
+
+  const parsed = parseSeekingAlphaRssXml(rssWithDesc, 'NVDA.US', 'NVDA');
+  assert.equal(parsed[0].title, 'Micron’s buyback lifts chip sentiment');
+  assert.ok(parsed[0].summary?.includes('Micron expanded its buyback program'));
+
+  const baseTs = Math.floor(Date.parse('2026-12-10T02:00:00Z') / 1000);
+  const anchored = anchorEventsToCandles(parsed, [
+    { time: baseTs - 3600, open: 100, high: 101, low: 99, close: 100, volume: 100 },
+    { time: baseTs, open: 100, high: 103, low: 100, close: 102, volume: 30 },
+    { time: baseTs + 3600, open: 102, high: 105, low: 101, close: 104, volume: 120 },
+  ]);
+  const instant = buildInstantSentimentAnalysis(anchored[0]);
+  assert.ok(instant.eventSummary.length > 10);
+  assert.ok(instant.priceReactionAnalysis.includes('锚定价'));
+  assert.ok(instant.tradingThesis.length > 10);
+  assert.ok(instant.keyRisks.length >= 1);
+});
+

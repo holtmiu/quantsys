@@ -3,7 +3,12 @@ import { Brush, Play, Check, FlaskConical, Sparkles, TrendingUp } from 'lucide-r
 import { TradingViewChart } from './TradingViewChart';
 import { EquityCurveChart } from './EquityCurveChart';
 import { ChartAiCopilotPlugin } from './ChartAiCopilotPlugin';
-import { STRATEGY_MODE_LABELS, runMaTrendBacktest } from '../quant/backtest';
+import {
+  INTRADAY_ICT_SNIPER_PRESET,
+  STRATEGY_MODE_LABELS,
+  SWING_VOL_TREND_PRESET,
+  runMaTrendBacktest,
+} from '../quant/backtest';
 import { evaluateAlphaFactors } from '../quant/factors';
 import {
   ALL_TIMEFRAMES,
@@ -31,6 +36,8 @@ interface StrategyBacktestViewProps {
   catalogSymbols?: SymbolMeta[];
   candles: Candle[];
   strategyConfig: MaStrategyConfig;
+  backtestKlineLimit?: number | null;
+  onChangeBacktestKlineLimit?: (limit: number | null) => void;
   onSelectSymbol: (s: SymbolId) => void;
   onSelectTimeframe: (tf: Timeframe) => void;
   onApplyStrategyConfig: (cfg: MaStrategyConfig) => void;
@@ -44,6 +51,8 @@ export function StrategyBacktestView({
   catalogSymbols = SYMBOLS,
   candles,
   strategyConfig,
+  backtestKlineLimit = null,
+  onChangeBacktestKlineLimit,
   onSelectSymbol,
   onSelectTimeframe,
   onApplyStrategyConfig,
@@ -187,6 +196,35 @@ export function StrategyBacktestView({
               ))}
             </select>
           </label>
+
+          {onChangeBacktestKlineLimit && (
+            <div
+              className="inline-flex items-center gap-1 rounded bg-[#090A0D] border border-[#252A36] p-0.5"
+              role="group"
+              aria-label="历史样本深度"
+            >
+              {(
+                [
+                  [null, '默认'],
+                  [3000, '3000根'],
+                  [5000, '5000根'],
+                ] as Array<[number | null, string]>
+              ).map(([lim, label]) => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() => onChangeBacktestKlineLimit(lim)}
+                  className={`px-2 py-1 text-[11px] font-mono rounded transition-colors ${
+                    backtestKlineLimit === lim
+                      ? 'bg-[#2563EB] text-white font-medium'
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -204,6 +242,57 @@ export function StrategyBacktestView({
               </p>
             </div>
 
+            {/* Quick Dual-Engine Presets */}
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-slate-400">长短双引擎一键预设</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  data-testid="preset-swing-vol-trend"
+                  onClick={() => {
+                    const next = { ...SWING_VOL_TREND_PRESET, initialCapital: draft.initialCapital };
+                    setDraft(next);
+                    setAppliedConfig(next);
+                    if (activeTimeframe !== '4h' && activeTimeframe !== '1d') {
+                      onSelectTimeframe('4h');
+                    }
+                    setValidationError(null);
+                    setSavedNotice('已切换至「长线波动率趋势引擎 (4h)」：EMA(20/50) · 解除固定止盈上限 · 3.0x ATR 吊灯止盈。');
+                  }}
+                  className={`px-2 py-1.5 rounded border text-left transition-colors ${
+                    draftMode === 'SWING_VOL_TREND'
+                      ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
+                      : 'border-[#232E42] bg-[#0B0F17] text-slate-300 hover:border-emerald-500/40'
+                  }`}
+                >
+                  <div className="text-[11px] font-semibold">长线波段 (4h/1d)</div>
+                  <div className="text-[10px] text-slate-400">吊灯止盈 · 不设上限</div>
+                </button>
+                <button
+                  type="button"
+                  data-testid="preset-intraday-ict-sniper"
+                  onClick={() => {
+                    const next = { ...INTRADAY_ICT_SNIPER_PRESET, initialCapital: draft.initialCapital };
+                    setDraft(next);
+                    setAppliedConfig(next);
+                    if (activeTimeframe !== '15m' && activeTimeframe !== '1h') {
+                      onSelectTimeframe('1h');
+                    }
+                    setValidationError(null);
+                    setSavedNotice('已切换至「日内 ICT 狙击引擎 (15m/1h)」：EMA200 顺势锁防接飞刀 · OB/扫损结构止损以损定仓 · TP1 减半推保本。');
+                  }}
+                  className={`px-2 py-1.5 rounded border text-left transition-colors ${
+                    draftMode === 'INTRADAY_ICT_SNIPER'
+                      ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
+                      : 'border-[#232E42] bg-[#0B0F17] text-slate-300 hover:border-cyan-500/40'
+                  }`}
+                >
+                  <div className="text-[11px] font-semibold">日内狙击 (15m/1h)</div>
+                  <div className="text-[10px] text-slate-400">EMA200锁 · 以损定仓</div>
+                </button>
+              </div>
+            </div>
+
             <div className="space-y-1.5">
               <label htmlFor="strategy-mode-select" className="block text-xs text-slate-400">
                 策略核心模式
@@ -216,10 +305,22 @@ export function StrategyBacktestView({
                 }
                 className="w-full px-2.5 py-1.5 rounded bg-[#0B0F17] border border-[#232E42] text-xs font-medium text-white focus:outline-none focus:border-blue-500"
               >
-                <option value="MA_ICT_CONFLUENCE">均线 + ICT 价格行为共振（推荐）</option>
+                <option value="SWING_VOL_TREND">[长线] 波动率趋势跟踪 (4h/1d · 吊灯止盈)</option>
+                <option value="INTRADAY_ICT_SNIPER">[日内] ICT 流动性狙击 (15m/1h · EMA200顺势锁)</option>
+                <option value="MA_ICT_CONFLUENCE">均线 + ICT 价格行为共振</option>
                 <option value="ICT_PRICE_ACTION">纯 ICT 价格行为（FVG / OB / 扫损）</option>
                 <option value="MA_ONLY">经典双均线交叉趋势</option>
               </select>
+              {draftMode === 'SWING_VOL_TREND' && (
+                <p className="text-[10px] text-emerald-300/90 leading-relaxed bg-emerald-500/10 border border-emerald-500/25 rounded px-2 py-1">
+                  动量引擎：ATR 扩张过滤 · 解除 &lt;50% 折价锁与固定止盈上限 · +1.5R 移保本 · 3.0x ATR 吊灯止盈 · 恐慌放量禁空。
+                </p>
+              )}
+              {draftMode === 'INTRADAY_ICT_SNIPER' && (
+                <p className="text-[10px] text-cyan-300/90 leading-relaxed bg-cyan-500/10 border border-cyan-500/25 rounded px-2 py-1">
+                  日内流动性狙击：EMA200 大周期顺势锁（熊市禁左侧 FVG/OB 接多）· 结构止损 (+0.35×ATR) + 1% 以损定仓 · TP1 止盈 50% 推保本。
+                </p>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -312,7 +413,11 @@ export function StrategyBacktestView({
               </div>
               <div className="space-y-1">
                 <label htmlFor="tp-pct" className="block text-xs text-slate-400">
-                  止盈比例 (%)
+                  {draftMode === 'SWING_VOL_TREND'
+                    ? '止盈 (吊灯追踪)'
+                    : draftMode === 'INTRADAY_ICT_SNIPER'
+                      ? '止盈 (TP1+TP2)'
+                      : '止盈比例 (%)'}
                 </label>
                 <input
                   id="tp-pct"
@@ -320,11 +425,12 @@ export function StrategyBacktestView({
                   step="0.5"
                   min={0}
                   max={100}
+                  disabled={draftMode === 'SWING_VOL_TREND' || draftMode === 'INTRADAY_ICT_SNIPER'}
                   value={draft.takeProfitPct}
                   onChange={(e) =>
                     setDraft((d) => ({ ...d, takeProfitPct: Number(e.target.value) }))
                   }
-                  className="w-full px-2.5 py-1.5 rounded bg-[#0B0F17] border border-[#232E42] text-xs font-mono tabular-nums text-white"
+                  className="w-full px-2.5 py-1.5 rounded bg-[#0B0F17] border border-[#232E42] text-xs font-mono tabular-nums text-white disabled:opacity-45"
                 />
               </div>
             </div>
@@ -429,6 +535,20 @@ export function StrategyBacktestView({
                     />
                     <span>严格溢价/折价过滤（折价做多 / 溢价做空）</span>
                   </label>
+                  {draftMode === 'INTRADAY_ICT_SNIPER' && (
+                    <label className="flex items-center gap-2 cursor-pointer text-emerald-300 font-medium">
+                      <input
+                        type="checkbox"
+                        data-testid="toggle-htf-trend-filter"
+                        checked={draft.htfTrendFilterEnabled ?? true}
+                        onChange={(e) =>
+                          setDraft((d) => ({ ...d, htfTrendFilterEnabled: e.target.checked }))
+                        }
+                        className="rounded border-[#2D3A52] bg-[#0B0F17] accent-emerald-500"
+                      />
+                      <span>大周期顺势锁 (EMA200 斜率过滤 · 禁逆势接飞刀)</span>
+                    </label>
+                  )}
                 </div>
               </div>
             )}
@@ -530,6 +650,52 @@ export function StrategyBacktestView({
                 tone="neutral"
               />
             </div>
+
+            {/* Separate Long vs Short Direction Scorecard */}
+            {backtest.metrics.longStats && backtest.metrics.shortStats && (
+              <div
+                data-testid="backtest-long-short-scorecard"
+                className="px-4 py-2 bg-[#0C111C] flex flex-wrap items-center justify-between gap-3 text-xs font-mono tabular-nums"
+              >
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-sans font-semibold text-emerald-300">
+                      做多成绩单
+                    </span>
+                    <span className="text-slate-300">
+                      {backtest.metrics.longStats.trades} 笔 · 胜率{' '}
+                      <strong className="text-white">{backtest.metrics.longStats.winRatePct.toFixed(1)}%</strong> · PF{' '}
+                      <strong className={backtest.metrics.longStats.profitFactor >= 1.2 ? 'text-emerald-400' : 'text-amber-300'}>
+                        {backtest.metrics.longStats.profitFactor.toFixed(2)}
+                      </strong>{' '}
+                      · 净盈亏{' '}
+                      <strong className={backtest.metrics.longStats.netPnlUsdt >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                        {backtest.metrics.longStats.netPnlUsdt >= 0 ? '+' : ''}${backtest.metrics.longStats.netPnlUsdt.toFixed(0)}
+                      </strong>
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-[10px] font-sans font-semibold text-rose-300">
+                      做空成绩单
+                    </span>
+                    <span className="text-slate-300">
+                      {backtest.metrics.shortStats.trades} 笔 · 胜率{' '}
+                      <strong className="text-white">{backtest.metrics.shortStats.winRatePct.toFixed(1)}%</strong> · PF{' '}
+                      <strong className={backtest.metrics.shortStats.profitFactor >= 1.2 ? 'text-emerald-400' : 'text-rose-400'}>
+                        {backtest.metrics.shortStats.profitFactor.toFixed(2)}
+                      </strong>{' '}
+                      · 净盈亏{' '}
+                      <strong className={backtest.metrics.shortStats.netPnlUsdt >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                        {backtest.metrics.shortStats.netPnlUsdt >= 0 ? '+' : ''}${backtest.metrics.shortStats.netPnlUsdt.toFixed(0)}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+                <span className="text-[10px] font-sans text-slate-500">
+                  加密多空天然不对称：建议分别审计做多 PF 与做空 PF
+                </span>
+              </div>
+            )}
 
             {/* Signal Chart */}
             <div className="p-4 bg-[#0B0F17]">

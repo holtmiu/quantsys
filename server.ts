@@ -13,14 +13,17 @@ import {
   DEFAULT_RADAR_SYMBOLS,
   DEFAULT_RADAR_THRESHOLDS,
   buildPortfolioRadarScan,
+  getHigherTimeframe,
   isTradableRadarSymbol,
 } from './src/quant/radarEngine.ts';
 import {
   cancelUnifiedOrder,
   evaluateExecutionStatus,
   executeUnifiedOrder,
+  executeVenueWalletTransfer,
   fetchLiveAccountSnapshot,
   fetchVenueSymbolTrades,
+  fetchVenueTransferHistory,
   testVenueConnectivity,
 } from './src/server/liveExecution.ts';
 import {
@@ -38,6 +41,7 @@ import {
   fetchRealMultiAssetTickers,
   searchGlobalMarketSymbols,
 } from './src/server/marketData.ts';
+import { fetchBinanceDerivativesSentiment } from './src/server/derivativesData.ts';
 import { explainChartWithAi } from './src/server/chartAi.ts';
 import type {
   AssetClass,
@@ -60,6 +64,7 @@ import type {
   StrategyMode,
   SymbolId,
   Timeframe,
+  WalletTransferDirection,
 } from './src/quant/types.ts';
 
 const VALID_CHART_INDICATORS = new Set<ChartIndicatorId>([
@@ -136,6 +141,53 @@ async function startServer() {
     }
     const snapshot = await fetchLiveAccountSnapshot(venueId, process.env);
     res.json(snapshot);
+  });
+
+  app.get('/api/venues/:id/transfers', async (req, res) => {
+    const venueId = String(req.params.id ?? '') as ExchangeId;
+    if (!VALID_EXCHANGES.has(venueId)) {
+      res.status(400).json({ ok: false, records: [], message: '不支持的交易通道标识。' });
+      return;
+    }
+    const history = await fetchVenueTransferHistory(venueId, process.env);
+    res.json(history);
+  });
+
+  app.post('/api/venues/:id/transfer', async (req, res) => {
+    const venueId = String(req.params.id ?? '') as ExchangeId;
+    if (!VALID_EXCHANGES.has(venueId)) {
+      res.status(400).json({ ok: false, message: '不支持的交易通道标识。' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      direction?: WalletTransferDirection;
+      asset?: string;
+      amount?: number;
+    };
+    const direction = body.direction as WalletTransferDirection;
+    const asset = typeof body.asset === 'string' ? body.asset.trim().toUpperCase() : '';
+    const amount = Number(body.amount);
+    if (!direction || !asset || !Number.isFinite(amount) || amount <= 0) {
+      res.status(400).json({
+        ok: false,
+        venueId,
+        direction: direction || 'MAIN_UMFUTURE',
+        asset: asset || 'USDT',
+        amount: 0,
+        executionChannel: 'LIVE_API',
+        status: 'FAILED',
+        message: '请提供有效的划转方向、币种与大于 0 的划转金额。',
+      });
+      return;
+    }
+    const result = await executeVenueWalletTransfer({
+      venueId,
+      direction,
+      asset,
+      amount,
+      env: process.env,
+    });
+    res.json(result);
   });
 
   app.get('/api/venues/:id/trades', async (req, res) => {
@@ -760,11 +812,19 @@ async function startServer() {
     const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : defaultLimit;
     const limit = Math.max(
       60,
-      Math.min(4000, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : defaultLimit)
+      Math.min(6000, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : defaultLimit)
     );
 
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
     const payload = await fetchRealKlines(symbol, timeframe, limit, fetch, { bypassCache });
+    res.json(payload);
+  });
+
+  app.get('/api/market/derivatives', async (req, res) => {
+    const rawSymbol = String(req.query.symbol ?? 'BTC/USDT').trim().toUpperCase();
+    const symbol: SymbolId = isValidCanonicalSymbol(rawSymbol) ? rawSymbol : 'BTC/USDT';
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+    const payload = await fetchBinanceDerivativesSentiment(symbol, fetch, bypassCache);
     res.json(payload);
   });
 
@@ -783,7 +843,7 @@ async function startServer() {
       if (!isValidCanonicalSymbol(sym) || !isTradableRadarSymbol(sym) || seen.has(sym)) continue;
       seen.add(sym);
       validSymbols.push(sym);
-      if (validSymbols.length >= 14) break;
+      if (validSymbols.length >= 24) break;
     }
     const targetSymbols = validSymbols.length > 0 ? validSymbols : DEFAULT_RADAR_SYMBOLS;
 
@@ -821,7 +881,9 @@ async function startServer() {
     const strategyMode: StrategyMode =
       rawCfg.strategyMode === 'MA_ONLY' ||
       rawCfg.strategyMode === 'ICT_PRICE_ACTION' ||
-      rawCfg.strategyMode === 'MA_ICT_CONFLUENCE'
+      rawCfg.strategyMode === 'MA_ICT_CONFLUENCE' ||
+      rawCfg.strategyMode === 'SWING_VOL_TREND' ||
+      rawCfg.strategyMode === 'INTRADAY_ICT_SNIPER'
         ? rawCfg.strategyMode
         : 'MA_ICT_CONFLUENCE';
     const maType: MaType = rawCfg.maType === 'SMA' ? 'SMA' : 'EMA';
@@ -842,7 +904,8 @@ async function startServer() {
       ),
     };
 
-    const [tickerBatch, klineResults] = await Promise.all([
+    const higherTimeframe = getHigherTimeframe(timeframe);
+    const [tickerBatch, klineResults, htfKlineResults] = await Promise.all([
       fetchRealMultiAssetTickers(targetSymbols).catch(() => ({
         source: 'simulated-feed' as const,
         tickers: {} as Record<string, { price: number; change24hPct: number }>,
@@ -850,7 +913,33 @@ async function startServer() {
       Promise.allSettled(
         targetSymbols.map((sym) => fetchRealKlines(sym, timeframe, 220, fetch, { bypassCache: true }))
       ),
+      higherTimeframe
+        ? Promise.allSettled(
+            targetSymbols.map((sym) =>
+              fetchRealKlines(sym, higherTimeframe, 180, fetch, { bypassCache: false })
+            )
+          )
+        : Promise.resolve([] as PromiseSettledResult<Awaited<ReturnType<typeof fetchRealKlines>>>[]),
     ]);
+
+    const patchLiveTick = (rawCandles: Candle[], livePrice: number | undefined): Candle[] => {
+      if (!livePrice || !Number.isFinite(livePrice) || livePrice <= 0 || rawCandles.length === 0) {
+        return rawCandles;
+      }
+      const last = rawCandles[rawCandles.length - 1];
+      if (last && last.close > 0 && Math.abs(livePrice - last.close) / last.close <= 0.12) {
+        return [
+          ...rawCandles.slice(0, -1),
+          {
+            ...last,
+            close: livePrice,
+            high: Math.max(last.high, livePrice),
+            low: Math.min(last.low, livePrice),
+          },
+        ];
+      }
+      return rawCandles;
+    };
 
     const items = targetSymbols
       .map((sym, idx) => {
@@ -859,26 +948,17 @@ async function startServer() {
           return null;
         }
         const liveTicker = tickerBatch.tickers[sym];
-        const rawCandles = r.value.candles;
-        let syncedCandles = rawCandles;
-        if (liveTicker && Number.isFinite(liveTicker.price) && liveTicker.price > 0) {
-          const last = rawCandles[rawCandles.length - 1];
-          // Patch the live open candle's close/high/low with the exact real-time exchange ticker
-          if (last && last.close > 0 && Math.abs(liveTicker.price - last.close) / last.close <= 0.12) {
-            syncedCandles = [
-              ...rawCandles.slice(0, -1),
-              {
-                ...last,
-                close: liveTicker.price,
-                high: Math.max(last.high, liveTicker.price),
-                low: Math.min(last.low, liveTicker.price),
-              },
-            ];
-          }
-        }
+        const syncedCandles = patchLiveTick(r.value.candles, liveTicker?.price);
+        const htfRes = higherTimeframe ? htfKlineResults[idx] : undefined;
+        const higherTimeframeCandles =
+          htfRes && htfRes.status === 'fulfilled' && htfRes.value && htfRes.value.candles.length >= 25
+            ? patchLiveTick(htfRes.value.candles, liveTicker?.price)
+            : undefined;
         return {
           symbol: sym,
           candles: syncedCandles,
+          higherTimeframe: higherTimeframe ?? undefined,
+          higherTimeframeCandles,
           livePrice: liveTicker?.price ?? r.value.quote?.price,
           change24hPct: liveTicker?.change24hPct ?? r.value.quote?.change24hPct,
         };

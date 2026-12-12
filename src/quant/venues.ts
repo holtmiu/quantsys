@@ -1,7 +1,10 @@
 import { getSymbolMeta, isPerpetualSymbol } from './marketGenerator.ts';
 import type {
+  AssetClass,
   ExchangeAdapterInfo,
   ExchangeId,
+  ExecutionMode,
+  ExecutionStatusPayload,
   FuturesMarginMode,
   FuturesOrderAction,
   MarketType,
@@ -58,10 +61,10 @@ export function buildVenueCatalog(env: Record<string, string | undefined> = {}):
       tradingSession: '24×7 全天候',
       rateLimitPerMin: 1200,
       supportedAssetClasses: ['CRYPTO'],
-      supportedMarkets: ['现货 Spot', 'U本位永续 USDT-M', '币本位 COIN-M'],
+      supportedMarkets: ['现货 Spot', 'U本位永续 USDT-M', '美股永续 TradFi (AAPLUSDT 等)', '币本位 COIN-M'],
       wsEndpoint: 'wss://stream.binance.com:9443/ws',
       restEndpoint: 'https://api.binance.com/api/v3',
-      abstractionNotes: '自动映射 BTC/USDT → BTCUSDT，按 exchangeInfo 过滤器裁剪 priceTick 与 stepSize。',
+      abstractionNotes: '自动映射 BTC/USDT → BTCUSDT、AAPL.US → AAPLUSDT (TradFi 永续)，按 exchangeInfo 过滤器裁剪 priceTick 与 stepSize。',
     },
     {
       id: 'okx',
@@ -231,6 +234,71 @@ const BINANCE_TOKENIZED_STOCK_TO_FUTURES: Record<string, string> = {
 };
 
 /**
+ * Returns true when a canonical symbol is a US equity ticker (.US) that can route
+ * to Binance's USDT-M TradFi Perpetual Futures contracts (e.g. AAPL.US -> AAPLUSDT).
+ */
+export function isBinanceTradFiUsSymbol(symbol: SymbolId): boolean {
+  return typeof symbol === 'string' && symbol.trim().toUpperCase().endsWith('.US');
+}
+
+/**
+ * Returns all execution venues compatible with the given symbol and asset class.
+ * Includes Binance for `.US` symbols because Binance lists USDT-M TradFi stock perpetuals
+ * (AAPLUSDT, NVDAUSDT, GOOGLUSDT, TSLAUSDT, etc.).
+ */
+export function getCompatibleVenuesForSymbol(
+  adapters: ExchangeAdapterInfo[],
+  symbol: SymbolId,
+  assetClass: AssetClass
+): ExchangeAdapterInfo[] {
+  const allowBinanceTradFi = isBinanceTradFiUsSymbol(symbol);
+  return adapters.filter(
+    (a) =>
+      a.id === 'paper' ||
+      a.supportedAssetClasses.includes(assetClass) ||
+      (allowBinanceTradFi && a.id === 'binance')
+  );
+}
+
+/**
+ * Resolves the effective venue for the order ticket.
+ * In LIVE mode, if the current activeExchange is incompatible with the symbol,
+ * prefers a configured real venue (e.g. binance for AAPL.US TradFi perp) over an
+ * unconfigured broker or paper fallback.
+ */
+export function resolveEffectiveVenueId(params: {
+  compatibleAdapters: ExchangeAdapterInfo[];
+  activeExchange: ExchangeId;
+  defaultVenue: ExchangeId;
+  executionMode: ExecutionMode;
+  executionStatus: ExecutionStatusPayload | null;
+}): ExchangeId {
+  const { compatibleAdapters, activeExchange, defaultVenue, executionMode, executionStatus } = params;
+  const isCompatible = (id: ExchangeId) => compatibleAdapters.some((a) => a.id === id);
+  const isConfiguredLive = (id: ExchangeId) =>
+    id !== 'paper' && Boolean(executionStatus?.venues[id]?.configured);
+
+  if (isCompatible(activeExchange)) {
+    return activeExchange;
+  }
+
+  if (executionMode === 'LIVE') {
+    if (isCompatible(defaultVenue) && isConfiguredLive(defaultVenue)) {
+      return defaultVenue;
+    }
+    const configuredCompatible = compatibleAdapters.find((a) => isConfiguredLive(a.id));
+    if (configuredCompatible) {
+      return configuredCompatible.id;
+    }
+  }
+
+  if (isCompatible(defaultVenue)) {
+    return defaultVenue;
+  }
+  return compatibleAdapters[0]?.id ?? 'paper';
+}
+
+/**
  * Resolves any canonical symbol (e.g. AAPL/USDT:PERP, AAPLB/USDT, AAPL.US, BTC/USDT)
  * to its Binance USDT-M Futures native contract symbol (e.g. AAPLUSDT, BTCUSDT).
  */
@@ -364,7 +432,9 @@ export function normalizeVenueOrder(params: {
   } else if ((venueId === 'ibkr' || venueId === 'alpaca') && symbol.endsWith('.US')) {
     lotSize = 1;
   } else if (venueId === 'binance' && marketType === 'FUTURES') {
-    if (nativeSymbol === 'BTCUSDT' || nativeSymbol === 'ETHUSDT') {
+    if (isBinanceTradFiUsSymbol(symbol)) {
+      lotSize = 0.01;
+    } else if (nativeSymbol === 'BTCUSDT' || nativeSymbol === 'ETHUSDT') {
       lotSize = Math.max(lotSize, 0.001);
     } else if (nativeSymbol === 'SOLUSDT' || nativeSymbol === 'BNBUSDT') {
       lotSize = Math.max(lotSize, 0.01);

@@ -202,3 +202,73 @@ export function LiveTickValue({
     </motion.span>
   );
 }
+
+/** Smooth spring for sidebar & card disclosures */
+export const SPRING_PANEL = {
+  type: 'spring' as const,
+  stiffness: 380,
+  damping: 33,
+  mass: 0.85,
+};
+
+export function SlidingTabUnderline({
+  layoutId,
+  className,
+}: {
+  layoutId: string;
+  className?: string;
+}) {
+  return (
+    <motion.span
+      layoutId={layoutId}
+      transition={SPRING_SNAPPY}
+      className={cn(
+        'pointer-events-none absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-[var(--qd-accent)]',
+        className
+      )}
+    />
+  );
+}
+
+export function SlidingTabPill({
+  layoutId,
+  className,
+}: {
+  layoutId: string;
+  className?: string;
+}) {
+  return (
+    <motion.span
+      layoutId={layoutId}
+      transition={SPRING_SNAPPY}
+      className={cn(
+        'pointer-events-none absolute inset-0 rounded-lg bg-[var(--qd-surface-elevated)] border border-[var(--qd-border-strong)] shadow-xs',
+        className
+      )}
+    />
+  );
+}
+
+export function AnimatedPopoverSurface({
+  children,
+  className,
+  testId,
+}: {
+  children: ReactNode;
+  className?: string;
+  testId?: string;
+}) {
+  return (
+    <motion.div
+      data-testid={testId}
+      initial={{ opacity: 0, y: -6, scale: 0.96 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: -4, scale: 0.97 }}
+      transition={{ duration: 0.19, ease: EASE_OUT_EXPO }}
+      className={cn('qd-glass-popover rounded-xl', className)}
+    >
+      {children}
+    </motion.div>
+  );
+}
+

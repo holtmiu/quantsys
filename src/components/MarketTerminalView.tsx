@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   ArrowLeftRight,
   ArrowUpRight,
@@ -12,8 +12,10 @@ import {
   Expand,
   History,
   Loader2,
-  Minimize2,
-  PanelBottom,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Pencil,
   Plus,
   Radar,
@@ -28,13 +30,29 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { TradingViewChart } from './TradingViewChart';
 import { SentimentLayerPanel } from './SentimentLayerPanel';
 import { SymbolQuickSwitcher } from './SymbolQuickSwitcher';
 import { ImmersiveChartOverlay } from './ImmersiveChartOverlay';
 import { ChartAiCopilotPlugin } from './ChartAiCopilotPlugin';
 import { IndicatorSelectorModal } from './IndicatorSelectorModal';
-import { StrategyRadarPanel } from './StrategyRadarPanel';
+import { RightRadarAlertsDock } from './RightRadarAlertsDock';
+import {
+  EASE_OUT_EXPO,
+  LiveTickValue,
+  SPRING_SNAPPY,
+  SPRING_TACTILE,
+  SlidingTabPill,
+  SlidingTabUnderline,
+} from './ui/motion-primitives';
+import {
+  computeTerminalGridCols,
+  loadSidebarLayout,
+  saveSidebarLayout,
+  toggleSidebarSide,
+  type SidebarLayoutState,
+} from '../lib/sidebarLayout';
 import { STRATEGY_MODE_LABELS } from '../quant/backtest';
 import {
   DEFAULT_RADAR_SYMBOLS,
@@ -42,6 +60,15 @@ import {
   isTradableRadarSymbol,
   normalizeBalanceAssetToRadarSymbol,
 } from '../quant/radarEngine';
+import {
+  buildPlanAlertsFromProjection,
+  buildProjectionFromRadarSignal,
+  createPriceAlert,
+  evaluatePriceAlerts,
+  loadPersistedPriceAlerts,
+  rearmPriceAlert,
+  savePersistedPriceAlerts,
+} from '../quant/priceAlerts';
 import {
   ALL_TIMEFRAMES,
   ASSET_CLASS_LABELS,
@@ -79,7 +106,13 @@ import {
 } from '../quant/livePositionFilter';
 import { summarizeChartSentiment } from '../quant/sentiment';
 import { calculateATR } from '../quant/indicators';
-import { normalizeVenueOrder } from '../quant/venues';
+import {
+  getCompatibleVenuesForSymbol,
+  isBinanceTradFiUsSymbol,
+  mapToBinanceFuturesSymbol,
+  normalizeVenueOrder,
+  resolveEffectiveVenueId,
+} from '../quant/venues';
 import type {
   AnchoredSentimentEvent,
   AnchoredTradeFill,
@@ -89,7 +122,9 @@ import type {
   ChartAiModelPreset,
   ChartAiPriceLevel,
   ChartIndicatorId,
+  ChartPriceAlert,
   ChartQuickOrderIntent,
+  ChartRadarPlanProjection,
   ChartSelectedRegion,
   DerivativesSentimentSnapshot,
   ExchangeAdapterInfo,
@@ -111,6 +146,7 @@ import type {
   PositionRecord,
   RadarHoldingInput,
   RadarScanResult,
+  RadarSignalItem,
   RadarThresholds,
   RadarTicketPrefill,
   RiskAuditEvent,
@@ -351,37 +387,86 @@ export function MarketTerminalView({
   const [pinnedPriceLevel, setPinnedPriceLevel] = useState<ChartAiPriceLevel | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [blotterTab, setBlotterTab] = useState<
-    'radar' | 'alerts' | 'sentiment' | 'positions' | 'fills' | 'orders' | 'signals'
+    'positions' | 'fills' | 'orders' | 'sentiment' | 'signals' | 'alerts'
   >('positions');
 
-  // Automated Multi-Symbol Strategy Radar state
+  // Unified Right-Side Workspace Dock ('order' = Order Ticket | 'radar' = Radar & Price Alerts 🔔)
+  const [rightDockTab, setRightDockTab] = useState<'order' | 'radar'>('order');
+  const [sidebarLayout, setSidebarLayout] = useState<SidebarLayoutState>(() => loadSidebarLayout());
+
+  useEffect(() => {
+    saveSidebarLayout(sidebarLayout);
+    // Notify Lightweight Charts & responsive canvases smoothly after CSS grid-template-columns settles
+    const t1 = window.setTimeout(() => window.dispatchEvent(new Event('resize')), 180);
+    const t2 = window.setTimeout(() => window.dispatchEvent(new Event('resize')), 370);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [sidebarLayout]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.metaKey || e.ctrlKey) return;
+      if (e.key === '[') {
+        e.preventDefault();
+        setSidebarLayout((prev) => toggleSidebarSide(prev, 'left'));
+      } else if (e.key === ']') {
+        e.preventDefault();
+        setSidebarLayout((prev) => toggleSidebarSide(prev, 'right'));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleToggleSidebar = useCallback((side: 'left' | 'right') => {
+    setSidebarLayout((prev) => toggleSidebarSide(prev, side));
+  }, []);
+
+  const openRightDockTab = useCallback((tab: 'order' | 'radar') => {
+    setRightDockTab(tab);
+    setSidebarLayout((prev) => (prev.rightCollapsed ? { ...prev, rightCollapsed: false } : prev));
+  }, []);
+
+  // Automated Multi-Symbol Strategy Radar + Interactive Price Alerts state
   const [radarAutoEnabled, setRadarAutoEnabled] = useState<boolean>(true);
   const [radarSyncChartTf, setRadarSyncChartTf] = useState<boolean>(true);
   const [radarTimeframe, setRadarTimeframe] = useState<Timeframe>('1h');
-  const [radarIntervalSec, setRadarIntervalSec] = useState<number>(30);
-  const [radarThresholds, setRadarThresholds] = useState<RadarThresholds>(DEFAULT_RADAR_THRESHOLDS);
+  const [radarIntervalSec] = useState<number>(30);
+  const [radarThresholds] = useState<RadarThresholds>(DEFAULT_RADAR_THRESHOLDS);
   const [radarSoundEnabled, setRadarSoundEnabled] = useState<boolean>(false);
   const [radarMonitoredSymbols, setRadarMonitoredSymbols] = useState<SymbolId[]>(() =>
     loadRadarSymbols()
   );
   const [radarResult, setRadarResult] = useState<RadarScanResult | null>(null);
   const [radarScanning, setRadarScanning] = useState<boolean>(false);
-  const [radarFloatingOpen, setRadarFloatingOpen] = useState<boolean>(false);
-  const [radarFloatingMinimized, setRadarFloatingMinimized] = useState<boolean>(false);
-  const [dismissedRadarBannerId, setDismissedRadarBannerId] = useState<string | null>(null);
+  const [projectedPlan, setProjectedPlan] = useState<ChartRadarPlanProjection | null>(null);
+  const [priceAlerts, setPriceAlerts] = useState<ChartPriceAlert[]>(() =>
+    loadPersistedPriceAlerts()
+  );
+  const prevPricesRef = useRef<Record<string, number>>({});
+  const [liveAlertToast, setLiveAlertToast] = useState<{
+    id: string;
+    kind: 'PRICE_ALERT' | 'RADAR_RISK';
+    symbol: SymbolId;
+    title: string;
+    detail: string;
+    targetPrice?: number;
+    side?: OrderSide;
+  } | null>(null);
   const [radarPrefill, setRadarPrefill] = useState<RadarTicketPrefill | null>(null);
   const lastTopAlertIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!radarFloatingOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setRadarFloatingOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [radarFloatingOpen]);
+    savePersistedPriceAlerts(priceAlerts);
+  }, [priceAlerts]);
+
+  useEffect(() => {
+    if (!liveAlertToast) return;
+    const timer = window.setTimeout(() => setLiveAlertToast(null), 7000);
+    return () => window.clearTimeout(timer);
+  }, [liveAlertToast]);
 
   useEffect(() => {
     if (!radarSyncChartTf) return;
@@ -482,16 +567,49 @@ export function MarketTerminalView({
     orderType === 'LIMIT' && Number(limitPriceInput) > 0 ? Number(limitPriceInput) : currentPrice;
   const parsedQty = Number(quantityInput);
 
-  // Pick venue: use activeExchange if compatible with symbol's assetClass, otherwise show activeExchange (or paper)
+  // Pick venue: include Binance for .US tickers (Binance TradFi USDT-M Perpetuals like AAPLUSDT)
   const compatibleAdapters = useMemo(() => {
-    return adapters.filter(
-      (a) => a.id === 'paper' || a.supportedAssetClasses.includes(meta.assetClass)
-    );
-  }, [adapters, meta.assetClass]);
+    return getCompatibleVenuesForSymbol(adapters, activeSymbol, meta.assetClass);
+  }, [adapters, activeSymbol, meta.assetClass]);
 
-  const effectiveVenueId: ExchangeId = compatibleAdapters.some((a) => a.id === activeExchange)
-    ? activeExchange
-    : meta.defaultVenue;
+  const firstConfiguredCompatibleVenue = useMemo<ExchangeId | null>(() => {
+    if (!executionStatus) return null;
+    if (
+      activeExchange !== 'paper' &&
+      compatibleAdapters.some((a) => a.id === activeExchange) &&
+      executionStatus.venues[activeExchange]?.configured
+    ) {
+      return activeExchange;
+    }
+    const found = compatibleAdapters.find(
+      (a) => a.id !== 'paper' && executionStatus.venues[a.id]?.configured
+    );
+    return found ? found.id : null;
+  }, [compatibleAdapters, executionStatus, activeExchange]);
+
+  const effectiveVenueId: ExchangeId = useMemo(
+    () =>
+      resolveEffectiveVenueId({
+        compatibleAdapters,
+        activeExchange,
+        defaultVenue: meta.defaultVenue,
+        executionMode,
+        executionStatus,
+      }),
+    [compatibleAdapters, activeExchange, meta.defaultVenue, executionMode, executionStatus]
+  );
+
+  // When trading a .US ticker via Binance in LIVE mode, automatically switch to FUTURES (TradFi USDT-M perp)
+  useEffect(() => {
+    if (
+      executionMode === 'LIVE' &&
+      effectiveVenueId === 'binance' &&
+      isBinanceTradFiUsSymbol(activeSymbol) &&
+      orderMarketType !== 'FUTURES'
+    ) {
+      setOrderMarketType('FUTURES');
+    }
+  }, [executionMode, effectiveVenueId, activeSymbol, orderMarketType]);
 
   const supportsFuturesTicket =
     isPerpetualSymbol(activeSymbol) ||
@@ -1115,11 +1233,19 @@ export function MarketTerminalView({
       if (data.ok && data.scanResult) {
         setRadarResult(data.scanResult);
         const topUrgent = data.scanResult.signals.find(
-          (s) => s.severity === 'CRITICAL' || s.severity === 'HIGH'
+          (s) => s.severity === 'CRITICAL' && s.kind === 'REDUCE_RISK'
         );
         if (topUrgent && topUrgent.id !== lastTopAlertIdRef.current) {
           lastTopAlertIdRef.current = topUrgent.id;
-          setDismissedRadarBannerId(null);
+          setLiveAlertToast({
+            id: `radar-${topUrgent.id}-${Date.now()}`,
+            kind: 'RADAR_RISK',
+            symbol: topUrgent.symbol,
+            title: `持仓风控预警 · ${topUrgent.symbol}`,
+            detail: topUrgent.headline,
+            targetPrice: topUrgent.currentPrice,
+            side: 'SELL',
+          });
           if (radarSoundEnabled) {
             playRadarChime();
           }
@@ -1264,6 +1390,7 @@ export function MarketTerminalView({
           ? `${plan.autoRoutedNote} · ${prefill.reason}`
           : prefill.reason,
       });
+      setRightDockTab('order');
       setFeedback(null);
     },
     [
@@ -1282,14 +1409,165 @@ export function MarketTerminalView({
     ]
   );
 
-  const handlePinLevelFromRadar = useCallback(
-    (symbol: SymbolId, level: ChartAiPriceLevel) => {
-      if (symbol !== activeSymbol) {
-        handleSelectSymbolWithDefaultQty(symbol);
+  // Real-time crossing evaluation for user Price Alerts (🔔)
+  useEffect(() => {
+    const liveMap: Record<string, number> = {};
+    for (const [sym, t] of Object.entries(tickers)) {
+      if (t && Number.isFinite(t.price) && t.price > 0) {
+        liveMap[sym] = t.price;
       }
-      setPinnedPriceLevel(level);
+    }
+    if (Number.isFinite(currentPrice) && currentPrice > 0) {
+      liveMap[activeSymbol] = currentPrice;
+    }
+
+    setPriceAlerts((prev) => {
+      const { nextAlerts, newlyTriggered } = evaluatePriceAlerts(
+        prev,
+        liveMap,
+        prevPricesRef.current
+      );
+      if (newlyTriggered.length > 0) {
+        const hit = newlyTriggered[0];
+        const hitMeta = getSymbolMeta(hit.symbol);
+        setLiveAlertToast({
+          id: `pa-hit-${hit.id}-${Date.now()}`,
+          kind: 'PRICE_ALERT',
+          symbol: hit.symbol,
+          title: `触价提醒命中 · ${hit.symbol}`,
+          detail: `${hit.condition === 'ABOVE' ? '已上穿' : '已下穿'} ${hit.targetPrice.toLocaleString(
+            'en-US',
+            {
+              minimumFractionDigits: hitMeta.precision,
+              maximumFractionDigits: hitMeta.precision,
+            }
+          )}${hit.label ? ` (${hit.label})` : ''}`,
+          targetPrice: hit.targetPrice,
+          side: hit.condition === 'BELOW' ? 'BUY' : 'SELL',
+        });
+        if (radarSoundEnabled) {
+          playRadarChime();
+        }
+      }
+      return nextAlerts;
+    });
+
+    prevPricesRef.current = liveMap;
+  }, [tickers, activeSymbol, currentPrice, radarSoundEnabled]);
+
+  const handleAddPriceAlert = useCallback(
+    (input: {
+      symbol: SymbolId;
+      targetPrice: number;
+      condition?: 'ABOVE' | 'BELOW';
+      label?: string;
+      source?: 'MANUAL' | 'CHART_CTX' | 'RADAR_PLAN';
+    }) => {
+      const symLivePx =
+        input.symbol === activeSymbol
+          ? currentPrice
+          : (tickers[input.symbol]?.price ?? currentPrice);
+      const next = createPriceAlert({
+        symbol: input.symbol,
+        targetPrice: input.targetPrice,
+        currentPrice: symLivePx,
+        condition: input.condition,
+        label: input.label,
+        source: input.source,
+      });
+      setPriceAlerts((prev) => [next, ...prev].slice(0, 60));
+      if (input.source === 'CHART_CTX') {
+        setRightDockTab('radar');
+      }
     },
-    [activeSymbol, handleSelectSymbolWithDefaultQty]
+    [activeSymbol, currentPrice, tickers]
+  );
+
+  const handleCreatePlanAlerts = useCallback(
+    (plan: ChartRadarPlanProjection): number => {
+      const symLivePx =
+        plan.symbol === activeSymbol
+          ? currentPrice
+          : (tickers[plan.symbol]?.price ?? plan.entryPrice);
+      let addedCount = 0;
+      setPriceAlerts((prev) => {
+        const batch = buildPlanAlertsFromProjection(plan, symLivePx, prev);
+        addedCount = batch.length;
+        if (batch.length === 0) return prev;
+        return [...batch, ...prev].slice(0, 60);
+      });
+      return addedCount;
+    },
+    [activeSymbol, currentPrice, tickers]
+  );
+
+  const handleDeletePriceAlert = useCallback((alertId: string) => {
+    setPriceAlerts((prev) => prev.filter((a) => a.id !== alertId));
+  }, []);
+
+  const handleRearmPriceAlert = useCallback(
+    (alertId: string) => {
+      setPriceAlerts((prev) =>
+        prev.map((a) => {
+          if (a.id !== alertId) return a;
+          const livePx =
+            a.symbol === activeSymbol ? currentPrice : (tickers[a.symbol]?.price ?? a.createdPrice);
+          return rearmPriceAlert(a, livePx);
+        })
+      );
+    },
+    [activeSymbol, currentPrice, tickers]
+  );
+
+  const handleAlertToOrder = useCallback(
+    (alert: ChartPriceAlert) => {
+      handleApplyRadarPrefill({
+        id: `alert-ord-${alert.id}-${Date.now()}`,
+        symbol: alert.symbol,
+        side: alert.condition === 'BELOW' ? 'BUY' : 'SELL',
+        orderType: 'LIMIT',
+        limitPrice: alert.targetPrice,
+        badge: alert.label ? `提醒转挂单 · ${alert.label}` : '触价提醒转挂单',
+        reason: `${alert.condition === 'ABOVE' ? '上穿' : '下穿'} ${alert.targetPrice} 提醒位带入限价委托`,
+      });
+    },
+    [handleApplyRadarPrefill]
+  );
+
+  const handleProjectPlan = useCallback(
+    (plan: ChartRadarPlanProjection | null) => {
+      setProjectedPlan(plan);
+      if (plan && !activeIndicators.includes('radar_plan')) {
+        onToggleIndicator('radar_plan');
+      }
+    },
+    [activeIndicators, onToggleIndicator]
+  );
+
+  const handleSelectFeedSignal = useCallback(
+    (signal: RadarSignalItem) => {
+      if (signal.symbol !== activeSymbol) {
+        handleSelectSymbolWithDefaultQty(signal.symbol);
+      }
+      if (signal.timeframe !== activeTimeframe) {
+        onSelectTimeframe(signal.timeframe);
+      }
+      const nextProj = buildProjectionFromRadarSignal(signal);
+      if (nextProj) {
+        setProjectedPlan(nextProj);
+        if (!activeIndicators.includes('radar_plan')) {
+          onToggleIndicator('radar_plan');
+        }
+      }
+    },
+    [
+      activeIndicators,
+      activeSymbol,
+      activeTimeframe,
+      handleSelectSymbolWithDefaultQty,
+      onSelectTimeframe,
+      onToggleIndicator,
+    ]
   );
 
   const handleAskAiAboutRadarSignal = useCallback(
@@ -1306,14 +1584,10 @@ export function MarketTerminalView({
     [activeSymbol, handleSelectSymbolWithDefaultQty]
   );
 
-  const topUrgentRadarAlert = useMemo(() => {
-    if (!radarResult) return null;
-    const urgent = radarResult.signals.find(
-      (s) => s.severity === 'CRITICAL' || s.severity === 'HIGH'
-    );
-    if (!urgent || urgent.id === dismissedRadarBannerId) return null;
-    return urgent;
-  }, [radarResult, dismissedRadarBannerId]);
+  const activeAlertsCount = useMemo(
+    () => priceAlerts.filter((a) => a.status === 'ACTIVE').length,
+    [priceAlerts]
+  );
 
   const handleCycleSymbol = useCallback(
     (dir: 'prev' | 'next') => {
@@ -1413,10 +1687,16 @@ export function MarketTerminalView({
         ? futuresAction === 'OPEN_LONG' || futuresAction === 'OPEN_SHORT'
         : side === 'BUY';
 
-    const effectiveLot =
-      effectiveMarketType === 'FUTURES' && meta.assetClass === 'CRYPTO'
+    const isBinanceTradFiFutures =
+      effectiveVenueId === 'binance' &&
+      effectiveMarketType === 'FUTURES' &&
+      isBinanceTradFiUsSymbol(activeSymbol);
+    const effectiveLot = isBinanceTradFiFutures
+      ? 0.01
+      : effectiveMarketType === 'FUTURES' && meta.assetClass === 'CRYPTO'
         ? Math.max(meta.lotSize, activeSymbol.startsWith('BTC') || activeSymbol.startsWith('ETH') ? 0.001 : meta.lotSize)
         : meta.lotSize;
+    const effectiveQtyPrecision = isBinanceTradFiFutures ? 2 : meta.qtyPrecision;
 
     if (isOpeningOrder) {
       const lev = effectiveMarketType === 'FUTURES' ? futuresLeverage : 1;
@@ -1428,10 +1708,10 @@ export function MarketTerminalView({
       );
       const rawQty =
         effectivePrice > 0 ? targetNotional / (effectivePrice * meta.contractMultiplier) : 0;
-      const qty = roundQtyDown(rawQty, effectiveLot, meta.qtyPrecision);
+      const qty = roundQtyDown(rawQty, effectiveLot, effectiveQtyPrecision);
       setQuantityInput(String(qty > 0 ? qty : 0));
     } else {
-      const qty = roundQtyDown(activeWalletHoldingQty * pct, effectiveLot, meta.qtyPrecision);
+      const qty = roundQtyDown(activeWalletHoldingQty * pct, effectiveLot, effectiveQtyPrecision);
       setQuantityInput(String(qty > 0 ? qty : 0));
     }
     setFeedback(null);
@@ -1925,436 +2205,551 @@ export function MarketTerminalView({
   }, [liveAccountSnapshot, liveHoldingsPartition, manualCostOverrides]);
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-[256px_minmax(0,1fr)_324px] flex-1 bg-[var(--qd-bg)]">
-      {/* Left Multi-Asset Watchlist Rail */}
-      <aside className="border-b xl:border-b-0 xl:border-r border-[var(--qd-border)] bg-[var(--qd-surface-alt)] flex flex-col">
-        <div className="px-4 pt-3.5 pb-2.5 border-b border-[var(--qd-border)] space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-[var(--qd-text)] tracking-wide">
-              全市场自选盯盘
-            </h2>
-            <span className="text-[11px] text-neutral-500 font-mono">
-              {dataSource === 'live-multi'
-                ? '全市场实盘行情'
-                : dataSource === 'live-binance'
-                  ? 'Binance 实盘'
-                  : dataSource === 'live-yahoo'
-                    ? '股票实盘 · Yahoo'
-                    : '统一仿真行情'}
-            </span>
-          </div>
-
-          {/* Inline Watchlist + Global API Search Bar */}
-          <div className="relative">
-            {searchingWatchlistRemote ? (
-              <Loader2 className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-sky-400 animate-spin" />
-            ) : (
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-neutral-500" />
-            )}
-            <input
-              type="text"
-              value={watchlistQuery}
-              onChange={(e) => setWatchlistQuery(e.target.value)}
-              placeholder="搜苹果 / 谷歌 / TSLA / BTC / 代码..."
-              aria-label="筛选或全网搜索标的"
-              className="w-full pl-8 pr-7 py-1.5 rounded bg-[#090A0D] border border-[#1E222C] text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-blue-500"
-            />
-            {watchlistQuery && (
-              <button
-                type="button"
-                onClick={() => {
-                  setWatchlistQuery('');
-                  setWatchlistRemoteHits([]);
-                }}
-                aria-label="清空自选搜索"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-neutral-200"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            )}
-          </div>
-
-          {/* Asset Class Filter Tabs */}
-          <div
-            className="grid grid-cols-5 gap-0.5 p-0.5 rounded bg-[#090A0D] border border-[#1E222C]"
-            role="group"
-            aria-label="资产类别筛选"
+    <div
+      data-testid="terminal-workbench-grid"
+      data-left-collapsed={sidebarLayout.leftCollapsed ? 'true' : 'false'}
+      data-right-collapsed={sidebarLayout.rightCollapsed ? 'true' : 'false'}
+      style={{ '--qd-grid-cols': computeTerminalGridCols(sidebarLayout) } as CSSProperties}
+      className="qd-workbench-grid flex-1 min-h-0 xl:p-2.5 xl:gap-2.5"
+    >
+      {/* Left Multi-Asset Watchlist Rail (Collapsible with Sleek Icon Rail) */}
+      <aside className="qd-panel xl:rounded-2xl overflow-hidden flex flex-col min-w-0 min-h-0 border-x-0 border-t-0 xl:border">
+        {sidebarLayout.leftCollapsed ? (
+          <motion.div
+            key="left-rail-collapsed"
+            data-testid="left-sidebar-rail"
+            initial={{ opacity: 0, x: -6 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+            className="flex xl:flex-col items-center justify-between gap-2 px-2 py-2 xl:py-3 h-full bg-[var(--qd-surface-alt)]"
           >
-            {(
-              [
-                ['ALL', '全部'],
-                ['FAVORITES', '自选'],
-                ['CRYPTO', '加密'],
-                ['US_HK_EQUITY', '美港'],
-                ['CN_ASHARE_FUTURES', 'A/期'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
+            <div className="flex xl:flex-col items-center gap-1.5">
+              <motion.button
                 type="button"
-                onClick={() => setAssetFilter(key)}
-                className={`py-1 text-[11px] rounded transition-colors whitespace-nowrap ${
-                  assetFilter === key
-                    ? 'bg-[#212633] text-white font-medium'
-                    : 'text-neutral-500 hover:text-neutral-200'
+                data-testid="expand-left-sidebar-btn"
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.94 }}
+                transition={SPRING_TACTILE}
+                onClick={() => handleToggleSidebar('left')}
+                aria-label="展开左侧自选栏"
+                title="展开左侧自选栏 (Alt+[)"
+                className="qd-rail-btn h-8 w-8 cursor-pointer"
+              >
+                <PanelLeftOpen className="h-4 w-4 text-[var(--qd-accent-text)]" />
+              </motion.button>
+              <motion.button
+                type="button"
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.94 }}
+                transition={SPRING_TACTILE}
+                onClick={() => setQuickSwitcherOpen(true)}
+                aria-label="快速搜索标的"
+                title="搜索切换标的 (⌘K)"
+                className="qd-rail-btn h-8 w-8 cursor-pointer"
+              >
+                <Search className="h-3.5 w-3.5" />
+              </motion.button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => handleToggleSidebar('left')}
+              title={`当前标的：${activeSymbol} · 点击展开自选列表`}
+              className="hidden xl:flex flex-col items-center gap-2 py-2 px-1 rounded-lg hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
+            >
+              <span className="text-[10px] font-mono font-semibold text-[var(--qd-text)] [writing-mode:vertical-rl] tracking-wider">
+                {activeSymbol.replace('/USDT', '')}
+              </span>
+              <span
+                className={`text-[10px] font-mono tabular-nums ${
+                  (activeTicker?.change24hPct ?? 0) >= 0 ? 'text-[var(--qd-up)]' : 'text-[var(--qd-down)]'
                 }`}
               >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
+                {(activeTicker?.change24hPct ?? 0) >= 0 ? '+' : ''}
+                {(activeTicker?.change24hPct ?? 0).toFixed(1)}%
+              </span>
+            </button>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-1 divide-y divide-[#171A22] overflow-y-auto">
-          {filteredSymbols.length === 0 && watchlistRemoteHits.length === 0 ? (
-            <div className="col-span-full py-8 px-4 text-center text-xs text-neutral-500">
-              {searchingWatchlistRemote ? `正在全网检索「${watchlistQuery}」...` : '未匹配到标的'}
-            </div>
-          ) : (
-            <>
-              {filteredSymbols.map((sym) => {
-                const t = tickers[sym.symbol];
-                const isSelected = sym.symbol === activeSymbol;
-                const isFav = favorites.includes(sym.symbol);
-                const pos = positions.find((p) => p.symbol === sym.symbol);
-                const change = t?.change24hPct ?? 0;
-                const venueShort = sym.defaultVenue.toUpperCase();
-
-                return (
-                  <div
-                    key={sym.symbol}
-                    className={`flex items-center justify-between gap-1 pr-2 transition-colors ${
-                      isSelected
-                        ? 'bg-[#171B24] text-white'
-                        : 'hover:bg-[#12151C] text-neutral-300'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSelectSymbolWithDefaultQty(sym.symbol)}
-                      className="flex-1 text-left pl-3.5 pr-1.5 py-2.5 flex items-center justify-between gap-2 min-w-0"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[13px] font-semibold font-mono truncate">
-                            {sym.symbol}
-                          </span>
-                          {pos && (
-                            <span className="text-[10px] text-sky-400 font-medium">持仓</span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-neutral-500 truncate mt-0.5">
-                          {sym.name} · {venueShort}
-                        </div>
-                      </div>
-                      <div className="text-right font-mono tabular-nums shrink-0">
-                        <div className="text-[13px] font-medium text-neutral-100">
-                          {fmtPrice(t?.price ?? sym.basePrice, sym.precision)}
-                        </div>
-                        <div
-                          className={`text-[11px] ${change >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}`}
-                        >
-                          {change >= 0 ? '+' : ''}
-                          {change.toFixed(2)}%
-                        </div>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleFavorite(sym.symbol)}
-                      aria-label={isFav ? `取消自选 ${sym.symbol}` : `加入自选 ${sym.symbol}`}
-                      className={`p-1 rounded transition-colors shrink-0 ${
-                        isFav
-                          ? 'text-amber-400 hover:bg-amber-500/10'
-                          : 'text-neutral-700 hover:text-neutral-300'
-                      }`}
-                    >
-                      <Star className={`h-3 w-3 ${isFav ? 'fill-amber-400' : ''}`} />
-                    </button>
-                  </div>
-                );
-              })}
-
-              {watchlistRemoteHits.length > 0 && (
-                <div className="col-span-full bg-[#0A0D14]">
-                  <div className="px-3.5 py-1.5 text-[10px] font-medium text-sky-400 border-b border-[#171A22]">
-                    全网实时检索 · 点击加入盯盘
-                  </div>
-                  <div className="divide-y divide-[#171A22]">
-                    {watchlistRemoteHits.map((hit) => {
-                      const isPerpHit = hit.marketType === 'FUTURES' || isPerpetualSymbol(hit.symbol);
-                      return (
-                        <button
-                          key={`wl-remote-${hit.symbol}`}
-                          type="button"
-                          onClick={() => handlePickRemoteHit(hit)}
-                          data-testid={`wl-remote-hit-${hit.symbol}`}
-                          className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-[#141925] transition-colors"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1">
-                              <span className="text-[11px] font-mono font-semibold text-white truncate">
-                                {hit.symbol}
-                              </span>
-                              {isPerpHit && (
-                                <span className="px-1 py-0.2 rounded bg-amber-500/20 text-amber-300 text-[9px] font-semibold shrink-0">
-                                  可做空
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] text-neutral-400 truncate mt-0.5">
-                              {hit.name} · {hit.exchangeLabel}
-                            </div>
-                          </div>
-                          <div className="text-right shrink-0 flex flex-col items-end gap-0.5">
-                            {hit.livePrice !== undefined && hit.livePrice > 0 && (
-                              <span className="text-[11px] font-mono tabular-nums text-neutral-200">
-                                {hit.livePrice.toLocaleString('en-US', {
-                                  minimumFractionDigits: hit.precision,
-                                  maximumFractionDigits: hit.precision,
-                                })}
-                              </span>
-                            )}
-                            <span
-                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] ${
-                                isPerpHit
-                                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-                                  : 'border-sky-500/40 bg-sky-500/10 text-sky-300'
-                              }`}
-                            >
-                              <Plus className="h-2.5 w-2.5" />
-                              <span>{isPerpHit ? '合约盯盘' : '盯盘'}</span>
-                            </span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+            <div className="flex xl:flex-col items-center gap-1.5">
+              {onOpenAccount && (
+                <motion.button
+                  type="button"
+                  whileHover={{ scale: 1.05 }}
+                  whileTap={{ scale: 0.94 }}
+                  transition={SPRING_TACTILE}
+                  onClick={() => onOpenAccount('MAIN_UMFUTURE')}
+                  aria-label="打开账户资产与划转"
+                  title="账户资产与划转"
+                  className="qd-rail-btn h-8 w-8 cursor-pointer"
+                >
+                  <Wallet className="h-3.5 w-3.5 text-[var(--qd-accent-text)]" />
+                </motion.button>
               )}
-            </>
-          )}
-        </div>
-
-        {/* Account Summary Footer */}
-        <div className="mt-auto border-t border-[#1D2029] px-4 py-3.5 bg-[#0A0C10] space-y-2">
-          {showLiveAccount ? (
-            <>
+            </div>
+          </motion.div>
+        ) : (
+          <motion.div
+            key="left-rail-expanded"
+            initial={{ opacity: 0, x: -8 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
+            className="flex flex-col flex-1 min-h-0"
+          >
+            <div className="px-3.5 pt-3 pb-2.5 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#0ECB81] shrink-0" />
-                  <span className="text-[11px] font-semibold text-emerald-400 truncate">
-                    {liveAccountSnapshot.venueId.toUpperCase()} 实盘账户
-                  </span>
-                  <span className="text-[10px] font-mono text-neutral-500 shrink-0">
-                    {liveAccountSnapshot.environment === 'MAINNET' ? '主网' : '测试网'}
+                <div className="min-w-0">
+                  <h2 className="text-xs font-semibold text-[var(--qd-text)] tracking-tight truncate">
+                    全市场自选盯盘
+                  </h2>
+                  <span className="text-[10.5px] text-[var(--qd-text-muted)] font-mono block mt-0.5 truncate">
+                    {dataSource === 'live-multi'
+                      ? '全市场实盘行情'
+                      : dataSource === 'live-binance'
+                        ? 'Binance 实盘'
+                        : dataSource === 'live-yahoo'
+                          ? '股票实盘 · Yahoo'
+                          : '统一仿真行情'}
                   </span>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onSyncLiveAccount(liveAccountSnapshot.venueId)}
-                    disabled={syncingLiveAccount}
-                    aria-label="刷新实盘账户余额"
-                    title="刷新实盘账户余额"
-                    className="p-1 rounded text-neutral-400 hover:text-white hover:bg-[#171B24] transition-colors disabled:opacity-50"
-                  >
-                    <RefreshCw
-                      className={`h-3 w-3 ${syncingLiveAccount ? 'animate-spin text-sky-400' : ''}`}
-                    />
-                  </button>
+                <motion.button
+                  type="button"
+                  data-testid="collapse-left-sidebar-btn"
+                  whileHover={{ scale: 1.05 }}
+                  whileTap={{ scale: 0.93 }}
+                  transition={SPRING_TACTILE}
+                  onClick={() => handleToggleSidebar('left')}
+                  aria-label="收起左侧自选栏"
+                  title="收起左侧自选栏 (Alt+[)"
+                  className="qd-rail-btn h-7 w-7 shrink-0 cursor-pointer"
+                >
+                  <PanelLeftClose className="h-3.5 w-3.5" />
+                </motion.button>
+              </div>
+
+              {/* Inline Watchlist + Global API Search Bar */}
+              <div className="relative">
+                {searchingWatchlistRemote ? (
+                  <Loader2 className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--qd-accent-text)] animate-spin" />
+                ) : (
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--qd-text-muted)]" />
+                )}
+                <input
+                  type="text"
+                  value={watchlistQuery}
+                  onChange={(e) => setWatchlistQuery(e.target.value)}
+                  placeholder="搜苹果 / 谷歌 / TSLA / BTC..."
+                  aria-label="筛选或全网搜索标的"
+                  className="qd-input-surface w-full pl-8 pr-7 py-1.5 rounded-xl text-xs"
+                />
+                {watchlistQuery && (
                   <button
                     type="button"
                     onClick={() => {
-                      userToggledAccountModeRef.current = true;
-                      setAccountViewMode('paper');
+                      setWatchlistQuery('');
+                      setWatchlistRemoteHits([]);
                     }}
-                    aria-label="切换至模拟账户"
-                    className="text-[10px] px-1.5 py-0.5 rounded border border-[#242936] text-neutral-400 hover:text-white hover:border-neutral-500 transition-colors"
+                    aria-label="清空自选搜索"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] cursor-pointer"
                   >
-                    切模拟
+                    <X className="h-3 w-3" />
                   </button>
-                </div>
+                )}
               </div>
-              <div className="flex items-baseline justify-between font-mono tabular-nums">
-                <span className="text-xs text-neutral-500">实盘总权益</span>
-                <span className="text-sm font-semibold text-white">
-                  $
-                  {(liveAccountSnapshot.totalEquityUsd ?? 0).toLocaleString('en-US', {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2,
-                  })}
-                </span>
-              </div>
-              <div className="flex items-baseline justify-between font-mono tabular-nums">
-                <span className="text-xs text-neutral-500">现货可用</span>
-                <span className="text-xs text-neutral-300">
-                  $
-                  {(liveAccountSnapshot.availableCashUsd ?? 0).toLocaleString('en-US', {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2,
-                  })}
-                </span>
-              </div>
-              {liveAccountSnapshot.futuresAvailableUsd !== undefined && (
-                <div className="flex items-baseline justify-between font-mono tabular-nums">
-                  <span className="text-xs text-neutral-500">
-                    {liveAccountSnapshot.futuresAccountMode === 'PORTFOLIO_MARGIN'
-                      ? '统一账户'
-                      : '合约可用'}
-                  </span>
-                  <span className="text-xs text-sky-300">
-                    $
-                    {liveAccountSnapshot.futuresAvailableUsd.toLocaleString('en-US', {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
-                  </span>
-                </div>
-              )}
-              {(liveAccountSnapshot.earnUsd ?? 0) > 0 && (
-                <div className="flex items-baseline justify-between font-mono tabular-nums">
-                  <span className="text-xs text-neutral-500">活期理财</span>
-                  <span className="text-xs text-amber-300">
-                    $
-                    {(liveAccountSnapshot.earnUsd ?? 0).toLocaleString('en-US', {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
-                  </span>
-                </div>
-              )}
-              {livePortfolioCostStats.trackedCount > 0 && (
-                <div className="flex items-baseline justify-between font-mono tabular-nums">
-                  <span className="text-xs text-neutral-500">持仓浮盈亏</span>
-                  <span
-                    className={`text-xs font-medium ${
-                      livePortfolioCostStats.totalUnrealizedUsd >= 0
-                        ? 'text-[#0ECB81]'
-                        : 'text-[#F6465D]'
-                    }`}
-                  >
-                    {livePortfolioCostStats.totalUnrealizedUsd >= 0 ? '+' : ''}$
-                    {livePortfolioCostStats.totalUnrealizedUsd.toFixed(2)}
-                    {livePortfolioCostStats.totalCostUsd > 0
-                      ? ` (${((livePortfolioCostStats.totalUnrealizedUsd / livePortfolioCostStats.totalCostUsd) * 100) >= 0 ? '+' : ''}${((livePortfolioCostStats.totalUnrealizedUsd / livePortfolioCostStats.totalCostUsd) * 100).toFixed(2)}%)`
-                      : ''}
-                  </span>
-                </div>
-              )}
-              <div className="flex items-center justify-between pt-0.5 text-[10px] text-neutral-500 font-mono">
-                <span>交易持仓 {liveHoldingsPartition.totalTradingPositionCount} 项</span>
-                <span>
-                  同步于{' '}
-                  {new Date(liveAccountSnapshot.timestamp * 1000).toLocaleTimeString('zh-CN', {
-                    hour12: false,
-                  })}
-                </span>
-              </div>
-              {onOpenAccount && (
-                <button
-                  type="button"
-                  onClick={() => onOpenAccount('MAIN_UMFUTURE')}
-                  data-testid="sidebar-open-account-btn"
-                  className="w-full mt-1 py-1.5 px-2.5 rounded border border-[#252C3B] bg-[#121620] hover:border-sky-500/50 hover:text-white text-[11px] text-neutral-300 inline-flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <ArrowLeftRight className="h-3 w-3 text-sky-400" />
-                  <span>账户资产与现货/合约划转</span>
-                </button>
-              )}
-            </>
-          ) : (
-            <>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-neutral-400">模拟保证金账户</span>
-                <div className="flex items-center gap-1.5">
-                  {hasLiveAccount ? (
+
+              {/* Asset Class Filter Tabs with Nonlinear Gliding Thumb */}
+              <div
+                className="grid grid-cols-5 gap-0.5 p-0.5 rounded-xl bg-[var(--qd-input-bg)] border border-[var(--qd-border)]"
+                role="group"
+                aria-label="资产类别筛选"
+              >
+                {(
+                  [
+                    ['ALL', '全部'],
+                    ['FAVORITES', '自选'],
+                    ['CRYPTO', '加密'],
+                    ['US_HK_EQUITY', '美港'],
+                    ['CN_ASHARE_FUTURES', 'A/期'],
+                  ] as const
+                ).map(([key, label]) => {
+                  const active = assetFilter === key;
+                  return (
                     <button
+                      key={key}
                       type="button"
-                      onClick={() => {
-                        userToggledAccountModeRef.current = true;
-                        setAccountViewMode('live');
-                      }}
-                      aria-label="切换至实盘账户"
-                      className="text-[10px] px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                      onClick={() => setAssetFilter(key)}
+                      className={`relative py-1 text-[11px] rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                        active
+                          ? 'text-[var(--qd-text)] font-medium'
+                          : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                      }`}
                     >
-                      切实盘
+                      {active && <SlidingTabPill layoutId="watchlist-asset-filter" />}
+                      <span className="relative z-10">{label}</span>
                     </button>
-                  ) : firstConfiguredVenue ? (
-                    <button
-                      type="button"
-                      onClick={() => onSyncLiveAccount(firstConfiguredVenue)}
-                      disabled={syncingLiveAccount}
-                      aria-label="同步实盘账户"
-                      className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 transition-colors disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`h-2.5 w-2.5 ${syncingLiveAccount ? 'animate-spin' : ''}`}
-                      />
-                      <span>{syncingLiveAccount ? '同步中' : '同步实盘'}</span>
-                    </button>
-                  ) : (
-                    <span className="text-[11px] font-mono text-neutral-500">USD 折算</span>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-1 divide-y divide-[var(--qd-border)] overflow-y-auto flex-1 bg-[var(--qd-surface-alt)]">
+              {filteredSymbols.length === 0 && watchlistRemoteHits.length === 0 ? (
+                <div className="col-span-full py-8 px-4 text-center text-xs text-[var(--qd-text-muted)]">
+                  {searchingWatchlistRemote ? `正在全网检索「${watchlistQuery}」...` : '未匹配到标的'}
+                </div>
+              ) : (
+                <>
+                  {filteredSymbols.map((sym) => {
+                    const t = tickers[sym.symbol];
+                    const isSelected = sym.symbol === activeSymbol;
+                    const isFav = favorites.includes(sym.symbol);
+                    const pos = positions.find((p) => p.symbol === sym.symbol);
+                    const change = t?.change24hPct ?? 0;
+                    const venueShort = sym.defaultVenue.toUpperCase();
+
+                    return (
+                      <div
+                        key={sym.symbol}
+                        className={`flex items-center justify-between gap-1 pr-2 transition-colors duration-150 ${
+                          isSelected
+                            ? 'bg-[var(--qd-accent-soft)] text-[var(--qd-text)]'
+                            : 'hover:bg-[var(--qd-surface-hover)]/75 text-[var(--qd-text-secondary)]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleSelectSymbolWithDefaultQty(sym.symbol)}
+                          className="flex-1 text-left pl-3.5 pr-1.5 py-2.5 flex items-center justify-between gap-2 min-w-0 cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[12.5px] font-semibold font-mono text-[var(--qd-text)] truncate">
+                                {sym.symbol}
+                              </span>
+                              {pos && (
+                                <span className="text-[10px] text-[var(--qd-accent-text)] font-medium">
+                                  持仓
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[var(--qd-text-muted)] truncate mt-0.5">
+                              {sym.name} · {venueShort}
+                            </div>
+                          </div>
+                          <div className="text-right font-mono tabular-nums shrink-0">
+                            <div className="text-[12.5px] font-medium text-[var(--qd-text)]">
+                              {fmtPrice(t?.price ?? sym.basePrice, sym.precision)}
+                            </div>
+                            <div
+                              className={`text-[11px] ${
+                                change >= 0 ? 'text-[var(--qd-up)]' : 'text-[var(--qd-down)]'
+                              }`}
+                            >
+                              {change >= 0 ? '+' : ''}
+                              {change.toFixed(2)}%
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleFavorite(sym.symbol)}
+                          aria-label={isFav ? `取消自选 ${sym.symbol}` : `加入自选 ${sym.symbol}`}
+                          className={`p-1 rounded-md transition-colors shrink-0 cursor-pointer ${
+                            isFav
+                              ? 'text-[var(--qd-warn)] hover:bg-[var(--qd-warn-soft)]'
+                              : 'text-[var(--qd-text-muted)]/50 hover:text-[var(--qd-text)]'
+                          }`}
+                        >
+                          <Star className={`h-3 w-3 ${isFav ? 'fill-current' : ''}`} />
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  {watchlistRemoteHits.length > 0 && (
+                    <div className="col-span-full bg-[var(--qd-surface)]">
+                      <div className="px-3.5 py-1.5 text-[10px] font-medium text-[var(--qd-accent-text)] border-b border-[var(--qd-border)]">
+                        全网实时检索 · 点击加入盯盘
+                      </div>
+                      <div className="divide-y divide-[var(--qd-border)]">
+                        {watchlistRemoteHits.map((hit) => {
+                          const isPerpHit = hit.marketType === 'FUTURES' || isPerpetualSymbol(hit.symbol);
+                          return (
+                            <button
+                              key={`wl-remote-${hit.symbol}`}
+                              type="button"
+                              onClick={() => handlePickRemoteHit(hit)}
+                              data-testid={`wl-remote-hit-${hit.symbol}`}
+                              className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-[11.5px] font-mono font-semibold text-[var(--qd-text)] truncate">
+                                    {hit.symbol}
+                                  </span>
+                                  {isPerpHit && (
+                                    <span className="text-[10px] text-[var(--qd-warn)] font-medium shrink-0">
+                                      可做空
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-[var(--qd-text-muted)] truncate mt-0.5">
+                                  {hit.name} · {hit.exchangeLabel}
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0 flex flex-col items-end gap-0.5">
+                                {hit.livePrice !== undefined && hit.livePrice > 0 && (
+                                  <span className="text-[11px] font-mono tabular-nums text-[var(--qd-text)]">
+                                    {hit.livePrice.toLocaleString('en-US', {
+                                      minimumFractionDigits: hit.precision,
+                                      maximumFractionDigits: hit.precision,
+                                    })}
+                                  </span>
+                                )}
+                                <span className="inline-flex items-center gap-0.5 text-[10.5px] text-[var(--qd-accent-text)] font-medium">
+                                  <Plus className="h-2.5 w-2.5" />
+                                  <span>{isPerpHit ? '合约盯盘' : '盯盘'}</span>
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   )}
-                </div>
-              </div>
-              <div className="flex items-baseline justify-between font-mono tabular-nums">
-                <span className="text-xs text-neutral-500">总权益</span>
-                <span className="text-sm font-semibold text-white">
-                  ${totalEquityUsdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}
-                </span>
-              </div>
-              <div className="flex items-baseline justify-between font-mono tabular-nums">
-                <span className="text-xs text-neutral-500">模拟现货</span>
-                <span className="text-xs text-neutral-300">
-                  ${cashUsdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}
-                </span>
-              </div>
-              <div className="flex items-baseline justify-between font-mono tabular-nums">
-                <span className="text-xs text-neutral-500">模拟合约</span>
-                <span className="text-xs text-sky-300">
-                  ${futuresCashUsdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}
-                </span>
-              </div>
-              <div className="flex items-baseline justify-between font-mono tabular-nums">
-                <span className="text-xs text-neutral-500">当日盈亏</span>
-                <span
-                  className={`text-xs font-medium ${dailyPnlPct >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}`}
-                >
-                  {dailyPnlPct >= 0 ? '+' : ''}
-                  {dailyPnlPct.toFixed(2)}%
-                </span>
-              </div>
-              {onOpenAccount && (
-                <button
-                  type="button"
-                  onClick={() => onOpenAccount('MAIN_UMFUTURE')}
-                  data-testid="sidebar-open-account-btn"
-                  className="w-full mt-1 py-1.5 px-2.5 rounded border border-[#252C3B] bg-[#121620] hover:border-sky-500/50 hover:text-white text-[11px] text-neutral-300 inline-flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <Wallet className="h-3 w-3 text-sky-400" />
-                  <span>账户资产与划转</span>
-                </button>
+                </>
               )}
-            </>
-          )}
-        </div>
+            </div>
+
+            {/* Account Summary Footer */}
+            <div className="mt-auto border-t border-[var(--qd-border)] px-3.5 py-3 bg-[var(--qd-surface)] space-y-2">
+              {showLiveAccount ? (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[11px] font-semibold text-[var(--qd-up)] truncate">
+                        {liveAccountSnapshot.venueId.toUpperCase()} 实盘账户
+                      </span>
+                      <span className="text-[10px] font-mono text-[var(--qd-text-muted)] shrink-0">
+                        · {liveAccountSnapshot.environment === 'MAINNET' ? '主网' : '测试网'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onSyncLiveAccount(liveAccountSnapshot.venueId)}
+                        disabled={syncingLiveAccount}
+                        aria-label="刷新实盘账户余额"
+                        title="刷新实盘账户余额"
+                        className="qd-rail-btn h-6 w-6 disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${syncingLiveAccount ? 'animate-spin text-[var(--qd-accent-text)]' : ''}`}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          userToggledAccountModeRef.current = true;
+                          setAccountViewMode('paper');
+                        }}
+                        aria-label="切换至模拟账户"
+                        className="text-[10px] px-1.5 py-0.5 rounded-md border border-[var(--qd-border)] text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] hover:border-[var(--qd-border-strong)] transition-colors cursor-pointer"
+                      >
+                        切模拟
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-baseline justify-between font-mono tabular-nums">
+                    <span className="text-xs text-[var(--qd-text-muted)]">实盘总权益</span>
+                    <span className="text-sm font-semibold text-[var(--qd-text)]">
+                      $
+                      {(liveAccountSnapshot.totalEquityUsd ?? 0).toLocaleString('en-US', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between font-mono tabular-nums">
+                    <span className="text-xs text-[var(--qd-text-muted)]">现货可用</span>
+                    <span className="text-xs text-[var(--qd-text-secondary)]">
+                      $
+                      {(liveAccountSnapshot.availableCashUsd ?? 0).toLocaleString('en-US', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  </div>
+                  {liveAccountSnapshot.futuresAvailableUsd !== undefined && (
+                    <div className="flex items-baseline justify-between font-mono tabular-nums">
+                      <span className="text-xs text-[var(--qd-text-muted)]">
+                        {liveAccountSnapshot.futuresAccountMode === 'PORTFOLIO_MARGIN'
+                          ? '统一账户'
+                          : '合约可用'}
+                      </span>
+                      <span className="text-xs text-[var(--qd-accent-text)]">
+                        $
+                        {liveAccountSnapshot.futuresAvailableUsd.toLocaleString('en-US', {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </span>
+                    </div>
+                  )}
+                  {(liveAccountSnapshot.earnUsd ?? 0) > 0 && (
+                    <div className="flex items-baseline justify-between font-mono tabular-nums">
+                      <span className="text-xs text-[var(--qd-text-muted)]">活期理财</span>
+                      <span className="text-xs text-[var(--qd-warn)]">
+                        $
+                        {(liveAccountSnapshot.earnUsd ?? 0).toLocaleString('en-US', {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </span>
+                    </div>
+                  )}
+                  {livePortfolioCostStats.trackedCount > 0 && (
+                    <div className="flex items-baseline justify-between font-mono tabular-nums">
+                      <span className="text-xs text-[var(--qd-text-muted)]">持仓浮盈亏</span>
+                      <span
+                        className={`text-xs font-medium ${
+                          livePortfolioCostStats.totalUnrealizedUsd >= 0
+                            ? 'text-[var(--qd-up)]'
+                            : 'text-[var(--qd-down)]'
+                        }`}
+                      >
+                        {livePortfolioCostStats.totalUnrealizedUsd >= 0 ? '+' : ''}$
+                        {livePortfolioCostStats.totalUnrealizedUsd.toFixed(2)}
+                        {livePortfolioCostStats.totalCostUsd > 0
+                          ? ` (${((livePortfolioCostStats.totalUnrealizedUsd / livePortfolioCostStats.totalCostUsd) * 100) >= 0 ? '+' : ''}${((livePortfolioCostStats.totalUnrealizedUsd / livePortfolioCostStats.totalCostUsd) * 100).toFixed(2)}%)`
+                          : ''}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between pt-0.5 text-[10px] text-[var(--qd-text-muted)] font-mono">
+                    <span>交易持仓 {liveHoldingsPartition.totalTradingPositionCount} 项</span>
+                    <span>
+                      同步于{' '}
+                      {new Date(liveAccountSnapshot.timestamp * 1000).toLocaleTimeString('zh-CN', {
+                        hour12: false,
+                      })}
+                    </span>
+                  </div>
+                  {onOpenAccount && (
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.98 }}
+                      transition={SPRING_TACTILE}
+                      onClick={() => onOpenAccount('MAIN_UMFUTURE')}
+                      data-testid="sidebar-open-account-btn"
+                      className="qd-card-surface w-full mt-1 py-1.5 px-2.5 rounded-xl text-[11px] text-[var(--qd-text)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <ArrowLeftRight className="h-3 w-3 text-[var(--qd-accent-text)]" />
+                      <span>账户资产与现货/合约划转</span>
+                    </motion.button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[var(--qd-text-secondary)]">
+                      模拟保证金账户
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {hasLiveAccount ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            userToggledAccountModeRef.current = true;
+                            setAccountViewMode('live');
+                          }}
+                          aria-label="切换至实盘账户"
+                          className="text-[10px] px-1.5 py-0.5 rounded-md border border-[var(--qd-up)]/40 bg-[var(--qd-up-soft)] text-[var(--qd-up)] transition-colors cursor-pointer"
+                        >
+                          切实盘
+                        </button>
+                      ) : firstConfiguredVenue ? (
+                        <button
+                          type="button"
+                          onClick={() => onSyncLiveAccount(firstConfiguredVenue)}
+                          disabled={syncingLiveAccount}
+                          aria-label="同步实盘账户"
+                          className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border border-[var(--qd-accent)]/40 bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)] transition-colors disabled:opacity-50 cursor-pointer"
+                        >
+                          <RefreshCw
+                            className={`h-2.5 w-2.5 ${syncingLiveAccount ? 'animate-spin' : ''}`}
+                          />
+                          <span>{syncingLiveAccount ? '同步中' : '同步实盘'}</span>
+                        </button>
+                      ) : (
+                        <span className="text-[11px] font-mono text-[var(--qd-text-muted)]">
+                          USD 折算
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-baseline justify-between font-mono tabular-nums">
+                    <span className="text-xs text-[var(--qd-text-muted)]">总权益</span>
+                    <span className="text-sm font-semibold text-[var(--qd-text)]">
+                      ${totalEquityUsdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between font-mono tabular-nums">
+                    <span className="text-xs text-[var(--qd-text-muted)]">模拟现货</span>
+                    <span className="text-xs text-[var(--qd-text-secondary)]">
+                      ${cashUsdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between font-mono tabular-nums">
+                    <span className="text-xs text-[var(--qd-text-muted)]">模拟合约</span>
+                    <span className="text-xs text-[var(--qd-accent-text)]">
+                      ${futuresCashUsdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between font-mono tabular-nums">
+                    <span className="text-xs text-[var(--qd-text-muted)]">当日盈亏</span>
+                    <span
+                      className={`text-xs font-medium ${
+                        dailyPnlPct >= 0 ? 'text-[var(--qd-up)]' : 'text-[var(--qd-down)]'
+                      }`}
+                    >
+                      {dailyPnlPct >= 0 ? '+' : ''}
+                      {dailyPnlPct.toFixed(2)}%
+                    </span>
+                  </div>
+                  {onOpenAccount && (
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.98 }}
+                      transition={SPRING_TACTILE}
+                      onClick={() => onOpenAccount('MAIN_UMFUTURE')}
+                      data-testid="sidebar-open-account-btn"
+                      className="qd-card-surface w-full mt-1 py-1.5 px-2.5 rounded-xl text-[11px] text-[var(--qd-text)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Wallet className="h-3 w-3 text-[var(--qd-accent-text)]" />
+                      <span>账户资产与划转</span>
+                    </motion.button>
+                  )}
+                </>
+              )}
+            </div>
+          </motion.div>
+        )}
       </aside>
 
       {/* Center Main TradingView Chart + Unified Blotter */}
-      <section className="flex flex-col min-w-0 bg-[var(--qd-bg)]">
+      <section className="qd-panel xl:rounded-2xl overflow-hidden flex flex-col min-w-0 min-h-0 border-x-0 border-t-0 xl:border">
         {/* Instrument Header Bar with Quick Switcher & Immersive Mode Trigger */}
-        <div className="px-5 py-3 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex flex-wrap items-center justify-between gap-4">
+        <div className="px-4 py-3 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
             <div>
               <div className="flex items-center gap-1.5">
-                <div className="inline-flex items-center rounded border border-[var(--qd-border-strong)] bg-[var(--qd-surface-alt)]">
+                <div className="inline-flex items-center rounded-xl border border-[var(--qd-border-strong)] bg-[var(--qd-surface-alt)] overflow-hidden">
                   <button
                     type="button"
                     onClick={() => handleCycleSymbol('prev')}
                     aria-label="切换上一个标的"
                     title="上一个标的 ([)"
-                    className="px-1.5 py-1 text-neutral-400 hover:text-white hover:bg-[#171B24] transition-colors"
+                    className="px-1.5 py-1.5 text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
                   >
                     <ChevronLeft className="h-3.5 w-3.5" />
                   </button>
@@ -2363,25 +2758,31 @@ export function MarketTerminalView({
                     onClick={() => setQuickSwitcherOpen(true)}
                     aria-label="打开标的快速搜索与切换"
                     title="快速搜索切换标的 (⌘K / /)"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 hover:bg-[#171B24] transition-colors border-x border-[#1D212B]"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 hover:bg-[var(--qd-surface-hover)] transition-colors border-x border-[var(--qd-border)] cursor-pointer"
                   >
-                    <Search className="h-3.5 w-3.5 text-sky-400" />
-                    <h1 className="text-base font-bold font-mono text-white">{activeSymbol}</h1>
-                    <span className="text-xs text-neutral-400 hidden sm:inline">{meta.name}</span>
-                    <span className="text-[10px] font-mono text-neutral-500 pl-1">⌘K</span>
+                    <Search className="h-3.5 w-3.5 text-[var(--qd-accent-text)]" />
+                    <h1 className="text-[15px] font-bold font-mono text-[var(--qd-text)] tracking-tight">
+                      {activeSymbol}
+                    </h1>
+                    <span className="text-xs text-[var(--qd-text-secondary)] hidden sm:inline">
+                      {meta.name}
+                    </span>
+                    <span className="text-[10px] font-mono text-[var(--qd-text-muted)] pl-0.5">
+                      ⌘K
+                    </span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleCycleSymbol('next')}
                     aria-label="切换下一个标的"
                     title="下一个标的 (])"
-                    className="px-1.5 py-1 text-neutral-400 hover:text-white hover:bg-[#171B24] transition-colors"
+                    className="px-1.5 py-1.5 text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
                   >
                     <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
               </div>
-              <div className="text-[11px] text-neutral-500 mt-1">
+              <div className="text-[11px] text-[var(--qd-text-muted)] mt-1">
                 {ASSET_CLASS_LABELS[meta.assetClass]} · {meta.settlementRule} · 最小手数{' '}
                 {meta.lotSize} · {meta.tradingHours}
               </div>
@@ -2390,13 +2791,17 @@ export function MarketTerminalView({
             <div className="font-mono tabular-nums pl-1">
               <div
                 className={`text-lg font-semibold leading-tight ${
-                  (activeTicker?.change24hPct ?? 0) >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                  (activeTicker?.change24hPct ?? 0) >= 0
+                    ? 'text-[var(--qd-up)]'
+                    : 'text-[var(--qd-down)]'
                 }`}
               >
-                {fmtPrice(currentPrice)}{' '}
-                <span className="text-xs font-normal text-neutral-400">{meta.currency}</span>
+                <LiveTickValue numericValue={currentPrice}>{fmtPrice(currentPrice)}</LiveTickValue>{' '}
+                <span className="text-xs font-normal text-[var(--qd-text-muted)]">
+                  {meta.currency}
+                </span>
               </div>
-              <div className="text-[11px] text-neutral-500 mt-0.5">
+              <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
                 24H高 {fmtPrice(activeTicker?.high24h ?? currentPrice * 1.02)} · 低{' '}
                 {fmtPrice(activeTicker?.low24h ?? currentPrice * 0.98)}
               </div>
@@ -2405,179 +2810,108 @@ export function MarketTerminalView({
 
           <div className="flex flex-wrap items-center gap-1.5">
             <div
-              className="flex items-center bg-[#0E121B] border border-[#2A2E39] rounded p-0.5"
+              className="flex items-center bg-[var(--qd-input-bg)] border border-[var(--qd-border)] rounded-xl p-0.5"
               role="group"
               aria-label="K线周期切换"
             >
-              {TIMEFRAMES.map((tf) => (
-                <button
-                  key={tf}
-                  type="button"
-                  onClick={() => onSelectTimeframe(tf)}
-                  className={`px-2 py-1 text-xs font-mono rounded transition-colors whitespace-nowrap ${
-                    activeTimeframe === tf
-                      ? 'bg-[#2962FF] text-white font-medium'
-                      : 'text-[#787B86] hover:text-[#D1D4DC]'
-                  }`}
-                >
-                  {tf}
-                </button>
-              ))}
+              {TIMEFRAMES.map((tf) => {
+                const active = activeTimeframe === tf;
+                return (
+                  <button
+                    key={tf}
+                    type="button"
+                    onClick={() => onSelectTimeframe(tf)}
+                    className={`relative px-2 py-1 text-xs font-mono rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                      active
+                        ? 'text-white font-semibold'
+                        : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="chart-timeframe-pill"
+                        transition={SPRING_SNAPPY}
+                        data-solid-cta="true"
+                        className="pointer-events-none absolute inset-0 rounded-lg bg-[var(--qd-accent)] shadow-xs"
+                      />
+                    )}
+                    <span className="relative z-10">{tf}</span>
+                  </button>
+                );
+              })}
             </div>
 
-            <button
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.96 }}
+              transition={SPRING_TACTILE}
               onClick={() => setIndicatorModalOpen(true)}
               aria-label="打开技术指标选择器"
               title="TradingView 技术指标与筹码分布 (VPVR / EMA / BOLL / VWAP / ICT / RSI / MACD)"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-[#2A2E39] bg-[#1E222D] text-[#D1D4DC] hover:bg-[#2A2E39] hover:text-white transition-colors whitespace-nowrap"
+              className="qd-card-surface inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <SlidersHorizontal className="h-3.5 w-3.5 text-[#5B8DEF]" />
+              <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--qd-accent-text)]" />
               <span>指标 ({activeIndicators.length})</span>
-            </button>
-            <button
+            </motion.button>
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.96 }}
+              transition={SPRING_TACTILE}
               onClick={() => setAiPluginOpen((v) => !v)}
               aria-label="打开或收起 AI 图表解盘插件"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 aiPluginOpen
-                  ? 'border-[#2962FF] bg-[#2962FF]/20 text-white font-medium'
-                  : 'border-[#2A2E39] bg-[#1E222D] text-[#D1D4DC] hover:bg-[#2A2E39]'
+                  ? 'border-[var(--qd-accent)] bg-[var(--qd-accent-soft)] text-[var(--qd-text)] font-medium'
+                  : 'qd-card-surface text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)]'
               }`}
             >
-              <Sparkles className="h-3.5 w-3.5 text-[#5B8DEF]" />
+              <Sparkles className="h-3.5 w-3.5 text-[var(--qd-accent-text)]" />
               <span>AI 解盘</span>
-            </button>
-            <button
+            </motion.button>
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.96 }}
+              transition={SPRING_TACTILE}
               data-testid="toolbar-radar-drawer-btn"
               onClick={() => {
-                if (radarFloatingOpen && !radarFloatingMinimized) {
-                  setRadarFloatingOpen(false);
+                if (sidebarLayout.rightCollapsed) {
+                  openRightDockTab('radar');
                 } else {
-                  setRadarFloatingOpen(true);
-                  setRadarFloatingMinimized(false);
+                  setRightDockTab((cur) => (cur === 'radar' ? 'order' : 'radar'));
                 }
               }}
-              aria-label="打开多标的自动盯盘雷达悬浮窗"
-              title="以悬浮弹窗打开盯盘雷达，随时查看机会且不遮挡底部持仓与账户"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border transition-colors whitespace-nowrap ${
-                radarFloatingOpen
-                  ? 'border-[#26A69A] bg-[#26A69A]/15 text-[#26A69A] font-medium'
+              aria-label="切换右侧盯盘雷达与触价提醒工作栏"
+              title="在右侧停靠栏打开盯盘雷达与触价提醒，完全不遮挡 K 线主图"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                rightDockTab === 'radar' && !sidebarLayout.rightCollapsed
+                  ? 'border-[var(--qd-up)]/50 bg-[var(--qd-up-soft)] text-[var(--qd-up)] font-medium'
                   : (radarResult?.signals.some((s) => s.kind === 'REDUCE_RISK') ?? false)
-                    ? 'border-[#EF5350]/50 bg-[#EF5350]/10 text-[#EF5350] hover:bg-[#EF5350]/20'
-                    : 'border-[#2A2E39] bg-[#1E222D] text-[#D1D4DC] hover:bg-[#2A2E39]'
+                    ? 'border-[var(--qd-down)]/50 bg-[var(--qd-down-soft)] text-[var(--qd-down)]'
+                    : 'qd-card-surface text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)]'
               }`}
             >
               <Radar className="h-3.5 w-3.5" />
-              <span>盯盘雷达 ({radarResult?.signals.length ?? 0})</span>
-            </button>
-            <button
+              <span>
+                盯盘 · 🔔 {activeAlertsCount + (radarResult?.signals.length ?? 0)}
+              </span>
+            </motion.button>
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.96 }}
+              transition={SPRING_TACTILE}
               onClick={() => setImmersiveMode(true)}
               aria-label="进入沉浸式 K 线全屏模式"
               title="沉浸式全屏 K 线 (快捷键 F)"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border border-[#2A2E39] bg-[#1E222D] text-[#D1D4DC] hover:bg-[#2A2E39] hover:text-white transition-colors whitespace-nowrap"
+              className="qd-card-surface inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Expand className="h-3.5 w-3.5 text-[#787B86]" />
+              <Expand className="h-3.5 w-3.5 text-[var(--qd-text-muted)]" />
               <span>全屏</span>
-            </button>
+            </motion.button>
           </div>
         </div>
 
-        {/* Non-Intrusive Live Radar Urgent Alert Strip */}
-        {topUrgentRadarAlert && (
-          <div
-            data-testid="live-radar-alert-banner"
-            className={`px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
-              topUrgentRadarAlert.kind === 'REDUCE_RISK'
-                ? 'bg-[#221116] border-rose-500/35 text-rose-100'
-                : 'bg-[#161510] border-amber-500/35 text-amber-100'
-            }`}
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <Radar className="h-3.5 w-3.5 shrink-0 text-rose-400" />
-              <span className="font-semibold shrink-0">
-                {topUrgentRadarAlert.kind === 'REDUCE_RISK' ? '持仓预警' : '盯盘机会'}
-              </span>
-              <span className="truncate">{topUrgentRadarAlert.headline}</span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setRadarFloatingOpen(true);
-                  setRadarFloatingMinimized(false);
-                }}
-                className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[11px] font-medium text-white transition-colors"
-              >
-                查看方案/换仓
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const firstTier = topUrgentRadarAlert.addPlan?.tiers[0];
-                  if (topUrgentRadarAlert.kind === 'REDUCE_RISK') {
-                    handleApplyRadarPrefill({
-                      id: `banner-${topUrgentRadarAlert.id}-${Date.now()}`,
-                      symbol: topUrgentRadarAlert.symbol,
-                      side: 'SELL',
-                      orderType: 'LIMIT',
-                      limitPrice: topUrgentRadarAlert.currentPrice,
-                      quantity: topUrgentRadarAlert.holdingContext?.suggestedTrimQty,
-                      badge: `雷达减仓 ${topUrgentRadarAlert.holdingContext?.suggestedTrimPct ?? 30}%`,
-                      reason: topUrgentRadarAlert.headline,
-                      pinLevel: firstTier
-                        ? {
-                            label: '第1加仓位',
-                            price: firstTier.price,
-                            kind: 'SUPPORT',
-                            reason: firstTier.basis,
-                          }
-                        : undefined,
-                    });
-                  } else if (topUrgentRadarAlert.tradeSetup) {
-                    handleApplyRadarPrefill({
-                      id: `banner-${topUrgentRadarAlert.id}-${Date.now()}`,
-                      symbol: topUrgentRadarAlert.symbol,
-                      timeframe: topUrgentRadarAlert.timeframe,
-                      side: topUrgentRadarAlert.tradeSetup.direction,
-                      orderType: 'LIMIT',
-                      limitPrice: topUrgentRadarAlert.tradeSetup.entryPrice,
-                      badge: topUrgentRadarAlert.actionLabel,
-                      reason: topUrgentRadarAlert.headline,
-                      pinLevel: {
-                        label: '雷达观察位',
-                        price: topUrgentRadarAlert.tradeSetup.entryPrice,
-                        kind:
-                          topUrgentRadarAlert.tradeSetup.direction === 'SELL'
-                            ? 'RESISTANCE'
-                            : 'SUPPORT',
-                        reason: topUrgentRadarAlert.summary,
-                      },
-                    });
-                  } else {
-                    handleSelectSymbolWithDefaultQty(topUrgentRadarAlert.symbol);
-                  }
-                }}
-                className="px-2 py-0.5 rounded bg-[#2563EB] hover:bg-[#3B82F6] text-[11px] font-medium text-white transition-colors"
-              >
-                {topUrgentRadarAlert.actionLabel}
-              </button>
-              <button
-                type="button"
-                onClick={() => setDismissedRadarBannerId(topUrgentRadarAlert.id)}
-                aria-label="关闭本条盯盘预警条"
-                className="p-0.5 text-neutral-400 hover:text-white"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* TradingView Lightweight Charts Canvas + Dockable AI Chart Interpreter */}
-        <div className="border-b border-[#1D2029]">
+        <div className="border-b border-[var(--qd-border)]">
           <TradingViewChart
             candles={candles}
             fastMa={backtestPreview.fastMa}
@@ -2601,6 +2935,20 @@ export function MarketTerminalView({
             showSentimentLayer={showSentimentLayer}
             selectedEventId={selectedEventId}
             aiPinnedLevel={pinnedPriceLevel}
+            radarPlanProjection={
+              projectedPlan && projectedPlan.symbol === activeSymbol ? projectedPlan : null
+            }
+            onClearRadarPlanProjection={() => setProjectedPlan(null)}
+            priceAlerts={priceAlerts}
+            onAddPriceAlert={(price, condition) =>
+              handleAddPriceAlert({
+                symbol: activeSymbol,
+                targetPrice: price,
+                condition,
+                source: 'CHART_CTX',
+              })
+            }
+            onDeletePriceAlert={handleDeletePriceAlert}
             cmeReferencePrice={overlayVerdict.cmeReferencePrice ?? null}
             brushMode={brushMode}
             selectedRegion={selectedRegion}
@@ -2631,7 +2979,12 @@ export function MarketTerminalView({
             }
             hasActivePosition={hasActiveChartPosition}
             activePositionSide={activeChartPositionSide}
-            onChartQuickOrder={handleChartQuickOrder}
+            onChartQuickOrder={(intent) => {
+              if (intent.action === 'PREFILL_LIMIT') {
+                setRightDockTab('order');
+              }
+              handleChartQuickOrder(intent);
+            }}
             precision={meta.precision}
             height={440}
             isImmersive={immersiveMode}
@@ -2640,152 +2993,52 @@ export function MarketTerminalView({
         </div>
 
         {/* Bottom Unified Positions, Orders & Seeking Alpha Sentiment Blotter */}
-        <div className="flex-1 flex flex-col bg-[#0D0F14] min-h-[280px]">
-          <div className="px-5 border-b border-[#1D2029] flex items-center justify-between gap-4 overflow-x-auto">
-            <div className="flex items-center gap-6" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={blotterTab === 'radar'}
-                onClick={() => setBlotterTab('radar')}
-                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
-                  blotterTab === 'radar'
-                    ? 'border-emerald-400 text-white'
-                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
-                }`}
-              >
-                <span>智能盯盘雷达 ({radarResult?.signals.length ?? 0})</span>
-                {radarAutoEnabled && (
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
-                )}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={blotterTab === 'alerts'}
-                onClick={() => setBlotterTab('alerts')}
-                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
-                  blotterTab === 'alerts'
-                    ? 'border-amber-400 text-white'
-                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
-                }`}
-              >
-                策略学习提醒 ({studyAlerts.length})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={blotterTab === 'sentiment'}
-                onClick={() => setBlotterTab('sentiment')}
-                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
-                  blotterTab === 'sentiment'
-                    ? 'border-purple-500 text-white'
-                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
-                }`}
-              >
-                SA 舆情与事件分析 ({sentimentEvents.length})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={blotterTab === 'positions'}
-                onClick={() => setBlotterTab('positions')}
-                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
-                  blotterTab === 'positions'
-                    ? 'border-blue-500 text-white'
-                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
-                }`}
-              >
-                {showLiveAccount
-                  ? `实盘持仓 (${liveHoldingsPartition.totalTradingPositionCount})`
-                  : `跨市场持仓 (${positions.length})`}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={blotterTab === 'fills'}
-                onClick={() => setBlotterTab('fills')}
-                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
-                  blotterTab === 'fills'
-                    ? 'border-amber-400 text-white'
-                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
-                }`}
-              >
-                历史加减仓 ({anchoredPositionFills.length})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={blotterTab === 'orders'}
-                onClick={() => setBlotterTab('orders')}
-                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
-                  blotterTab === 'orders'
-                    ? 'border-blue-500 text-white'
-                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
-                }`}
-              >
-                统一委托明细 ({orders.length})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={blotterTab === 'signals'}
-                onClick={() => setBlotterTab('signals')}
-                className={`py-3 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
-                  blotterTab === 'signals'
-                    ? 'border-blue-500 text-white'
-                    : 'border-transparent text-neutral-400 hover:text-neutral-200'
-                }`}
-              >
-                风控与路由审计 ({riskEvents.length})
-              </button>
+        <div className="flex-1 flex flex-col bg-[var(--qd-surface-alt)] min-h-[280px]">
+          <div className="px-4 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex items-center justify-between gap-4 overflow-x-auto no-scrollbar">
+            <div className="flex items-center gap-5" role="tablist">
+              {(
+                [
+                  [
+                    'positions',
+                    showLiveAccount
+                      ? `实盘持仓 (${liveHoldingsPartition.totalTradingPositionCount})`
+                      : `跨市场持仓 (${positions.length})`,
+                  ],
+                  ['fills', `历史加减仓 (${anchoredPositionFills.length})`],
+                  ['orders', `统一委托明细 (${orders.length})`],
+                  ['sentiment', `SA 舆情与事件分析 (${sentimentEvents.length})`],
+                  ['signals', `风控与路由审计 (${riskEvents.length})`],
+                  ...(studyAlerts.length > 0
+                    ? ([['alerts', `策略学习笔记 (${studyAlerts.length})`]] as const)
+                    : []),
+                ] as const
+              ).map(([tabKey, tabLabel]) => {
+                const active = blotterTab === tabKey;
+                return (
+                  <button
+                    key={tabKey}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setBlotterTab(tabKey)}
+                    className={`relative py-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      active
+                        ? 'text-[var(--qd-text)]'
+                        : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                    }`}
+                  >
+                    <span>{tabLabel}</span>
+                    {active && <SlidingTabUnderline layoutId="blotter-active-tab" />}
+                  </button>
+                );
+              })}
             </div>
-            <span className="text-[11px] text-neutral-500 hidden 2xl:inline whitespace-nowrap">
-              TradingView 指标 · 画笔框选答疑 · 策略仅提醒不实盘
+            <span className="text-[11px] text-[var(--qd-text-muted)] hidden 2xl:inline whitespace-nowrap">
+              Alt+[ / Alt+] 收起侧栏 · 策略仅提醒不实盘
             </span>
           </div>
 
           <div className="overflow-x-auto flex-1">
-            {blotterTab === 'radar' && (
-              <StrategyRadarPanel
-                scanResult={radarResult}
-                scanning={radarScanning}
-                autoScanEnabled={radarAutoEnabled}
-                scanTimeframe={radarTimeframe}
-                activeChartTimeframe={activeTimeframe}
-                syncChartTimeframe={radarSyncChartTf}
-                scanIntervalSec={radarIntervalSec}
-                thresholds={radarThresholds}
-                soundEnabled={radarSoundEnabled}
-                monitoredSymbols={effectiveRadarSymbols}
-                availableSymbols={radarAvailableSymbols}
-                tickers={tickers}
-                derivatives={derivativesSnapshot}
-                overlayVerdict={overlayVerdict}
-                macroBlackoutActive={macroBlackoutActive}
-                onToggleMacroBlackout={() => setMacroBlackoutActive((v) => !v)}
-                onToggleAutoScan={() => setRadarAutoEnabled((v) => !v)}
-                onToggleSyncChartTimeframe={() => setRadarSyncChartTf((v) => !v)}
-                onChangeScanTimeframe={(tf) => {
-                  setRadarSyncChartTf(false);
-                  setRadarTimeframe(tf);
-                }}
-                onChangeScanInterval={(sec) => setRadarIntervalSec(sec)}
-                onChangeThresholds={(next) => setRadarThresholds(next)}
-                onToggleSound={() => setRadarSoundEnabled((v) => !v)}
-                onToggleSymbol={handleToggleRadarSymbol}
-                onScanNow={() => void runRadarScan()}
-                onApplyPrefill={handleApplyRadarPrefill}
-                onPinLevelOnChart={handlePinLevelFromRadar}
-                onJumpToSymbol={handleSelectSymbolWithDefaultQty}
-                onAskAiAboutSignal={handleAskAiAboutRadarSignal}
-                onPopoutFloating={() => {
-                  setRadarFloatingOpen(true);
-                  setRadarFloatingMinimized(false);
-                  setBlotterTab('positions');
-                }}
-              />
-            )}
 
             {blotterTab === 'alerts' && (
               <div className="p-4 space-y-3" data-testid="study-alerts-panel">
@@ -4187,65 +4440,232 @@ export function MarketTerminalView({
         </div>
       </section>
 
-      {/* Right Unified Execution Ticket */}
-      <aside className="border-t xl:border-t-0 xl:border-l border-[var(--qd-border)] bg-[var(--qd-surface-alt)] flex flex-col">
-        {/* Advisory Strategy Study Reminder Strip (NEVER auto-executes live orders) */}
-        <div className="p-4 border-b border-[var(--qd-border)] space-y-2.5">
-          <div className="flex items-start justify-between gap-2">
-            <div className="space-y-1">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <h2 className="text-xs font-semibold text-white">
-                  {STRATEGY_MODE_LABELS[strategyConfig.strategyMode ?? 'MA_ICT_CONFLUENCE']}
-                </h2>
-                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-medium text-emerald-300">
-                  仅提醒 · 不自动实盘
+      {/* Unified Right-Side Workspace Dock: 委托下单 | 盯盘 & 🔔 (Collapsible with Sleek Rail) */}
+      <aside className="qd-panel xl:rounded-2xl overflow-hidden flex flex-col min-h-0 min-w-0 border-x-0 border-b-0 xl:border">
+        {sidebarLayout.rightCollapsed ? (
+          <motion.div
+            key="right-rail-collapsed"
+            data-testid="right-sidebar-rail"
+            initial={{ opacity: 0, x: 6 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+            className="flex xl:flex-col items-center justify-between gap-2 px-2 py-2 xl:py-3 h-full bg-[var(--qd-surface-alt)]"
+          >
+            <div className="flex xl:flex-col items-center gap-2">
+              <motion.button
+                type="button"
+                data-testid="expand-right-sidebar-btn"
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.94 }}
+                transition={SPRING_TACTILE}
+                onClick={() => handleToggleSidebar('right')}
+                aria-label="展开右侧工作栏"
+                title="展开右侧工作栏 (Alt+])"
+                className="qd-rail-btn h-8 w-8 cursor-pointer"
+              >
+                <PanelRightOpen className="h-4 w-4 text-[var(--qd-accent-text)]" />
+              </motion.button>
+
+              <motion.button
+                type="button"
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.94 }}
+                transition={SPRING_TACTILE}
+                onClick={() => openRightDockTab('order')}
+                aria-label="展开委托下单面板"
+                title="委托下单"
+                className={`qd-rail-btn h-8 w-8 cursor-pointer ${
+                  rightDockTab === 'order' ? 'bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)]' : ''
+                }`}
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+              </motion.button>
+
+              <motion.button
+                type="button"
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.94 }}
+                transition={SPRING_TACTILE}
+                onClick={() => openRightDockTab('radar')}
+                aria-label="展开盯盘雷达与触价提醒"
+                title="盯盘雷达 · 触价提醒"
+                className={`qd-rail-btn flex-col h-11 w-8 gap-0.5 cursor-pointer ${
+                  rightDockTab === 'radar' ? 'bg-[var(--qd-up-soft)] text-[var(--qd-up)]' : ''
+                }`}
+              >
+                <Radar className="h-3.5 w-3.5 text-[var(--qd-up)]" />
+                <span className="text-[9.5px] font-mono tabular-nums">
+                  {activeAlertsCount + (radarResult?.signals.length ?? 0)}
                 </span>
-              </div>
-              <p className="text-[11px] text-neutral-400 font-mono">
-                {strategyConfig.maType}({strategyConfig.fastPeriod}/{strategyConfig.slowPeriod}) ·{' '}
-                {trendLabel}
-                {backtestPreview.ictAnalysis
-                  ? ` · ICT:${
-                      backtestPreview.ictAnalysis.bias === 'BULLISH'
-                        ? '看涨'
-                        : backtestPreview.ictAnalysis.bias === 'BEARISH'
-                          ? '看跌'
-                          : '震荡'
-                    }`
-                  : ''}
-              </p>
+              </motion.button>
             </div>
+
             <button
               type="button"
-              onClick={onToggleAutoTrading}
-              aria-label={autoTradingEnabled ? '静音策略学习提醒' : '开启策略学习提醒'}
-              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                autoTradingEnabled
-                  ? 'bg-emerald-500/15 text-[#0ECB81] border border-emerald-500/35 hover:bg-emerald-500/25'
-                  : 'bg-[#181B24] text-neutral-300 border border-[#282D3B] hover:bg-[#222735]'
-              }`}
+              onClick={() => handleToggleSidebar('right')}
+              title="点击展开右侧委托与盯盘栏"
+              className="hidden xl:block text-[10px] font-medium text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] [writing-mode:vertical-rl] tracking-widest py-2 cursor-pointer"
             >
-              {autoTradingEnabled ? (
-                <>
-                  <Bell className="h-3.5 w-3.5" />
-                  <span>提醒开启</span>
-                </>
-              ) : (
-                <>
-                  <BellOff className="h-3.5 w-3.5" />
-                  <span>已静音</span>
-                </>
-              )}
+              {rightDockTab === 'radar' ? '盯盘提醒' : '委托下单'}
             </button>
-          </div>
+          </motion.div>
+        ) : (
+          <motion.div
+            key="right-rail-expanded"
+            initial={{ opacity: 0, x: 8 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
+            className="flex flex-col flex-1 min-h-0"
+          >
+            {/* TradingView-Style Dock Mode Switcher + Collapse Toggle */}
+            <div className="px-3 py-2 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex items-center gap-1.5">
+              <div
+                className="flex-1 grid grid-cols-2 gap-0.5 p-0.5 rounded-xl bg-[var(--qd-input-bg)] border border-[var(--qd-border)]"
+                role="tablist"
+                aria-label="右侧工作栏切换"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="right-dock-tab-order"
+                  aria-selected={rightDockTab === 'order'}
+                  onClick={() => setRightDockTab('order')}
+                  className={`relative py-1.5 px-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    rightDockTab === 'order'
+                      ? 'text-[var(--qd-text)]'
+                      : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                  }`}
+                >
+                  {rightDockTab === 'order' && <SlidingTabPill layoutId="right-dock-mode-pill" />}
+                  <span className="relative z-10">委托下单</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="right-dock-tab-radar"
+                  aria-selected={rightDockTab === 'radar'}
+                  onClick={() => setRightDockTab('radar')}
+                  className={`relative py-1.5 px-2 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+                    rightDockTab === 'radar'
+                      ? 'text-[var(--qd-text)]'
+                      : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                  }`}
+                >
+                  {rightDockTab === 'radar' && <SlidingTabPill layoutId="right-dock-mode-pill" />}
+                  <Radar className="relative z-10 h-3.5 w-3.5 text-[var(--qd-up)] shrink-0" />
+                  <span className="relative z-10">
+                    盯盘 · 🔔 {activeAlertsCount + (radarResult?.signals.length ?? 0)}
+                  </span>
+                </button>
+              </div>
+              <motion.button
+                type="button"
+                data-testid="collapse-right-sidebar-btn"
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.93 }}
+                transition={SPRING_TACTILE}
+                onClick={() => handleToggleSidebar('right')}
+                aria-label="收起右侧工作栏"
+                title="收起右侧工作栏 (Alt+])"
+                className="qd-rail-btn h-7 w-7 shrink-0 cursor-pointer"
+              >
+                <PanelRightClose className="h-3.5 w-3.5" />
+              </motion.button>
+            </div>
 
+            <AnimatePresence mode="wait" initial={false}>
+              {rightDockTab === 'radar' ? (
+                <motion.div
+                  key="dock-pane-radar"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                  className="flex-1 flex flex-col min-h-0"
+                >
+                  <RightRadarAlertsDock
+                    activeSymbol={activeSymbol}
+                    activeTimeframe={activeTimeframe}
+                    currentPrice={currentPrice}
+                    precision={meta.precision}
+                    currency={meta.currency}
+                    tickers={tickers}
+                    scanResult={radarResult}
+                    scanning={radarScanning}
+                    autoScanEnabled={radarAutoEnabled}
+                    scanTimeframe={radarTimeframe}
+                    syncChartTimeframe={radarSyncChartTf}
+                    soundEnabled={radarSoundEnabled}
+                    monitoredSymbols={effectiveRadarSymbols}
+                    availableSymbols={radarAvailableSymbols}
+                    projectedPlan={projectedPlan}
+                    radarPlanLayerEnabled={activeIndicators.includes('radar_plan')}
+                    priceAlerts={priceAlerts}
+                    studyAlertCount={studyAlerts.length}
+                    onToggleAutoScan={() => setRadarAutoEnabled((v) => !v)}
+                    onToggleSyncChartTimeframe={() => setRadarSyncChartTf((v) => !v)}
+                    onChangeScanTimeframe={(tf) => {
+                      setRadarSyncChartTf(false);
+                      setRadarTimeframe(tf);
+                    }}
+                    onToggleSound={() => setRadarSoundEnabled((v) => !v)}
+                    onToggleSymbol={handleToggleRadarSymbol}
+                    onScanNow={() => void runRadarScan()}
+                    onProjectPlan={handleProjectPlan}
+                    onSelectFeedSignal={handleSelectFeedSignal}
+                    onApplyPrefill={handleApplyRadarPrefill}
+                    onAskAiAboutSignal={handleAskAiAboutRadarSignal}
+                    onAddPriceAlert={handleAddPriceAlert}
+                    onCreatePlanAlerts={handleCreatePlanAlerts}
+                    onDeletePriceAlert={handleDeletePriceAlert}
+                    onRearmPriceAlert={handleRearmPriceAlert}
+                    onAlertToOrder={handleAlertToOrder}
+                    onJumpToSymbol={handleSelectSymbolWithDefaultQty}
+                    onTriggerStudyReminder={handleTriggerStudyReminder}
+                  />
+                </motion.div>
+              ) : (
+                <motion.div
+                  key="dock-pane-order"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                  className="flex-1 flex flex-col min-h-0 overflow-y-auto bg-[var(--qd-surface-alt)]"
+                >
+        {/* Compact Strategy Advisory Strip (NEVER auto-executes live orders) */}
+        <div className="px-4 py-3 border-b border-[var(--qd-border)] flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-[var(--qd-text)] truncate">
+              {STRATEGY_MODE_LABELS[strategyConfig.strategyMode ?? 'MA_ICT_CONFLUENCE']}
+            </div>
+            <p className="text-[11px] text-[var(--qd-text-muted)] font-mono truncate mt-0.5">
+              {strategyConfig.maType}({strategyConfig.fastPeriod}/{strategyConfig.slowPeriod}) ·{' '}
+              {trendLabel} · 仅手动确认
+            </p>
+          </div>
           <button
             type="button"
-            onClick={handleTriggerStudyReminder}
-            className="w-full py-1.5 px-3 rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-xs font-medium text-amber-200 flex items-center justify-center gap-1.5 transition-colors"
+            onClick={onToggleAutoTrading}
+            aria-label={autoTradingEnabled ? '静音策略学习提醒' : '开启策略学习提醒'}
+            title={autoTradingEnabled ? '策略提醒已开启' : '策略提醒已静音'}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              autoTradingEnabled
+                ? 'bg-[var(--qd-up-soft)] text-[var(--qd-up)] border border-[var(--qd-up)]/35'
+                : 'qd-card-surface text-[var(--qd-text-secondary)]'
+            }`}
           >
-            <BookOpen className="h-3.5 w-3.5 text-amber-400" />
-            <span>生成当前盘面策略学习提醒</span>
+            {autoTradingEnabled ? (
+              <>
+                <Bell className="h-3 w-3" />
+                <span>提醒开</span>
+              </>
+            ) : (
+              <>
+                <BellOff className="h-3 w-3" />
+                <span>静音</span>
+              </>
+            )}
           </button>
         </div>
 
@@ -4281,8 +4701,8 @@ export function MarketTerminalView({
           {/* Execution Mode Switch: Paper vs Real Signed API */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">
-              <span className="text-neutral-400 font-medium">路由执行模式</span>
-              <span className="text-[11px] font-mono text-neutral-500">
+              <span className="text-[var(--qd-text-secondary)] font-medium">路由执行模式</span>
+              <span className="text-[11px] font-mono text-[var(--qd-text-muted)]">
                 {executionMode === 'LIVE'
                   ? selectedVenueReadiness?.environment === 'MAINNET'
                     ? '实盘主网'
@@ -4293,7 +4713,7 @@ export function MarketTerminalView({
               </span>
             </div>
             <div
-              className="grid grid-cols-2 gap-1 p-0.5 bg-[#090A0D] border border-[#20242E] rounded"
+              className="grid grid-cols-2 gap-0.5 p-0.5 bg-[var(--qd-input-bg)] border border-[var(--qd-border)] rounded-xl"
               role="group"
               aria-label="执行模式切换"
             >
@@ -4303,27 +4723,53 @@ export function MarketTerminalView({
                   onChangeExecutionMode('PAPER');
                   setFeedback(null);
                 }}
-                className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                className={`relative py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
                   executionMode === 'PAPER'
-                    ? 'bg-[#212633] text-white'
-                    : 'text-neutral-400 hover:text-neutral-200'
+                    ? 'text-[var(--qd-text)]'
+                    : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                 }`}
               >
-                模拟撮合 (Paper)
+                {executionMode === 'PAPER' && <SlidingTabPill layoutId="ticket-exec-mode-pill" />}
+                <span className="relative z-10">模拟撮合 (Paper)</span>
               </button>
               <button
                 type="button"
+                data-testid="exec-mode-live-btn"
                 onClick={() => {
                   onChangeExecutionMode('LIVE');
+                  // Auto-route from Paper (or unconfigured venue) to the user's configured live venue
+                  const currentIsConfiguredLive =
+                    effectiveVenueId !== 'paper' &&
+                    Boolean(executionStatus?.venues[effectiveVenueId]?.configured);
+                  if (!currentIsConfiguredLive && firstConfiguredCompatibleVenue) {
+                    onSelectExchange(firstConfiguredCompatibleVenue);
+                    if (
+                      firstConfiguredCompatibleVenue === 'binance' &&
+                      isBinanceTradFiUsSymbol(activeSymbol)
+                    ) {
+                      setOrderMarketType('FUTURES');
+                    }
+                  } else if (
+                    effectiveVenueId === 'binance' &&
+                    isBinanceTradFiUsSymbol(activeSymbol)
+                  ) {
+                    setOrderMarketType('FUTURES');
+                  }
                   setFeedback(null);
                 }}
-                className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                className={`relative py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
                   executionMode === 'LIVE'
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                    : 'text-neutral-400 hover:text-neutral-200'
+                    ? 'text-[var(--qd-warn)]'
+                    : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                 }`}
               >
-                真实 API 下单
+                {executionMode === 'LIVE' && (
+                  <SlidingTabPill
+                    layoutId="ticket-exec-mode-pill"
+                    className="bg-[var(--qd-warn-soft)] border-[var(--qd-warn)]/45"
+                  />
+                )}
+                <span className="relative z-10">真实 API 下单</span>
               </button>
             </div>
           </div>
@@ -4331,13 +4777,13 @@ export function MarketTerminalView({
           {/* Venue Selector right inside the ticket */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">
-              <label htmlFor="ticket-venue-select" className="text-neutral-400 font-medium">
+              <label htmlFor="ticket-venue-select" className="text-[var(--qd-text-secondary)] font-medium">
                 执行通道 (交易所 / 券商)
               </label>
               <button
                 type="button"
                 onClick={onOpenGateway}
-                className="inline-flex items-center gap-0.5 text-[11px] text-sky-400 hover:text-sky-300"
+                className="inline-flex items-center gap-0.5 text-[11px] text-[var(--qd-accent-text)] hover:underline cursor-pointer"
               >
                 <span>配置与测试</span>
                 <ArrowUpRight className="h-3 w-3" />
@@ -4346,35 +4792,102 @@ export function MarketTerminalView({
             <select
               id="ticket-venue-select"
               value={effectiveVenueId}
-              onChange={(e) => onSelectExchange(e.target.value as ExchangeId)}
-              className="w-full px-3 py-2 rounded bg-[#090A0D] border border-[#252A36] text-xs text-white focus:outline-none focus:border-blue-500"
+              onChange={(e) => {
+                const nextVenue = e.target.value as ExchangeId;
+                onSelectExchange(nextVenue);
+                if (nextVenue === 'binance' && isBinanceTradFiUsSymbol(activeSymbol)) {
+                  setOrderMarketType('FUTURES');
+                }
+              }}
+              className="qd-input-surface w-full px-3 py-2 rounded-xl text-xs"
             >
               {compatibleAdapters.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.name}
+                  {a.id === 'binance' && isBinanceTradFiUsSymbol(activeSymbol)
+                    ? ' (美股永续 TradFi)'
+                    : ''}
                 </option>
               ))}
             </select>
 
+            {executionMode === 'LIVE' && effectiveVenueId === 'paper' && (
+              <div
+                data-testid="live-paper-venue-warning"
+                className="rounded-xl px-2.5 py-2 text-[11px] leading-relaxed border border-[var(--qd-warn)]/45 bg-[var(--qd-warn-soft)] text-[var(--qd-warn)] space-y-1.5"
+              >
+                <div>
+                  当前通道仍选在「模拟撮合引擎 (Paper)」，真实单不会发往交易所。
+                </div>
+                {firstConfiguredCompatibleVenue ? (
+                  <button
+                    type="button"
+                    data-testid="switch-to-live-venue-btn"
+                    onClick={() => {
+                      onSelectExchange(firstConfiguredCompatibleVenue);
+                      if (
+                        firstConfiguredCompatibleVenue === 'binance' &&
+                        isBinanceTradFiUsSymbol(activeSymbol)
+                      ) {
+                        setOrderMarketType('FUTURES');
+                      }
+                      setFeedback(null);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--qd-accent)] text-white text-[11px] font-medium hover:opacity-92 transition-opacity cursor-pointer"
+                  >
+                    <span>一键切换至 {firstConfiguredCompatibleVenue.toUpperCase()} 实盘通道 →</span>
+                  </button>
+                ) : (
+                  <div className="text-[10.5px] text-[var(--qd-text-secondary)]">
+                    当前标的暂无已配置凭据的实盘券商，请先在「交易通道」配置对应 API。
+                  </div>
+                )}
+              </div>
+            )}
+
             {executionMode === 'LIVE' && effectiveVenueId !== 'paper' && (
-              <div className="rounded px-2.5 py-2 bg-[#0A0C11] border border-[#232836] text-[11px] leading-relaxed">
+              <div
+                data-testid="live-venue-readiness-banner"
+                className="qd-panel-subtle rounded-xl px-2.5 py-2 text-[11px] leading-relaxed space-y-1"
+              >
                 {!liveArmed ? (
-                  <span className="text-amber-300">
+                  <span className="text-[var(--qd-warn)]">
                     服务端总开关锁定：请在 Secrets 配置{' '}
-                    <code className="font-mono text-white">LIVE_TRADING_ENABLED=true</code> 解锁真实发单。
+                    <code className="font-mono text-[var(--qd-text)]">LIVE_TRADING_ENABLED=true</code> 解锁真实发单。
                   </span>
                 ) : selectedVenueReadiness && !selectedVenueReadiness.configured ? (
-                  <span className="text-amber-300">
+                  <span className="text-[var(--qd-warn)]">
                     缺少凭据：请配置{' '}
-                    <code className="font-mono text-white">
+                    <code className="font-mono text-[var(--qd-text)]">
                       {selectedVenueReadiness.missingEnvVars.join(', ')}
                     </code>
                     。
                   </span>
                 ) : (
-                  <span className="text-[#0ECB81]">
-                    真实签名路由就绪 → {selectedVenueReadiness?.endpointHost}
-                  </span>
+                  <>
+                    <div className="text-[var(--qd-up)]">
+                      真实签名路由就绪 → {selectedVenueReadiness?.endpointHost}
+                      {effectiveVenueId === 'binance' &&
+                      liveAccountSnapshot?.futuresAccountMode === 'PORTFOLIO_MARGIN' &&
+                      effectiveMarketType === 'FUTURES'
+                        ? ' · 统一账户 (PAPI)'
+                        : ''}
+                    </div>
+                    {effectiveVenueId === 'binance' &&
+                      isBinanceTradFiUsSymbol(activeSymbol) &&
+                      effectiveMarketType === 'SPOT' && (
+                        <div className="pt-1 flex items-center justify-between gap-2 text-[var(--qd-warn)]">
+                          <span>Binance 美股需走 U本位永续 ({mapToBinanceFuturesSymbol(activeSymbol)})</span>
+                          <button
+                            type="button"
+                            onClick={() => setOrderMarketType('FUTURES')}
+                            className="px-2 py-0.5 rounded-md border border-[var(--qd-accent)]/45 bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)] font-medium shrink-0 cursor-pointer"
+                          >
+                            切合约
+                          </button>
+                        </div>
+                      )}
+                  </>
                 )}
               </div>
             )}
@@ -4384,13 +4897,13 @@ export function MarketTerminalView({
           {supportsFuturesTicket && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
-                <span className="text-neutral-400 font-medium">交易类型</span>
-                <span className="text-[11px] font-mono text-neutral-500">
+                <span className="text-[var(--qd-text-secondary)] font-medium">交易类型</span>
+                <span className="text-[11px] font-mono text-[var(--qd-text-muted)]">
                   {effectiveMarketType === 'FUTURES' ? 'U本位永续 · 双向持仓' : '现货全额'}
                 </span>
               </div>
               <div
-                className="grid grid-cols-2 gap-1 p-0.5 bg-[#090A0D] border border-[#20242E] rounded"
+                className="grid grid-cols-2 gap-0.5 p-0.5 bg-[var(--qd-input-bg)] border border-[var(--qd-border)] rounded-xl"
                 role="group"
                 aria-label="现货与合约切换"
               >
@@ -4401,13 +4914,16 @@ export function MarketTerminalView({
                     setOrderMarketType('SPOT');
                     setFeedback(null);
                   }}
-                  className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                  className={`relative py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
                     effectiveMarketType === 'SPOT'
-                      ? 'bg-[#212633] text-white'
-                      : 'text-neutral-400 hover:text-neutral-200'
+                      ? 'text-[var(--qd-text)]'
+                      : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                   }`}
                 >
-                  现货 (Spot)
+                  {effectiveMarketType === 'SPOT' && (
+                    <SlidingTabPill layoutId="ticket-market-type-pill" />
+                  )}
+                  <span className="relative z-10">现货 (Spot)</span>
                 </button>
                 <button
                   type="button"
@@ -4416,13 +4932,19 @@ export function MarketTerminalView({
                     setOrderMarketType('FUTURES');
                     setFeedback(null);
                   }}
-                  className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                  className={`relative py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
                     effectiveMarketType === 'FUTURES'
-                      ? 'bg-sky-500/20 text-sky-200 border border-sky-500/45'
-                      : 'text-neutral-400 hover:text-neutral-200'
+                      ? 'text-[var(--qd-accent-text)]'
+                      : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                   }`}
                 >
-                  永续合约 · 做多/做空
+                  {effectiveMarketType === 'FUTURES' && (
+                    <SlidingTabPill
+                      layoutId="ticket-market-type-pill"
+                      className="bg-[var(--qd-accent-soft)] border-[var(--qd-accent)]/45"
+                    />
+                  )}
+                  <span className="relative z-10">永续合约 · 做多/做空</span>
                 </button>
               </div>
               {/* Clickable Spot vs Futures Wallet Available Strip */}
@@ -4436,13 +4958,13 @@ export function MarketTerminalView({
                     setOrderMarketType('SPOT');
                     setFeedback(null);
                   }}
-                  className={`px-2 py-1 rounded border text-left transition-colors ${
+                  className={`px-2.5 py-1.5 rounded-xl border text-left transition-colors cursor-pointer ${
                     effectiveMarketType === 'SPOT'
-                      ? 'border-emerald-500/40 bg-emerald-500/10 text-neutral-200'
-                      : 'border-[#1E222C] bg-[#0A0C11] text-neutral-400 hover:text-neutral-200'
+                      ? 'border-[var(--qd-up)]/40 bg-[var(--qd-up-soft)] text-[var(--qd-text)]'
+                      : 'border-[var(--qd-border)] bg-[var(--qd-input-bg)] text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)]'
                   }`}
                 >
-                  <span className="block font-sans text-[10px] text-neutral-500">
+                  <span className="block font-sans text-[10px] text-[var(--qd-text-muted)]">
                     {executionMode === 'LIVE' && liveAccountSnapshot?.ok ? '现货可用' : '模拟现货'}
                   </span>
                   <span>
@@ -4459,13 +4981,13 @@ export function MarketTerminalView({
                     setOrderMarketType('FUTURES');
                     setFeedback(null);
                   }}
-                  className={`px-2 py-1 rounded border text-left transition-colors ${
+                  className={`px-2.5 py-1.5 rounded-xl border text-left transition-colors cursor-pointer ${
                     effectiveMarketType === 'FUTURES'
-                      ? 'border-sky-500/45 bg-sky-500/10 text-sky-200'
-                      : 'border-[#1E222C] bg-[#0A0C11] text-neutral-400 hover:text-neutral-200'
+                      ? 'border-[var(--qd-accent)]/45 bg-[var(--qd-accent-soft)] text-[var(--qd-text)]'
+                      : 'border-[var(--qd-border)] bg-[var(--qd-input-bg)] text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)]'
                   }`}
                 >
-                  <span className="block font-sans text-[10px] text-neutral-500">
+                  <span className="block font-sans text-[10px] text-[var(--qd-text-muted)]">
                     {executionMode === 'LIVE' && liveAccountSnapshot?.ok
                       ? liveAccountSnapshot.futuresAccountMode === 'PORTFOLIO_MARGIN'
                         ? '统一账户'
@@ -4488,32 +5010,41 @@ export function MarketTerminalView({
           {effectiveMarketType === 'FUTURES' ? (
             <div className="space-y-2">
               <div
-                className="grid grid-cols-4 gap-1 p-1 bg-[#090A0D] border border-[#20242E] rounded"
+                className="grid grid-cols-4 gap-1 p-1 bg-[var(--qd-input-bg)] border border-[var(--qd-border)] rounded-xl"
                 role="group"
                 aria-label="合约做多做空方向"
               >
                 {(
                   [
-                    ['OPEN_LONG', '开多', 'bg-[#0ECB81] text-[#051810]'],
-                    ['OPEN_SHORT', '开空', 'bg-[#F6465D] text-white'],
-                    ['CLOSE_LONG', '平多', 'bg-amber-500/25 text-amber-200 border border-amber-500/45'],
-                    ['CLOSE_SHORT', '平空', 'bg-sky-500/25 text-sky-200 border border-sky-500/45'],
+                    ['OPEN_LONG', '开多', 'bg-[var(--qd-up)] text-white'],
+                    ['OPEN_SHORT', '开空', 'bg-[var(--qd-down)] text-white'],
+                    ['CLOSE_LONG', '平多', 'bg-[var(--qd-warn-soft)] text-[var(--qd-warn)] border border-[var(--qd-warn)]/45'],
+                    ['CLOSE_SHORT', '平空', 'bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)] border border-[var(--qd-accent)]/45'],
                   ] as const
                 ).map(([act, label, activeCls]) => (
-                  <button
+                  <motion.button
                     key={act}
                     type="button"
+                    whileTap={{ scale: 0.96 }}
+                    transition={SPRING_TACTILE}
                     data-testid={`futures-action-${act.toLowerCase()}`}
+                    data-solid-cta={
+                      futuresAction === act && (act === 'OPEN_LONG' || act === 'OPEN_SHORT')
+                        ? 'true'
+                        : undefined
+                    }
                     onClick={() => {
                       setFuturesAction(act);
                       setFeedback(null);
                     }}
-                    className={`py-1.5 text-xs font-semibold rounded transition-colors ${
-                      futuresAction === act ? activeCls : 'text-neutral-400 hover:text-neutral-200'
+                    className={`py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                      futuresAction === act
+                        ? activeCls
+                        : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                     }`}
                   >
                     {label}
-                  </button>
+                  </motion.button>
                 ))}
               </div>
 
@@ -4525,10 +5056,10 @@ export function MarketTerminalView({
                       key={lev}
                       type="button"
                       onClick={() => setFuturesLeverage(lev)}
-                      className={`px-1.5 py-0.5 text-[11px] font-mono rounded border transition-colors ${
+                      className={`px-1.5 py-0.5 text-[11px] font-mono rounded-md border transition-colors cursor-pointer ${
                         futuresLeverage === lev
-                          ? 'border-sky-500/60 bg-sky-500/20 text-sky-200 font-semibold'
-                          : 'border-[#242936] bg-[#0B0D13] text-neutral-400 hover:text-white'
+                          ? 'border-[var(--qd-accent)]/60 bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)] font-semibold'
+                          : 'border-[var(--qd-border)] bg-[var(--qd-input-bg)] text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                       }`}
                     >
                       {lev}x
@@ -4540,7 +5071,7 @@ export function MarketTerminalView({
                   onClick={() =>
                     setFuturesMarginMode((m) => (m === 'CROSS' ? 'ISOLATED' : 'CROSS'))
                   }
-                  className="px-2 py-0.5 rounded border border-[#262B38] bg-[#12151E] text-[11px] text-neutral-300 hover:text-white shrink-0"
+                  className="qd-card-surface px-2 py-0.5 rounded-md text-[11px] text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] shrink-0 cursor-pointer"
                 >
                   {futuresMarginMode === 'CROSS' ? '全仓' : '逐仓'}
                 </button>
@@ -4548,35 +5079,41 @@ export function MarketTerminalView({
             </div>
           ) : (
             <div className="space-y-1">
-              <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#090A0D] border border-[#20242E] rounded">
-                <button
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-[var(--qd-input-bg)] border border-[var(--qd-border)] rounded-xl">
+                <motion.button
                   type="button"
+                  whileTap={{ scale: 0.97 }}
+                  transition={SPRING_TACTILE}
+                  data-solid-cta={side === 'BUY' ? 'true' : undefined}
                   onClick={() => {
                     setSide('BUY');
                     setFeedback(null);
                   }}
-                  className={`py-2 text-xs font-semibold rounded transition-colors ${
+                  className={`py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                     side === 'BUY'
-                      ? 'bg-[#0ECB81] text-[#051810]'
-                      : 'text-neutral-400 hover:text-neutral-200'
+                      ? 'bg-[var(--qd-up)] text-white shadow-xs'
+                      : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                   }`}
                 >
                   买入做多
-                </button>
-                <button
+                </motion.button>
+                <motion.button
                   type="button"
+                  whileTap={{ scale: 0.97 }}
+                  transition={SPRING_TACTILE}
+                  data-solid-cta={side === 'SELL' ? 'true' : undefined}
                   onClick={() => {
                     setSide('SELL');
                     setFeedback(null);
                   }}
-                  className={`py-2 text-xs font-semibold rounded transition-colors ${
+                  className={`py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                     side === 'SELL'
-                      ? 'bg-[#F6465D] text-white'
-                      : 'text-neutral-400 hover:text-neutral-200'
+                      ? 'bg-[var(--qd-down)] text-white shadow-xs'
+                      : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                   }`}
                 >
                   卖出平仓
-                </button>
+                </motion.button>
               </div>
               {supportsFuturesTicket && (
                 <button
@@ -4586,7 +5123,7 @@ export function MarketTerminalView({
                     setFuturesAction('OPEN_SHORT');
                     setFeedback(null);
                   }}
-                  className="w-full text-right text-[11px] text-sky-400 hover:text-sky-300 transition-colors"
+                  className="w-full text-right text-[11px] text-[var(--qd-accent-text)] hover:underline transition-colors cursor-pointer"
                 >
                   想做空？一键切换至「永续合约 · 开空」→
                 </button>
@@ -4595,17 +5132,18 @@ export function MarketTerminalView({
           )}
 
           {/* Order Type */}
-          <div className="flex items-center gap-4 text-xs">
+          <div className="flex items-center gap-4 text-xs border-b border-[var(--qd-border)]">
             <button
               type="button"
               onClick={() => setOrderType('MARKET')}
-              className={`pb-1 border-b-2 transition-colors ${
+              className={`relative pb-2 transition-colors cursor-pointer ${
                 orderType === 'MARKET'
-                  ? 'border-blue-500 text-white font-medium'
-                  : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                  ? 'text-[var(--qd-text)] font-medium'
+                  : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
               }`}
             >
-              市价委托 (Market)
+              <span>市价委托 (Market)</span>
+              {orderType === 'MARKET' && <SlidingTabUnderline layoutId="ticket-order-type-line" />}
             </button>
             <button
               type="button"
@@ -4613,19 +5151,20 @@ export function MarketTerminalView({
                 setOrderType('LIMIT');
                 if (!limitPriceInput) setLimitPriceInput(currentPrice.toFixed(meta.precision));
               }}
-              className={`pb-1 border-b-2 transition-colors ${
+              className={`relative pb-2 transition-colors cursor-pointer ${
                 orderType === 'LIMIT'
-                  ? 'border-blue-500 text-white font-medium'
-                  : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                  ? 'text-[var(--qd-text)] font-medium'
+                  : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
               }`}
             >
-              限价委托 (Limit)
+              <span>限价委托 (Limit)</span>
+              {orderType === 'LIMIT' && <SlidingTabUnderline layoutId="ticket-order-type-line" />}
             </button>
           </div>
 
           {/* Price */}
           <div className="space-y-1">
-            <label htmlFor="order-price-input" className="block text-xs text-neutral-400">
+            <label htmlFor="order-price-input" className="block text-xs text-[var(--qd-text-secondary)]">
               委托价格 ({meta.currency})
             </label>
             <input
@@ -4635,17 +5174,17 @@ export function MarketTerminalView({
               disabled={orderType === 'MARKET'}
               value={orderType === 'MARKET' ? currentPrice.toFixed(meta.precision) : limitPriceInput}
               onChange={(e) => setLimitPriceInput(e.target.value)}
-              className="w-full px-3 py-2 rounded bg-[#090A0D] border border-[#252A36] text-sm font-mono tabular-nums text-white disabled:text-neutral-400 focus:outline-none focus:border-blue-500"
+              className="qd-input-surface w-full px-3 py-2 rounded-xl text-sm font-mono tabular-nums disabled:opacity-65"
             />
           </div>
 
           {/* Quantity */}
           <div className="space-y-1">
             <div className="flex items-center justify-between">
-              <label htmlFor="order-qty-input" className="text-xs text-neutral-400">
+              <label htmlFor="order-qty-input" className="text-xs text-[var(--qd-text-secondary)]">
                 委托数量 ({meta.lotSize >= 1 ? (meta.contractMultiplier > 1 ? '手' : '股') : activeSymbol.split('/')[0]})
               </label>
-              <span className="text-[11px] text-neutral-500 font-mono tabular-nums">
+              <span className="text-[11px] text-[var(--qd-text-muted)] font-mono tabular-nums">
                 名义价值 {orderNotional.toLocaleString('en-US', { maximumFractionDigits: 2 })} {meta.currency}
               </span>
             </div>
@@ -4659,25 +5198,27 @@ export function MarketTerminalView({
                 setQuantityInput(e.target.value);
                 setFeedback(null);
               }}
-              className="w-full px-3 py-2 rounded bg-[#090A0D] border border-[#252A36] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-blue-500"
+              className="qd-input-surface w-full px-3 py-2 rounded-xl text-sm font-mono tabular-nums"
             />
             <div className="grid grid-cols-4 gap-1.5 pt-1">
               {[0.1, 0.25, 0.5, 1].map((pct) => (
-                <button
+                <motion.button
                   key={pct}
                   type="button"
+                  whileTap={{ scale: 0.95 }}
+                  transition={SPRING_TACTILE}
                   onClick={() => handleSizeShortcut(pct)}
-                  className="py-1 text-[11px] font-mono rounded bg-[#161922] hover:bg-[#202533] text-neutral-300 border border-[#242936] transition-colors"
+                  className="qd-card-surface py-1 text-[11px] font-mono rounded-lg text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] cursor-pointer"
                 >
                   {Math.round(pct * 100)}%
-                </button>
+                </motion.button>
               ))}
             </div>
           </div>
 
           {/* Take-Profit / Stop-Loss (TP/SL) Controls */}
           {openingDirection !== null && (
-            <div className="rounded border border-[#20242E] bg-[#0B0D13] p-2.5 space-y-2.5">
+            <div className="qd-panel-subtle rounded-xl p-3 space-y-2.5">
               <button
                 type="button"
                 data-testid="toggle-tpsl-btn"
@@ -4686,14 +5227,14 @@ export function MarketTerminalView({
                   setTpSlEnabled((prev) => !prev);
                   setFeedback(null);
                 }}
-                className="w-full flex items-center justify-between text-xs"
+                className="w-full flex items-center justify-between text-xs cursor-pointer"
               >
-                <span className="font-medium text-neutral-200 inline-flex items-center gap-1.5">
+                <span className="font-medium text-[var(--qd-text)] inline-flex items-center gap-1.5">
                   <span
                     className={`h-3.5 w-3.5 rounded border inline-flex items-center justify-center transition-colors ${
                       tpSlEnabled
-                        ? 'border-emerald-500 bg-emerald-500/20 text-[#0ECB81]'
-                        : 'border-[#333A4D] bg-[#090A0D] text-transparent'
+                        ? 'border-[var(--qd-up)] bg-[var(--qd-up-soft)] text-[var(--qd-up)]'
+                        : 'border-[var(--qd-border-strong)] bg-[var(--qd-input-bg)] text-transparent'
                     }`}
                   >
                     <Check className="h-2.5 w-2.5" />
@@ -4702,7 +5243,7 @@ export function MarketTerminalView({
                 </span>
                 <span
                   className={`text-[11px] font-mono ${
-                    tpSlEnabled ? 'text-emerald-300' : 'text-neutral-500'
+                    tpSlEnabled ? 'text-[var(--qd-up)]' : 'text-[var(--qd-text-muted)]'
                   }`}
                 >
                   {tpSlEnabled
@@ -4714,11 +5255,11 @@ export function MarketTerminalView({
               </button>
 
               {tpSlEnabled && (
-                <div className="space-y-2.5 pt-1 border-t border-[#181C26]">
+                <div className="space-y-2.5 pt-1 border-t border-[var(--qd-border)]">
                   {/* Take Profit */}
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[11px]">
-                      <label htmlFor="order-tp-input" className="text-[#0ECB81] font-medium">
+                      <label htmlFor="order-tp-input" className="text-[var(--qd-up)] font-medium">
                         止盈触发价 (TP)
                       </label>
                       <div className="flex items-center gap-1">
@@ -4738,7 +5279,7 @@ export function MarketTerminalView({
                               setTakeProfitInput(px.toFixed(meta.precision));
                               setFeedback(null);
                             }}
-                            className="px-1.5 py-0.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 font-mono text-[10px] text-emerald-300 transition-colors"
+                            className="px-1.5 py-0.5 rounded-md bg-[var(--qd-up-soft)] border border-[var(--qd-up)]/35 font-mono text-[10px] text-[var(--qd-up)] hover:opacity-85 transition-opacity cursor-pointer"
                           >
                             {openingDirection === 'SHORT' ? `-${pct}%` : `+${pct}%`}
                           </button>
@@ -4761,14 +5302,14 @@ export function MarketTerminalView({
                         setTakeProfitInput(e.target.value);
                         setFeedback(null);
                       }}
-                      className="w-full px-2.5 py-1.5 rounded bg-[#090A0D] border border-emerald-500/35 text-xs font-mono tabular-nums text-white focus:outline-none focus:border-emerald-400"
+                      className="qd-input-surface w-full px-2.5 py-1.5 rounded-lg border-[var(--qd-up)]/40 text-xs font-mono tabular-nums"
                     />
                   </div>
 
                   {/* Stop Loss */}
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[11px]">
-                      <label htmlFor="order-sl-input" className="text-[#F6465D] font-medium">
+                      <label htmlFor="order-sl-input" className="text-[var(--qd-down)] font-medium">
                         止损触发价 (SL)
                       </label>
                       <div className="flex items-center gap-1">
@@ -4788,7 +5329,7 @@ export function MarketTerminalView({
                               setStopLossInput(px.toFixed(meta.precision));
                               setFeedback(null);
                             }}
-                            className="px-1.5 py-0.5 rounded bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 font-mono text-[10px] text-rose-300 transition-colors"
+                            className="px-1.5 py-0.5 rounded-md bg-[var(--qd-down-soft)] border border-[var(--qd-down)]/35 font-mono text-[10px] text-[var(--qd-down)] hover:opacity-85 transition-opacity cursor-pointer"
                           >
                             {openingDirection === 'SHORT' ? `+${pct}%` : `-${pct}%`}
                           </button>
@@ -4811,7 +5352,7 @@ export function MarketTerminalView({
                         setStopLossInput(e.target.value);
                         setFeedback(null);
                       }}
-                      className="w-full px-2.5 py-1.5 rounded bg-[#090A0D] border border-rose-500/35 text-xs font-mono tabular-nums text-white focus:outline-none focus:border-rose-400"
+                      className="qd-input-surface w-full px-2.5 py-1.5 rounded-lg border-[var(--qd-down)]/40 text-xs font-mono tabular-nums"
                     />
                   </div>
 
@@ -4819,10 +5360,10 @@ export function MarketTerminalView({
                   {tpSlValidation && (
                     <div
                       data-testid="tpsl-rr-summary"
-                      className={`rounded px-2 py-1.5 text-[11px] font-mono tabular-nums border ${
+                      className={`rounded-lg px-2.5 py-1.5 text-[11px] font-mono tabular-nums border ${
                         tpSlValidation.valid
-                          ? 'bg-[#090A0D] border-[#202636] text-neutral-300'
-                          : 'bg-rose-500/10 border-rose-500/35 text-rose-300 font-sans'
+                          ? 'bg-[var(--qd-input-bg)] border-[var(--qd-border)] text-[var(--qd-text-secondary)]'
+                          : 'bg-[var(--qd-down-soft)] border-[var(--qd-down)]/40 text-[var(--qd-down)] font-sans'
                       }`}
                     >
                       {!tpSlValidation.valid ? (
@@ -4831,18 +5372,18 @@ export function MarketTerminalView({
                         <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                           <div className="flex items-center gap-2">
                             {tpSlValidation.estimatedProfitUsd !== null && (
-                              <span className="text-[#0ECB81]">
+                              <span className="text-[var(--qd-up)]">
                                 预计盈 +${tpSlValidation.estimatedProfitUsd.toFixed(2)}
                               </span>
                             )}
                             {tpSlValidation.estimatedLossUsd !== null && (
-                              <span className="text-[#F6465D]">
+                              <span className="text-[var(--qd-down)]">
                                 预计亏 -${tpSlValidation.estimatedLossUsd.toFixed(2)}
                               </span>
                             )}
                           </div>
                           {tpSlValidation.riskRewardRatio !== null && (
-                            <span className="text-sky-300 font-semibold">
+                            <span className="text-[var(--qd-accent-text)] font-semibold">
                               盈亏比 1 : {tpSlValidation.riskRewardRatio}
                             </span>
                           )}
@@ -4856,26 +5397,31 @@ export function MarketTerminalView({
           )}
 
           {/* Unified Normalization & Pre-Trade Risk Summary */}
-          <div className="rounded border border-[#20242E] bg-[#0A0C10] p-3 space-y-2 text-xs">
+          <div className="qd-panel-subtle rounded-xl p-3 space-y-2 text-xs">
             <div className="flex justify-between font-mono tabular-nums text-[11px]">
-              <span className="text-neutral-500 font-sans">协议映射 / 接口</span>
-              <span className="text-sky-400" data-testid="ticket-native-symbol">
+              <span className="text-[var(--qd-text-muted)] font-sans">协议映射 / 接口</span>
+              <span className="text-[var(--qd-accent-text)]" data-testid="ticket-native-symbol">
                 {normalizedPreview.nativeSymbol} ·{' '}
-                {effectiveMarketType === 'FUTURES'
-                  ? effectiveVenueId === 'okx'
-                    ? 'SWAP'
-                    : effectiveVenueId === 'bybit'
-                      ? 'linear'
-                      : 'fapi'
-                  : 'spot'}
+                {effectiveVenueId === 'paper'
+                  ? 'paper-sim (模拟)'
+                  : effectiveMarketType === 'FUTURES'
+                    ? effectiveVenueId === 'okx'
+                      ? 'SWAP'
+                      : effectiveVenueId === 'bybit'
+                        ? 'linear'
+                        : effectiveVenueId === 'binance' &&
+                            liveAccountSnapshot?.futuresAccountMode === 'PORTFOLIO_MARGIN'
+                          ? 'papi (统一账户)'
+                          : 'fapi'
+                    : 'spot'}
               </span>
             </div>
             {effectiveMarketType === 'FUTURES' && (
               <div className="flex justify-between font-mono tabular-nums text-[11px]">
-                <span className="text-neutral-500 font-sans">
+                <span className="text-[var(--qd-text-muted)] font-sans">
                   预估占用保证金 ({futuresLeverage}x · {futuresMarginMode === 'CROSS' ? '全仓' : '逐仓'})
                 </span>
-                <span className="text-amber-300">
+                <span className="text-[var(--qd-warn)]">
                   {normalizedPreview.estimatedMargin.toLocaleString('en-US', {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,
@@ -4885,14 +5431,14 @@ export function MarketTerminalView({
               </div>
             )}
             <div className="flex justify-between font-mono tabular-nums text-[11px]">
-              <span className="text-neutral-500 font-sans">对齐数量 / 制度</span>
-              <span className="text-neutral-200">
+              <span className="text-[var(--qd-text-muted)] font-sans">对齐数量 / 制度</span>
+              <span className="text-[var(--qd-text)]">
                 {normalizedPreview.normalizedQty} · {normalizedPreview.settlementRule}
               </span>
             </div>
             <div className="flex justify-between font-mono tabular-nums text-[11px]">
-              <span className="text-neutral-500 font-sans">预估佣金+税费</span>
-              <span className="text-neutral-200">
+              <span className="text-[var(--qd-text-muted)] font-sans">预估佣金+税费</span>
+              <span className="text-[var(--qd-text)]">
                 {normalizedPreview.totalEstimatedCost.toFixed(2)} {meta.currency}
               </span>
             </div>
@@ -5022,18 +5568,22 @@ export function MarketTerminalView({
             </div>
           )}
 
-          <button
+          <motion.button
             type="submit"
             disabled={submitting}
             data-testid="submit-order-btn"
-            className={`w-full py-2.5 px-4 rounded text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-60 ${
+            data-solid-cta="true"
+            whileHover={{ y: -0.5 }}
+            whileTap={{ scale: 0.98 }}
+            transition={SPRING_TACTILE}
+            className={`w-full py-2.5 px-4 rounded-xl text-sm font-semibold transition-opacity inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer shadow-xs ${
               effectiveMarketType === 'FUTURES'
                 ? futuresAction === 'OPEN_LONG' || futuresAction === 'CLOSE_SHORT'
-                  ? 'bg-[#0ECB81] hover:bg-[#10dc8c] text-[#051810]'
-                  : 'bg-[#F6465D] hover:bg-[#ff546b] text-white'
+                  ? 'bg-[var(--qd-up)] hover:opacity-92 text-white'
+                  : 'bg-[var(--qd-down)] hover:opacity-92 text-white'
                 : side === 'BUY'
-                  ? 'bg-[#0ECB81] hover:bg-[#10dc8c] text-[#051810]'
-                  : 'bg-[#F6465D] hover:bg-[#ff546b] text-white'
+                  ? 'bg-[var(--qd-up)] hover:opacity-92 text-white'
+                  : 'bg-[var(--qd-down)] hover:opacity-92 text-white'
             }`}
           >
             {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -5063,7 +5613,7 @@ export function MarketTerminalView({
                     : `确认卖出 ${activeSymbol}`;
               })()}
             </span>
-          </button>
+          </motion.button>
 
           {/* Active Symbol Position Summary */}
           {(() => {
@@ -5260,6 +5810,11 @@ export function MarketTerminalView({
             );
           })()}
         </form>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </motion.div>
+        )}
       </aside>
 
       {immersiveMode && (
@@ -5377,108 +5932,82 @@ export function MarketTerminalView({
         onClose={() => setQuickSwitcherOpen(false)}
       />
 
-      {/* Floating / Dockable Strategy Radar Drawer (never hides Positions or Account underneath) */}
-      {radarFloatingOpen && (
-        <div
-          data-testid="radar-floating-drawer"
-          role="dialog"
-          aria-label="智能盯盘雷达悬浮窗"
-          className={`fixed z-40 right-4 bottom-4 flex flex-col rounded-lg border border-emerald-500/40 bg-[#0D1017] shadow-2xl shadow-black/75 overflow-hidden transition-all ${
-            radarFloatingMinimized
-              ? 'w-72'
-              : 'w-[min(860px,calc(100vw-2rem))] max-h-[78vh]'
-          }`}
-        >
-          <div className="px-4 py-2.5 bg-[#101520] border-b border-[#1E2534] flex items-center justify-between gap-3 shrink-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <Radar className="h-4 w-4 text-emerald-400 shrink-0" />
-              <span className="text-xs font-semibold text-white truncate">
-                智能盯盘雷达 ({radarResult?.signals.length ?? 0} 条信号 · {effectiveRadarSymbols.length}/24 标的)
-              </span>
-              {radarAutoEnabled && (
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
-              )}
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              {!radarFloatingMinimized && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBlotterTab('radar');
-                    setRadarFloatingOpen(false);
-                  }}
-                  aria-label="嵌入到底部面板"
-                  title="切回底部标签页嵌入显示"
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#283144] bg-[#151B28] hover:bg-[#1D2536] text-[11px] text-neutral-300 hover:text-white transition-colors"
-                >
-                  <PanelBottom className="h-3 w-3" />
-                  <span>嵌入底栏</span>
-                </button>
-              )}
+      {/* Lightweight Non-Blocking Price Alert & Critical Risk Toast (auto-dismisses after 7s) */}
+      <AnimatePresence>
+        {liveAlertToast && (
+          <motion.div
+            key={liveAlertToast.id}
+            data-testid="live-alert-toast"
+            role="status"
+            initial={{ opacity: 0, x: 24, scale: 0.96 }}
+            animate={{ opacity: 1, x: 0, scale: 1 }}
+            exit={{ opacity: 0, x: 18, scale: 0.97 }}
+            transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
+            className={`qd-glass-popover fixed z-50 top-15 right-4 w-80 rounded-2xl p-3.5 text-xs space-y-2 ${
+              liveAlertToast.kind === 'RADAR_RISK'
+                ? 'border-[var(--qd-down)]/50'
+                : 'border-[var(--qd-warn)]/50'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-[var(--qd-text)]">
+                {liveAlertToast.kind === 'RADAR_RISK' ? (
+                  <Radar className="h-3.5 w-3.5 text-[var(--qd-down)] shrink-0" />
+                ) : (
+                  <Bell className="h-3.5 w-3.5 text-[var(--qd-warn)] shrink-0" />
+                )}
+                <span>{liveAlertToast.title}</span>
+              </div>
               <button
                 type="button"
-                onClick={() => setRadarFloatingMinimized((v) => !v)}
-                aria-label={radarFloatingMinimized ? '展开盯盘雷达悬浮窗' : '最小化盯盘雷达悬浮窗'}
-                className="p-1 rounded border border-[#283144] bg-[#151B28] hover:bg-[#1D2536] text-neutral-300 hover:text-white transition-colors"
-              >
-                <Minimize2 className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setRadarFloatingOpen(false)}
-                aria-label="关闭盯盘雷达悬浮窗"
-                className="p-1 rounded border border-[#283144] bg-[#151B28] hover:bg-rose-500/20 text-neutral-300 hover:text-rose-200 transition-colors"
+                onClick={() => setLiveAlertToast(null)}
+                aria-label="关闭提醒通知"
+                className="text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] cursor-pointer"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
-          </div>
-
-          {!radarFloatingMinimized && (
-            <div className="overflow-y-auto flex-1">
-              <StrategyRadarPanel
-                scanResult={radarResult}
-                scanning={radarScanning}
-                autoScanEnabled={radarAutoEnabled}
-                scanTimeframe={radarTimeframe}
-                activeChartTimeframe={activeTimeframe}
-                syncChartTimeframe={radarSyncChartTf}
-                scanIntervalSec={radarIntervalSec}
-                thresholds={radarThresholds}
-                soundEnabled={radarSoundEnabled}
-                monitoredSymbols={effectiveRadarSymbols}
-                availableSymbols={radarAvailableSymbols}
-                tickers={tickers}
-                derivatives={derivativesSnapshot}
-                overlayVerdict={overlayVerdict}
-                macroBlackoutActive={macroBlackoutActive}
-                onToggleMacroBlackout={() => setMacroBlackoutActive((v) => !v)}
-                onToggleAutoScan={() => setRadarAutoEnabled((v) => !v)}
-                onToggleSyncChartTimeframe={() => setRadarSyncChartTf((v) => !v)}
-                onChangeScanTimeframe={(tf) => {
-                  setRadarSyncChartTf(false);
-                  setRadarTimeframe(tf);
+            <p className="text-[11px] text-[var(--qd-text-secondary)] leading-relaxed">
+              {liveAlertToast.detail}
+            </p>
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  handleSelectSymbolWithDefaultQty(liveAlertToast.symbol);
+                  openRightDockTab('radar');
+                  setLiveAlertToast(null);
                 }}
-                onChangeScanInterval={(sec) => setRadarIntervalSec(sec)}
-                onChangeThresholds={(next) => setRadarThresholds(next)}
-                onToggleSound={() => setRadarSoundEnabled((v) => !v)}
-                onToggleSymbol={handleToggleRadarSymbol}
-                onScanNow={() => void runRadarScan()}
-                onApplyPrefill={(prefill) => {
-                  handleApplyRadarPrefill(prefill);
-                  setRadarFloatingMinimized(true);
-                }}
-                onPinLevelOnChart={handlePinLevelFromRadar}
-                onJumpToSymbol={handleSelectSymbolWithDefaultQty}
-                onAskAiAboutSignal={(sym, prompt) => {
-                  handleAskAiAboutRadarSignal(sym, prompt);
-                  setRadarFloatingMinimized(true);
-                }}
-              />
+                className="qd-card-surface px-2.5 py-1 rounded-lg text-[11px] text-[var(--qd-text)] cursor-pointer"
+              >
+                看图
+              </button>
+              {liveAlertToast.targetPrice && (
+                <button
+                  type="button"
+                  data-solid-cta="true"
+                  onClick={() => {
+                    openRightDockTab('order');
+                    handleApplyRadarPrefill({
+                      id: `toast-${liveAlertToast.id}`,
+                      symbol: liveAlertToast.symbol,
+                      side: liveAlertToast.side ?? 'BUY',
+                      orderType: 'LIMIT',
+                      limitPrice: liveAlertToast.targetPrice!,
+                      badge: liveAlertToast.kind === 'RADAR_RISK' ? '风控减仓' : '触价提醒带入',
+                      reason: liveAlertToast.detail,
+                    });
+                    setLiveAlertToast(null);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[var(--qd-accent)] hover:bg-[var(--qd-accent-hover)] text-[11px] font-medium text-white transition-colors cursor-pointer"
+                >
+                  预填下单
+                </button>
+              )}
             </div>
-          )}
-        </div>
-      )}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

@@ -909,12 +909,48 @@ export type ChartIndicatorId =
   | 'vwap'
   | 'vpvr'
   | 'ict_structure'
+  | 'radar_plan'
+  | 'open_orders'
   | 'strategy_alerts'
   | 'sentiment_layer'
   | 'position_trades'
   | 'volume'
   | 'rsi_14'
   | 'macd_12_26_9';
+
+export interface ChartPriceAlert {
+  id: string;
+  symbol: SymbolId;
+  targetPrice: number;
+  condition: 'ABOVE' | 'BELOW';
+  label?: string;
+  note?: string;
+  source?: 'MANUAL' | 'CHART_CTX' | 'RADAR_PLAN';
+  createdAt: number;
+  createdPrice: number;
+  status: 'ACTIVE' | 'TRIGGERED';
+  triggeredAt?: number;
+  triggeredPrice?: number;
+}
+
+export interface ChartRadarPlanProjection {
+  id: string;
+  symbol: SymbolId;
+  timeframe: Timeframe;
+  direction: 'LONG' | 'SHORT';
+  title: string;
+  convictionScore: number;
+  entryPrice: number;
+  splitEntries?: RadarSplitEntry[];
+  stopLossPrice: number;
+  tp1Price?: number;
+  tp2Price?: number;
+  targetPrice: number;
+  cancelIfPriceExceeds?: number;
+  riskRewardRatio: number;
+  entryMode?: 'DIRECT' | 'PULLBACK_LIMIT';
+  tag?: string;
+}
 
 export interface ChartSelectedRegion {
   startTime: number;

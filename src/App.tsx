@@ -15,7 +15,13 @@ import { StrategyBacktestView } from './components/StrategyBacktestView';
 import { ExchangeGatewayView } from './components/ExchangeGatewayView';
 import { RiskControlView } from './components/RiskControlView';
 import { ArchitectureView } from './components/ArchitectureView';
+import { motion } from 'motion/react';
 import { ThemeSwitcher } from './components/ui/theme-switcher';
+import {
+  SPRING_TACTILE,
+  SlidingTabUnderline,
+  WorkbenchViewTransition,
+} from './components/ui/motion-primitives';
 import { useLiveVenueAccount } from './hooks/useLiveVenueAccount';
 import { runMaTrendBacktest } from './quant/backtest';
 import { applyPaperWalletTransfer } from './quant/walletTransfer';
@@ -66,6 +72,7 @@ import type {
   OrderExecuteResponse,
   OrderRecord,
   OrderRequest,
+  PositionRecord,
   RiskAuditEvent,
   RiskConfig,
   SentimentAiAnalysis,
@@ -83,7 +90,7 @@ import type {
 const SA_CUSTOM_NOTES_STORAGE_KEY = 'quantdesk_sa_custom_events_v1';
 const SENTIMENT_PROVIDERS_STORAGE_KEY = 'quantdesk_enabled_sentiment_providers_v1';
 const CUSTOM_SYMBOLS_STORAGE_KEY = 'quantdesk_custom_symbols_v1';
-const CHART_INDICATORS_STORAGE_KEY = 'quantdesk_chart_indicators_v3';
+const CHART_INDICATORS_STORAGE_KEY = 'quantdesk_chart_indicators_v4';
 const AI_MODEL_PRESET_STORAGE_KEY = 'quantdesk_ai_model_preset_v1';
 const STUDY_ALERTS_STORAGE_KEY = 'quantdesk_study_alerts_v1';
 const MANUAL_COST_STORAGE_KEY = 'quantdesk_manual_cost_basis_v1';
@@ -1326,6 +1333,8 @@ export default function App() {
   const stateRef = useRef(state);
   stateRef.current = state;
   const equityRef = useRef(totalEquityUsdt);
+  const liveAccountSnapshotRef = useRef(liveAccountSnapshot);
+  liveAccountSnapshotRef.current = liveAccountSnapshot;
   equityRef.current = totalEquityUsdt;
   const dailyPnlRef = useRef(dailyPnlPct);
   dailyPnlRef.current = dailyPnlPct;
@@ -1424,6 +1433,41 @@ export default function App() {
         }
       }
 
+      const liveSnap = liveAccountSnapshotRef.current;
+      const useLiveRiskCtx =
+        mode === 'LIVE' &&
+        Boolean(liveSnap?.ok) &&
+        typeof liveSnap?.totalEquityUsd === 'number' &&
+        liveSnap.totalEquityUsd > 0;
+      const effectiveRiskEquityUsd = useLiveRiskCtx
+        ? liveSnap!.totalEquityUsd!
+        : equityRef.current;
+      const effectiveRiskPositions: PositionRecord[] = useLiveRiskCtx
+        ? (liveSnap!.positions ?? [])
+            .filter((p) => Number.isFinite(p.quantity) && Math.abs(p.quantity) > 0)
+            .map((p) => {
+              const absQty = Math.abs(p.quantity);
+              const inferredPrice =
+                p.avgEntryPrice > 0
+                  ? p.avgEntryPrice
+                  : p.marketValue && p.marketValue > 0 && absQty > 0
+                    ? p.marketValue / absQty
+                    : (priceMapRef.current[p.symbol as SymbolId] ?? 0);
+              return {
+                symbol: p.symbol as SymbolId,
+                exchange: liveSnap!.venueId,
+                side: p.side === 'SHORT' ? 'SHORT' : 'LONG',
+                marketType: p.marketType,
+                leverage: p.leverage,
+                quantity: absQty,
+                avgEntryPrice: inferredPrice,
+                stopLossPrice: 0,
+                takeProfitPrice: 0,
+                openedAt: now,
+              };
+            })
+        : cur.positions;
+
       let serverResult: OrderExecuteResponse | null = null;
       try {
         const res = await fetch('/api/orders/execute', {
@@ -1447,9 +1491,9 @@ export default function App() {
             executionMode: mode,
             source: finalReq.source,
             riskContext: {
-              accountEquityUsdt: equityRef.current,
+              accountEquityUsdt: effectiveRiskEquityUsd,
               dailyPnlPct: dailyPnlRef.current,
-              positions: cur.positions,
+              positions: effectiveRiskPositions,
               riskConfig: cur.riskConfig,
               circuitBreakerTripped: cur.circuitBreakerTripped,
             },
@@ -2116,9 +2160,9 @@ export default function App() {
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? '实时盯盘';
 
   return (
-    <div className="min-h-screen bg-[var(--qd-bg)] text-[var(--qd-text)] flex flex-col">
-      {/* Clean Three-Zone TradingView-Inspired Top Bar */}
-      <header className="border-b border-[var(--qd-border)] bg-[var(--qd-surface)] shrink-0">
+    <div className="min-h-screen qd-workbench-canvas text-[var(--qd-text)] flex flex-col">
+      {/* Luxury Translucent Three-Zone Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-[var(--qd-border)] bg-[var(--qd-header-bg)] backdrop-blur-xl shrink-0">
         <div className="h-13 px-4 lg:px-6 flex items-center justify-between gap-6">
           <a
             href="#terminal"
@@ -2126,15 +2170,20 @@ export default function App() {
               e.preventDefault();
               setActiveTab('terminal');
             }}
-            className="text-base font-bold tracking-tight text-[var(--qd-text)] whitespace-nowrap shrink-0 flex items-center gap-2"
+            className="text-base font-bold tracking-tight text-[var(--qd-text)] whitespace-nowrap shrink-0 flex items-center gap-2.5 group"
           >
-            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-[var(--qd-accent)]" aria-hidden="true" />
-            <span>QuantDesk</span>
+            <span
+              className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--qd-accent-soft)] border border-[var(--qd-accent)]/35 transition-transform duration-200 group-hover:scale-105"
+              aria-hidden="true"
+            >
+              <span className="h-2 w-2 rounded-[2px] bg-[var(--qd-accent)]" />
+            </span>
+            <span className="tracking-[-0.02em]">QuantDesk</span>
           </a>
 
           <nav
             aria-label="主功能导航"
-            className="hidden md:flex items-center gap-7"
+            className="hidden md:flex items-center gap-6"
           >
             {NAV_ITEMS.map((item) => {
               const active = activeTab === item.id;
@@ -2143,13 +2192,14 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`py-3.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`relative py-3.5 text-[13.5px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
-                      ? 'border-[var(--qd-accent)] text-[var(--qd-text)]'
-                      : 'border-transparent text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                      ? 'text-[var(--qd-text)]'
+                      : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                   }`}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {active && <SlidingTabUnderline layoutId="app-desktop-nav-underline" />}
                 </button>
               );
             })}
@@ -2158,25 +2208,31 @@ export default function App() {
           <div className="flex items-center gap-2.5 shrink-0">
             <ThemeSwitcher />
             {state.circuitBreakerTripped ? (
-              <button
+              <motion.button
                 type="button"
                 data-solid-cta="true"
+                whileHover={{ y: -0.5 }}
+                whileTap={{ scale: 0.96 }}
+                transition={SPRING_TACTILE}
                 onClick={handleResetCircuitBreaker}
-                className="inline-flex items-center gap-1.5 h-7 px-3 rounded-md bg-[var(--qd-up)] hover:opacity-90 text-xs font-semibold text-white transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-[var(--qd-up)] hover:opacity-90 text-xs font-semibold text-white transition-opacity whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>解除熔断</span>
-              </button>
+              </motion.button>
             ) : (
-              <button
+              <motion.button
                 type="button"
                 data-solid-cta="true"
+                whileHover={{ y: -0.5 }}
+                whileTap={{ scale: 0.96 }}
+                transition={SPRING_TACTILE}
                 onClick={handleTriggerKillSwitch}
-                className="inline-flex items-center gap-1.5 h-7 px-3 rounded-md bg-[var(--qd-down)] hover:opacity-90 text-xs font-semibold text-white transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-[var(--qd-down)] hover:opacity-90 text-xs font-semibold text-white transition-opacity whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
               >
                 <AlertOctagon className="h-3.5 w-3.5" />
                 <span>紧急熔断平仓</span>
-              </button>
+              </motion.button>
             )}
           </div>
         </div>
@@ -2193,13 +2249,14 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                className={`relative py-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   active
-                    ? 'border-[var(--qd-accent)] text-[var(--qd-text)]'
-                    : 'border-transparent text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                    ? 'text-[var(--qd-text)]'
+                    : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                 }`}
               >
-                {item.label}
+                <span>{item.label}</span>
+                {active && <SlidingTabUnderline layoutId="app-mobile-nav-underline" />}
               </button>
             );
           })}
@@ -2224,7 +2281,8 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 flex flex-col" aria-label={activeNavLabel}>
+      <main className="flex-1 flex flex-col min-h-0" aria-label={activeNavLabel}>
+        <WorkbenchViewTransition viewKey={activeTab}>
         {activeTab === 'terminal' && (
           <MarketTerminalView
             activeSymbol={state.activeSymbol}
@@ -2408,6 +2466,7 @@ export default function App() {
         )}
 
         {activeTab === 'architecture' && <ArchitectureView />}
+        </WorkbenchViewTransition>
       </main>
     </div>
   );

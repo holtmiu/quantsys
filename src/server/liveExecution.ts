@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
-import { buildVenueCatalog, normalizeVenueOrder } from '../quant/venues.ts';
+import {
+  buildVenueCatalog,
+  isBinanceTradFiUsSymbol,
+  mapToBinanceFuturesSymbol,
+  normalizeVenueOrder,
+} from '../quant/venues.ts';
 import { validateOrderRisk } from '../quant/risk.ts';
 import { getSymbolMeta, isPerpetualSymbol } from '../quant/marketGenerator.ts';
 import { computePositionCostBasis } from '../quant/positionCost.ts';
@@ -2754,7 +2759,28 @@ export async function executeUnifiedOrder(
       ? ` · ${safeTp !== undefined ? `止盈 ${safeTp.toFixed(meta.precision)}` : ''}${safeTp !== undefined && safeSl !== undefined ? ' / ' : ''}${safeSl !== undefined ? `止损 ${safeSl.toFixed(meta.precision)}` : ''}`
       : '';
 
-  // 2. Paper mode or built-in paper engine -> resting LIMIT order or immediate fill
+  // 2. Guard: LIVE mode must NEVER silently fall back to Paper simulation
+  if (params.executionMode === 'LIVE' && params.venueId === 'paper') {
+    return {
+      approved: false,
+      executed: false,
+      executionChannel: 'LIVE_API',
+      clientOrderId,
+      nativeSymbol: normalized.nativeSymbol,
+      normalizedQty: finalQty,
+      filledPrice: params.price,
+      fee: 0,
+      status: 'REJECTED',
+      rejectCode: 'PAPER_VENUE_IN_LIVE_MODE',
+      marketType: effectiveMarketType,
+      futuresAction: effectiveFuturesAction,
+      leverage: effectiveLeverage,
+      message:
+        '当前为「真实 API 下单」模式，但执行通道仍选择了「模拟撮合引擎 (Paper)」，系统已拦截且不会静默降级为模拟单。请切换至已配置的实盘通道（如 Binance 币安）后再提交。',
+    };
+  }
+
+  // 2b. Paper mode -> resting LIMIT order or immediate fill
   if (params.executionMode === 'PAPER' || params.venueId === 'paper') {
     const isPendingLimit =
       params.type === 'LIMIT' &&
@@ -2861,6 +2887,24 @@ export async function executeUnifiedOrder(
     if (params.venueId === 'binance') {
       const apiKey = sanitizeSecret(env.BINANCE_API_KEY);
       const apiSecret = sanitizeSecret(env.BINANCE_API_SECRET);
+
+      if (effectiveMarketType === 'SPOT' && isBinanceTradFiUsSymbol(params.symbol)) {
+        const tradFiSym = mapToBinanceFuturesSymbol(params.symbol);
+        return {
+          approved: false,
+          executed: false,
+          executionChannel: targetChannel,
+          clientOrderId,
+          nativeSymbol: tradFiSym,
+          normalizedQty: finalQty,
+          filledPrice: params.price,
+          fee: 0,
+          status: 'REJECTED',
+          rejectCode: 'BINANCE_US_EQUITY_REQUIRES_FUTURES',
+          marketType: 'SPOT',
+          message: `Binance 美股标的 ${params.symbol} 需通过 U本位美股永续合约 (${tradFiSym}) 下单，不支持现货直连。请将交易类型切换为「永续合约 · 做多/做空」后重试。`,
+        };
+      }
 
       if (effectiveMarketType === 'FUTURES') {
         const futuresCfg = resolveBinanceFuturesConfig(env);

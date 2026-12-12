@@ -18,9 +18,13 @@ import {
 } from 'lightweight-charts';
 import {
   BarChartHorizontal,
+  Bell,
   Brush,
+  Check,
   Crosshair,
   Expand,
+  Eye,
+  EyeOff,
   GitCommitHorizontal,
   Layers,
   Maximize2,
@@ -33,6 +37,8 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import { EASE_OUT_EXPO } from './ui/motion-primitives';
 import {
   calculateBollingerBands,
   calculateEMA,
@@ -53,7 +59,9 @@ import type {
   Candle,
   ChartAiPriceLevel,
   ChartIndicatorId,
+  ChartPriceAlert,
   ChartQuickOrderIntent,
+  ChartRadarPlanProjection,
   ChartSelectedRegion,
   ExecutionMode,
   IctAnalysisResult,
@@ -110,6 +118,13 @@ interface TradingViewChartProps {
   showSentimentLayer?: boolean;
   selectedEventId?: string | null;
   aiPinnedLevel?: ChartAiPriceLevel | null;
+  /** TradingView-style active trade plan projection for current symbol */
+  radarPlanProjection?: ChartRadarPlanProjection | null;
+  onClearRadarPlanProjection?: () => void;
+  /** Interactive price alerts for the active symbol */
+  priceAlerts?: ChartPriceAlert[];
+  onAddPriceAlert?: (price: number, condition: 'ABOVE' | 'BELOW') => void;
+  onDeletePriceAlert?: (alertId: string) => void;
   /** Friday 21:00 UTC CME close anchor price (weekend gap magnet reference line) */
   cmeReferencePrice?: number | null;
   brushMode?: boolean;
@@ -156,6 +171,7 @@ const EMPTY_MARKERS: SignalMarker[] = [];
 const EMPTY_SENTIMENT_EVENTS: AnchoredSentimentEvent[] = [];
 const EMPTY_POSITION_FILLS: AnchoredTradeFill[] = [];
 const EMPTY_OPEN_ORDERS: OrderRecord[] = [];
+const EMPTY_PRICE_ALERTS: ChartPriceAlert[] = [];
 
 const FIB_LEVELS = [
   { ratio: 0, label: '0%', color: '#787B86' },
@@ -210,6 +226,11 @@ export function TradingViewChart({
   showSentimentLayer = false,
   selectedEventId = null,
   aiPinnedLevel = null,
+  radarPlanProjection = null,
+  onClearRadarPlanProjection,
+  priceAlerts = EMPTY_PRICE_ALERTS,
+  onAddPriceAlert,
+  onDeletePriceAlert,
   cmeReferencePrice = null,
   brushMode = false,
   selectedRegion = null,
@@ -311,6 +332,13 @@ export function TradingViewChart({
   const [activeRangeKey, setActiveRangeKey] = useState<'1M' | '3M' | '6M' | '1Y' | '3Y' | 'ALL' | null>(null);
   const [hoveredEvents, setHoveredEvents] = useState<AnchoredSentimentEvent[]>([]);
   const [hoveredTradeFills, setHoveredTradeFills] = useState<AnchoredTradeFill[]>([]);
+  const [cleanChartMode, setCleanChartMode] = useState(false);
+  const [layerMenuOpen, setLayerMenuOpen] = useState(false);
+  const layerMenuRef = useRef<HTMLDivElement | null>(null);
+  const [newsRailDots, setNewsRailDots] = useState<
+    Array<{ x: number; primary: AnchoredSentimentEvent; count: number; isSelected: boolean }>
+  >([]);
+  const [hoveredRailEvent, setHoveredRailEvent] = useState<AnchoredSentimentEvent | null>(null);
 
   // Brush dragging pixel coordinates (relative to chart canvas wrapper)
   const [dragBox, setDragBox] = useState<{
@@ -332,14 +360,64 @@ export function TradingViewChart({
   const showRsi = indicatorSet.has('rsi_14');
   const showMacd = indicatorSet.has('macd_12_26_9');
   const showPositionLayer = indicatorSet.has('position_trades');
+  const showOpenOrdersLayer = indicatorSet.has('open_orders');
+  const showRadarPlanLayer = indicatorSet.has('radar_plan');
+
+  const effectiveShowPositionLayer = !cleanChartMode && showPositionLayer;
+  const effectiveShowOpenOrdersLayer = !cleanChartMode && showOpenOrdersLayer;
+  const effectiveShowMarkers = !cleanChartMode && showMarkers;
+  const effectiveShowIctLayer = !cleanChartMode && showIctLayer;
+  const effectiveShowSentimentLayer = !cleanChartMode && showSentimentLayer;
+  const effectiveShowRadarPlan = !cleanChartMode && showRadarPlanLayer;
+
+  const activeSymbolPlan = useMemo(() => {
+    if (!radarPlanProjection || !symbol) return null;
+    return radarPlanProjection.symbol === symbol ? radarPlanProjection : null;
+  }, [radarPlanProjection, symbol]);
+
+  const activeSymbolAlerts = useMemo(() => {
+    if (!symbol) return EMPTY_PRICE_ALERTS;
+    return priceAlerts.filter((a) => a.symbol === symbol && a.status === 'ACTIVE');
+  }, [priceAlerts, symbol]);
 
   const showVpvrRef = useRef(showVpvr);
   showVpvrRef.current = showVpvr;
+  const cleanChartModeRef = useRef(cleanChartMode);
+  cleanChartModeRef.current = cleanChartMode;
+  const activeSymbolPlanRef = useRef(activeSymbolPlan);
+  activeSymbolPlanRef.current = effectiveShowRadarPlan ? activeSymbolPlan : null;
+  const activeSymbolAlertsRef = useRef(activeSymbolAlerts);
+  activeSymbolAlertsRef.current = cleanChartMode ? EMPTY_PRICE_ALERTS : activeSymbolAlerts;
+  const showNewsRailRef = useRef(effectiveShowSentimentLayer);
+  showNewsRailRef.current = effectiveShowSentimentLayer;
+  const sentimentEventsRef = useRef(sentimentEvents);
+  sentimentEventsRef.current = sentimentEvents;
+  const selectedEventIdRef = useRef(selectedEventId);
+  selectedEventIdRef.current = selectedEventId;
+  const newsRailSigRef = useRef('');
+
+  useEffect(() => {
+    if (!layerMenuOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      if (layerMenuRef.current && layerMenuRef.current.contains(ev.target as Node)) return;
+      setLayerMenuOpen(false);
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setLayerMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [layerMenuOpen]);
 
   // Reset pending drawing on symbol change or brushMode activation
   useEffect(() => {
     setPendingAnchor(null);
     setPreviewCursor(null);
+    setHoveredRailEvent(null);
   }, [symbolKey, brushMode]);
 
   useEffect(() => {
@@ -731,12 +809,271 @@ export function TradingViewChart({
       ctx.restore();
     };
 
-    // 2. Render saved drawings
+    // 2. Render TradingView-style Active Trade Plan Projection Box (Risk / Reward Zones)
+    const plan = activeSymbolPlanRef.current;
+    if (plan && list.length > 0) {
+      const yEntry = series.priceToCoordinate(plan.entryPrice);
+      const ySl = series.priceToCoordinate(plan.stopLossPrice);
+      const tpFinalPrice = plan.tp2Price ?? plan.targetPrice;
+      const yTpFinal = series.priceToCoordinate(tpFinalPrice);
+      const yTp1 = plan.tp1Price ? series.priceToCoordinate(plan.tp1Price) : null;
+
+      if (yEntry !== null && ySl !== null && yTpFinal !== null) {
+        ctx.save();
+        const anchorIdx = Math.max(0, list.length - 14);
+        const rawStartX = timeToX(list[anchorIdx].time);
+        const boxLeft = Math.max(
+          Math.min(plotRight - 148, plotRight * 0.56),
+          Math.min(plotRight - 110, rawStartX ?? plotRight * 0.65)
+        );
+        const boxW = Math.max(72, plotRight - boxLeft - 2);
+
+        const drawPlanTag = (
+          text: string,
+          yCoord: number,
+          bgColor: string,
+          textColor: string,
+          alignLeft = false
+        ) => {
+          if (yCoord < 10 || yCoord > plotBottom - 10) return;
+          ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+          const tw = ctx.measureText(text).width + 10;
+          const bx = alignLeft ? boxLeft + 4 : Math.max(boxLeft + 4, plotRight - tw - 4);
+          const by = Math.max(4, Math.min(plotBottom - 18, yCoord - 8));
+          ctx.fillStyle = bgColor;
+          ctx.fillRect(bx, by, tw, 16);
+          ctx.fillStyle = textColor;
+          ctx.textAlign = 'left';
+          ctx.fillText(text, bx + 5, by + 11.5);
+        };
+
+        // Reward Zone (Entry -> TP2 / Target)
+        const rewardTop = Math.min(yEntry, yTpFinal);
+        const rewardH = Math.max(2, Math.abs(yTpFinal - yEntry));
+        ctx.fillStyle = 'rgba(38, 166, 154, 0.13)';
+        ctx.fillRect(boxLeft, rewardTop, boxW, rewardH);
+
+        // Risk Zone (Entry -> SL)
+        const riskTop = Math.min(yEntry, ySl);
+        const riskH = Math.max(2, Math.abs(ySl - yEntry));
+        ctx.fillStyle = 'rgba(239, 83, 80, 0.13)';
+        ctx.fillRect(boxLeft, riskTop, boxW, riskH);
+
+        // Subtle vertical anchor guide on left of projection box
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(boxLeft) + 0.5, Math.min(rewardTop, riskTop));
+        ctx.lineTo(Math.round(boxLeft) + 0.5, Math.max(rewardTop + rewardH, riskTop + riskH));
+        ctx.stroke();
+
+        // TP2 / Target Border
+        ctx.setLineDash([]);
+        ctx.strokeStyle = '#26A69A';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(boxLeft, Math.round(yTpFinal) + 0.5);
+        ctx.lineTo(plotRight, Math.round(yTpFinal) + 0.5);
+        ctx.stroke();
+        drawPlanTag(
+          `${plan.tp2Price ? 'TP2' : 'TP'} ${fmtPx(tpFinalPrice)} · ${plan.riskRewardRatio.toFixed(1)}R`,
+          yTpFinal,
+          '#11352F',
+          '#4ADE80'
+        );
+
+        // TP1 Intermediate Dashed Line
+        if (yTp1 !== null && Math.abs(yTp1 - yTpFinal) > 16) {
+          ctx.strokeStyle = 'rgba(38, 166, 154, 0.85)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(boxLeft, Math.round(yTp1) + 0.5);
+          ctx.lineTo(plotRight, Math.round(yTp1) + 0.5);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          drawPlanTag(`TP1 ${fmtPx(plan.tp1Price!)}`, yTp1, '#0F2A26', '#5EEAD4');
+        }
+
+        // SL Border
+        ctx.setLineDash([]);
+        ctx.strokeStyle = '#EF5350';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(boxLeft, Math.round(ySl) + 0.5);
+        ctx.lineTo(plotRight, Math.round(ySl) + 0.5);
+        ctx.stroke();
+        drawPlanTag(`SL ${fmtPx(plan.stopLossPrice)}`, ySl, '#3A1518', '#FCA5A5');
+
+        // Entry Ray (or split entries)
+        ctx.strokeStyle = '#38BDF8';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(boxLeft, Math.round(yEntry) + 0.5);
+        ctx.lineTo(plotRight, Math.round(yEntry) + 0.5);
+        ctx.stroke();
+        drawPlanTag(
+          `${plan.direction === 'LONG' ? '多' : '空'}入场 ${fmtPx(plan.entryPrice)}`,
+          yEntry,
+          '#102840',
+          '#7DD3FC',
+          true
+        );
+
+        if (plan.splitEntries && plan.splitEntries.length >= 2) {
+          for (const tr of plan.splitEntries) {
+            const yTr = series.priceToCoordinate(tr.price);
+            if (yTr === null || Math.abs(yTr - yEntry) < 12) continue;
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(boxLeft, Math.round(yTr) + 0.5);
+            ctx.lineTo(plotRight, Math.round(yTr) + 0.5);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            drawPlanTag(
+              `${tr.tranche}档(${tr.ratioPct}%) ${fmtPx(tr.price)}`,
+              yTr,
+              '#0F1F33',
+              '#BAE6FD',
+              true
+            );
+          }
+        }
+
+        // Optional Cancel-If-Exceeds Invalidation Ray
+        if (plan.cancelIfPriceExceeds && Number.isFinite(plan.cancelIfPriceExceeds)) {
+          const yCancel = series.priceToCoordinate(plan.cancelIfPriceExceeds);
+          if (yCancel !== null && yCancel >= 12 && yCancel <= plotBottom - 12) {
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.75)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([2, 3]);
+            ctx.beginPath();
+            ctx.moveTo(boxLeft, Math.round(yCancel) + 0.5);
+            ctx.lineTo(plotRight, Math.round(yCancel) + 0.5);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            drawPlanTag(`失效取消 ${fmtPx(plan.cancelIfPriceExceeds)}`, yCancel, '#2F220B', '#FCD34D', true);
+          }
+        }
+
+        ctx.restore();
+      }
+    }
+
+    // 3. Render Active Price Alerts (🔔) cleanly across plot (left-edge badges, zero right-axis clutter)
+    const activeAlerts = activeSymbolAlertsRef.current;
+    if (activeAlerts.length > 0) {
+      ctx.save();
+      for (const alert of activeAlerts.slice(0, 8)) {
+        const y = series.priceToCoordinate(alert.targetPrice);
+        if (y === null || y < 12 || y > plotBottom - 12) continue;
+        const isUp = alert.condition === 'ABOVE';
+        const strokeCol = isUp ? 'rgba(245, 158, 11, 0.85)' : 'rgba(56, 189, 248, 0.85)';
+        const bgCol = isUp ? 'rgba(46, 32, 9, 0.92)' : 'rgba(12, 34, 54, 0.92)';
+        const txtCol = isUp ? '#FCD34D' : '#7DD3FC';
+
+        ctx.strokeStyle = strokeCol;
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(0, Math.round(y) + 0.5);
+        ctx.lineTo(plotRight, Math.round(y) + 0.5);
+        ctx.stroke();
+
+        const tag = `${isUp ? '▲' : '▼'} ${alert.label ? `${alert.label} ` : ''}${fmtPx(alert.targetPrice)}`;
+        ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+        const tw = ctx.measureText(tag).width + 12;
+        const by = Math.max(4, Math.min(plotBottom - 18, y - 8));
+        ctx.setLineDash([]);
+        ctx.fillStyle = bgCol;
+        ctx.fillRect(8, by, tw, 16);
+        ctx.strokeStyle = strokeCol;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(8.5, by + 0.5, tw - 1, 15);
+        ctx.fillStyle = txtCol;
+        ctx.textAlign = 'left';
+        ctx.fillText(tag, 14, by + 11.5);
+      }
+      ctx.restore();
+    }
+
+    // 4. Render Bottom-Edge News Event Timeline Rail (completely off candlesticks!)
+    if (showNewsRailRef.current && sentimentEventsRef.current.length > 0) {
+      const grouped = new Map<number, AnchoredSentimentEvent[]>();
+      for (const ev of sentimentEventsRef.current) {
+        if (!ev.inChartWindow || ev.anchoredCandleTime === null) continue;
+        const arr = grouped.get(ev.anchoredCandleTime) ?? [];
+        arr.push(ev);
+        grouped.set(ev.anchoredCandleTime, arr);
+      }
+
+      const railY = plotBottom - 9;
+      ctx.save();
+      ctx.fillStyle = 'rgba(13, 17, 26, 0.72)';
+      ctx.fillRect(0, plotBottom - 18, plotRight, 18);
+      ctx.strokeStyle = 'rgba(42, 46, 57, 0.85)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, plotBottom - 18 + 0.5);
+      ctx.lineTo(plotRight, plotBottom - 18 + 0.5);
+      ctx.stroke();
+
+      const nextDots: Array<{
+        x: number;
+        primary: AnchoredSentimentEvent;
+        count: number;
+        isSelected: boolean;
+      }> = [];
+
+      const sortedEntries = Array.from(grouped.entries()).sort((a, b) => a[0] - b[0]);
+      for (const [barTime, list] of sortedEntries) {
+        const x = timeToX(barTime);
+        if (x === null || x < 8 || x > plotRight - 8) continue;
+        const primary = list.find((e) => e.id === selectedEventIdRef.current) ?? list[0];
+        const isSelected = list.some((e) => e.id === selectedEventIdRef.current);
+        const pol = primary.aiAnalysis?.polarity ?? primary.baselinePolarity;
+        const dotColor = isSelected
+          ? '#3B82F6'
+          : pol === 'BULLISH'
+            ? '#26A69A'
+            : pol === 'BEARISH'
+              ? '#EF5350'
+              : '#94A3B8';
+
+        ctx.beginPath();
+        ctx.arc(x, railY, isSelected ? 4.5 : 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = dotColor;
+        ctx.fill();
+        if (isSelected) {
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+        }
+        nextDots.push({ x, primary, count: list.length, isSelected });
+      }
+      ctx.restore();
+
+      const dotSig = nextDots
+        .map((d) => `${Math.round(d.x)}:${d.primary.id}:${d.isSelected ? 1 : 0}`)
+        .join('|');
+      if (dotSig !== newsRailSigRef.current) {
+        newsRailSigRef.current = dotSig;
+        setNewsRailDots(nextDots);
+      }
+    } else if (newsRailSigRef.current !== '') {
+      newsRailSigRef.current = '';
+      setNewsRailDots([]);
+    }
+
+    // 5. Render saved drawings
     for (const d of drawingsRef.current) {
       drawSingleShape(d, false);
     }
 
-    // 3. Render live preview while drawing 2-point tools
+    // 6. Render live preview while drawing 2-point tools
     const anchor = pendingAnchorRef.current;
     const cursor = previewCursorRef.current;
     const tool = activeToolRef.current;
@@ -763,7 +1100,22 @@ export function TradingViewChart({
 
   useEffect(() => {
     scheduleOverlayRedraw();
-  }, [drawings, pendingAnchor, previewCursor, showVpvr, candles, precision, scheduleOverlayRedraw]);
+  }, [
+    drawings,
+    pendingAnchor,
+    previewCursor,
+    showVpvr,
+    cleanChartMode,
+    effectiveShowRadarPlan,
+    activeSymbolPlan,
+    activeSymbolAlerts,
+    effectiveShowSentimentLayer,
+    sentimentEvents,
+    selectedEventId,
+    candles,
+    precision,
+    scheduleOverlayRedraw,
+  ]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -1095,7 +1447,7 @@ export function TradingViewChart({
     vwapSeries.setData(showVwap ? toLineData(vwapArr) : []);
 
     const barMap = new Map<number, AnchoredSentimentEvent[]>();
-    if (showSentimentLayer) {
+    if (effectiveShowSentimentLayer) {
       for (const ev of sentimentEvents) {
         if (!ev.inChartWindow || ev.anchoredCandleTime === null) continue;
         const list = barMap.get(ev.anchoredCandleTime) ?? [];
@@ -1106,7 +1458,7 @@ export function TradingViewChart({
     eventByBarTimeRef.current = barMap;
 
     const fillsByBar = new Map<number, AnchoredTradeFill[]>();
-    if (showPositionLayer) {
+    if (effectiveShowPositionLayer) {
       for (const fill of positionFills) {
         if (!fill.inChartWindow || fill.anchoredCandleTime === null) continue;
         const list = fillsByBar.get(fill.anchoredCandleTime) ?? [];
@@ -1140,7 +1492,8 @@ export function TradingViewChart({
       });
     }
 
-    if (showPositionLayer && fillsByBar.size > 0) {
+    // Compact historical trade fills (minimal clean triangles — full breakdown on crosshair hover!)
+    if (effectiveShowPositionLayer && fillsByBar.size > 0) {
       const sortedFillBars = Array.from(fillsByBar.entries()).sort((a, b) => a[0] - b[0]);
       for (const [barTime, barFills] of sortedFillBars) {
         const bIdx = candleIndexByTime.get(barTime);
@@ -1150,9 +1503,6 @@ export function TradingViewChart({
         const sells = barFills.filter((f) => f.side === 'SELL');
 
         if (buys.length > 0) {
-          const primary = buys[0];
-          const actMeta = POSITION_ACTION_META[primary.action];
-          const tag = buys.length > 1 ? `B×${buys.length}` : actMeta.shortLabel;
           combinedMarkers.push({
             _sortTime: barTime,
             time: barTime as UTCTimestamp,
@@ -1160,14 +1510,11 @@ export function TradingViewChart({
             color: '#26A69A',
             shape: 'arrowUp',
             size: 1,
-            text: tag,
+            text: buys.length > 1 ? `B×${buys.length}` : '',
           });
         }
 
         if (sells.length > 0) {
-          const primary = sells[sells.length - 1];
-          const actMeta = POSITION_ACTION_META[primary.action];
-          const tag = sells.length > 1 ? `S×${sells.length}` : actMeta.shortLabel;
           combinedMarkers.push({
             _sortTime: barTime,
             time: barTime as UTCTimestamp,
@@ -1175,21 +1522,34 @@ export function TradingViewChart({
             color: '#EF5350',
             shape: 'arrowDown',
             size: 1,
-            text: tag,
+            text: sells.length > 1 ? `S×${sells.length}` : '',
           });
         }
       }
     }
 
-    if (showMarkers) {
-      const visibleStrategyMarkers = markers.length > 28 ? markers.slice(-28) : markers;
+    // Opt-in strategy backtest markers (capped to 12 most recent, concise labels, generous spacing)
+    if (effectiveShowMarkers) {
+      const visibleStrategyMarkers = markers.length > 12 ? markers.slice(-12) : markers;
       for (const m of visibleStrategyMarkers) {
         const bIdx = candleIndexByTime.get(m.time);
-        if (bIdx !== undefined && isNearOccupied(bIdx, 2)) continue;
+        if (bIdx !== undefined && isNearOccupied(bIdx, 4)) continue;
         if (bIdx !== undefined) occupiedBarIndices.push(bIdx);
         const isLongCloseOnly =
           m.type === 'SELL' && (m.label.includes('平多') || m.label.includes('平仓'));
         const isShortCloseOnly = m.type === 'SELL' && m.label.includes('平空');
+        const compactLabel =
+          m.type === 'BUY'
+            ? '多'
+            : m.type === 'TAKE_PROFIT'
+              ? 'TP'
+              : m.type === 'STOP_LOSS'
+                ? 'SL'
+                : isLongCloseOnly
+                  ? '平多'
+                  : isShortCloseOnly
+                    ? '平空'
+                    : '空';
         combinedMarkers.push({
           _sortTime: m.time,
           time: m.time as UTCTimestamp,
@@ -1204,12 +1564,12 @@ export function TradingViewChart({
                   : '#EF5350',
           shape: m.type === 'BUY' || isShortCloseOnly ? 'arrowUp' : 'arrowDown',
           size: 1,
-          text: m.label,
+          text: compactLabel,
         });
       }
     }
 
-    if (showIctLayer && ictAnalysis) {
+    if (effectiveShowIctLayer && ictAnalysis) {
       const recentStructs = ictAnalysis.structureEvents.slice(-2);
       for (const ev of recentStructs) {
         const bIdx = candleIndexByTime.get(ev.time);
@@ -1250,43 +1610,8 @@ export function TradingViewChart({
       }
     }
 
-    if (showSentimentLayer) {
-      const sortedBars = Array.from(barMap.entries()).sort((a, b) => a[0] - b[0]);
-      let lastLabeledIdx = -999;
-
-      for (const [barTime, list] of sortedBars) {
-        const primary = list.find((e) => e.id === selectedEventId) ?? list[0];
-        const polarity = primary.aiAnalysis?.polarity ?? primary.baselinePolarity;
-        const isSelected = list.some((e) => e.id === selectedEventId);
-        const barIdx = candleIndexByTime.get(barTime) ?? 0;
-
-        const color = isSelected
-          ? '#2962FF'
-          : polarity === 'BULLISH'
-            ? '#26A69A'
-            : polarity === 'BEARISH'
-              ? '#EF5350'
-              : '#9598A1';
-
-        const showLabel = isSelected || (barIdx - lastLabeledIdx >= 10 && !isNearOccupied(barIdx, 4));
-        let labelText = '';
-        if (showLabel) {
-          const tag = polarity === 'BULLISH' ? '多' : polarity === 'BEARISH' ? '空' : '讯';
-          labelText = list.length > 1 ? `SA${tag}+${list.length - 1}` : `SA${tag}`;
-          lastLabeledIdx = barIdx;
-        }
-
-        combinedMarkers.push({
-          _sortTime: barTime,
-          time: barTime as UTCTimestamp,
-          position: polarity === 'BULLISH' ? 'belowBar' : 'aboveBar',
-          color,
-          shape: 'circle',
-          size: isSelected ? 2 : 1,
-          text: labelText,
-        });
-      }
-    }
+    // NOTE: Sentiment/News events are now rendered on the sleek 18px bottom timeline rail
+    // inside overlayCanvasRef — zero invasive circle markers crowding candlesticks!
 
     combinedMarkers.sort((a, b) => a._sortTime - b._sortTime);
     markerPlugin.setMarkers(combinedMarkers.map(({ _sortTime: _ignored, ...rest }) => rest));
@@ -1314,14 +1639,14 @@ export function TradingViewChart({
     };
 
     if (
-      showPositionLayer &&
+      effectiveShowPositionLayer &&
       positionCostPrice !== null &&
       Number.isFinite(positionCostPrice) &&
       positionCostPrice > 0
     ) {
       const diffPct = ((lastClose - positionCostPrice) / positionCostPrice) * 100;
       const inProfit = diffPct >= 0;
-      const sourceTag = positionCostSource === 'MANUAL' ? '校准成本' : '成本均价';
+      const sourceTag = positionCostSource === 'MANUAL' ? '校准成本' : '均价';
       addLine(
         {
           price: positionCostPrice,
@@ -1335,68 +1660,74 @@ export function TradingViewChart({
       );
     }
 
-    if (takeProfitPrice !== null && Number.isFinite(takeProfitPrice) && takeProfitPrice > 0) {
-      addLine(
-        {
-          price: takeProfitPrice,
-          color: '#26A69A',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          axisLabelVisible: true,
-          title: 'TP 止盈',
-        },
-        true
-      );
-    }
-
-    if (stopLossPrice !== null && Number.isFinite(stopLossPrice) && stopLossPrice > 0) {
-      addLine(
-        {
-          price: stopLossPrice,
-          color: '#EF5350',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          axisLabelVisible: true,
-          title: 'SL 止损',
-        },
-        true
-      );
-    }
-
-    if (openOrders.length > 0) {
-      for (const ord of openOrders.slice(0, 6)) {
-        if (!Number.isFinite(ord.price) || ord.price <= 0) continue;
-        const isLongSide =
-          ord.futuresAction === 'OPEN_LONG' ||
-          ord.futuresAction === 'CLOSE_SHORT' ||
-          (!ord.futuresAction && ord.side === 'BUY');
-        const label =
-          ord.marketType === 'FUTURES' && ord.futuresAction
-            ? ord.futuresAction === 'OPEN_LONG'
-              ? `开多 ${ord.quantity}`
-              : ord.futuresAction === 'OPEN_SHORT'
-                ? `开空 ${ord.quantity}`
-                : ord.futuresAction === 'CLOSE_LONG'
-                  ? `平多 ${ord.quantity}`
-                  : `平空 ${ord.quantity}`
-            : ord.side === 'BUY'
-              ? `限买 ${ord.quantity}`
-              : `限卖 ${ord.quantity}`;
+    // Gate TP/SL & active resting limit order lines behind open_orders layer so the trader can keep candles spotless
+    if (effectiveShowOpenOrdersLayer) {
+      if (takeProfitPrice !== null && Number.isFinite(takeProfitPrice) && takeProfitPrice > 0) {
         addLine(
           {
-            price: ord.price,
-            color: isLongSide ? '#2962FF' : '#EF5350',
+            price: takeProfitPrice,
+            color: '#26A69A',
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
-            title: label,
+            title: 'TP 止盈',
           },
           true
         );
       }
+
+      if (stopLossPrice !== null && Number.isFinite(stopLossPrice) && stopLossPrice > 0) {
+        addLine(
+          {
+            price: stopLossPrice,
+            color: '#EF5350',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: 'SL 止损',
+          },
+          true
+        );
+      }
+
+      if (openOrders.length > 0) {
+        const nearestOrders = [...openOrders]
+          .filter((o) => Number.isFinite(o.price) && o.price > 0)
+          .sort((a, b) => Math.abs(a.price - lastClose) - Math.abs(b.price - lastClose))
+          .slice(0, 4);
+        for (const ord of nearestOrders) {
+          const isLongSide =
+            ord.futuresAction === 'OPEN_LONG' ||
+            ord.futuresAction === 'CLOSE_SHORT' ||
+            (!ord.futuresAction && ord.side === 'BUY');
+          const label =
+            ord.marketType === 'FUTURES' && ord.futuresAction
+              ? ord.futuresAction === 'OPEN_LONG'
+                ? `开多 ${ord.quantity}`
+                : ord.futuresAction === 'OPEN_SHORT'
+                  ? `开空 ${ord.quantity}`
+                  : ord.futuresAction === 'CLOSE_LONG'
+                    ? `平多 ${ord.quantity}`
+                    : `平空 ${ord.quantity}`
+              : ord.side === 'BUY'
+                ? `限买 ${ord.quantity}`
+                : `限卖 ${ord.quantity}`;
+          addLine(
+            {
+              price: ord.price,
+              color: isLongSide ? '#2962FF' : '#EF5350',
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: label,
+            },
+            true
+          );
+        }
+      }
     }
 
-    if (aiPinnedLevel && Number.isFinite(aiPinnedLevel.price) && aiPinnedLevel.price > 0) {
+    if (!cleanChartMode && aiPinnedLevel && Number.isFinite(aiPinnedLevel.price) && aiPinnedLevel.price > 0) {
       const color =
         aiPinnedLevel.kind === 'SUPPORT'
           ? '#26A69A'
@@ -1418,7 +1749,7 @@ export function TradingViewChart({
       );
     }
 
-    if (showSentimentLayer && selectedEventId) {
+    if (effectiveShowSentimentLayer && selectedEventId) {
       const selectedEv = sentimentEvents.find(
         (e) => e.id === selectedEventId && e.inChartWindow && e.eventBarPrice !== null
       );
@@ -1438,7 +1769,7 @@ export function TradingViewChart({
       }
     }
 
-    if (cmeReferencePrice !== null && Number.isFinite(cmeReferencePrice) && cmeReferencePrice > 0) {
+    if (!cleanChartMode && cmeReferencePrice !== null && Number.isFinite(cmeReferencePrice) && cmeReferencePrice > 0) {
       addLine(
         {
           price: cmeReferencePrice,
@@ -1452,7 +1783,7 @@ export function TradingViewChart({
       );
     }
 
-    if (showIctLayer && ictAnalysis) {
+    if (effectiveShowIctLayer && ictAnalysis) {
       const nearestBullOb = [...ictAnalysis.activeBullishObs].sort(
         (a, b) => Math.abs(a.high - lastClose) - Math.abs(b.high - lastClose)
       )[0];
@@ -1556,11 +1887,13 @@ export function TradingViewChart({
     showVwap,
     showRsi,
     showMacd,
-    showPositionLayer,
+    cleanChartMode,
+    effectiveShowPositionLayer,
+    effectiveShowOpenOrdersLayer,
     showMaLines,
-    showMarkers,
-    showIctLayer,
-    showSentimentLayer,
+    effectiveShowMarkers,
+    effectiveShowIctLayer,
+    effectiveShowSentimentLayer,
     selectedEventId,
     aiPinnedLevel,
     cmeReferencePrice,
@@ -1597,7 +1930,7 @@ export function TradingViewChart({
   }, [contextMenu]);
 
   const handleChartContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (brushMode || activeTool !== 'cursor' || !onChartQuickOrder) return;
+    if (brushMode || activeTool !== 'cursor' || (!onChartQuickOrder && !onAddPriceAlert)) return;
     const container = containerRef.current;
     const series = candleSeriesRef.current;
     if (!container || !series || candlesRef.current.length === 0) return;
@@ -1617,8 +1950,8 @@ export function TradingViewChart({
       y,
       containerWidth: rect.width,
       containerHeight: rect.height,
-      menuWidth: 256,
-      menuHeight: 256,
+      menuWidth: 264,
+      menuHeight: 300,
       padding: 8,
     });
     setContextMenu({ left: pos.left, top: pos.top, price: roundedPrice });
@@ -1629,6 +1962,13 @@ export function TradingViewChart({
     const px = contextMenu.price;
     setContextMenu(null);
     onChartQuickOrder({ action, price: px });
+  };
+
+  const triggerAddAlertFromContext = (condition: 'ABOVE' | 'BELOW') => {
+    if (!contextMenu || !onAddPriceAlert) return;
+    const px = contextMenu.price;
+    setContextMenu(null);
+    onAddPriceAlert(px, condition);
   };
 
   useEffect(() => {
@@ -2094,23 +2434,23 @@ export function TradingViewChart({
         >
           {/* Clean TradingView Floating Top-Left OHLCV & Indicator Telemetry */}
           {legend && (
-            <div className="pointer-events-none absolute top-2 left-3 right-56 z-10 flex flex-col gap-0.5 font-mono tabular-nums">
+            <div className="pointer-events-none absolute top-2 left-3 right-[320px] z-10 flex flex-col gap-0.5 font-mono tabular-nums">
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
                 {symbol && (
-                  <span className="font-sans font-semibold text-[#D1D4DC] tracking-tight">
+                  <span className="font-sans font-semibold text-[var(--qd-text)] tracking-tight">
                     {symbol}
                   </span>
                 )}
-                <span className="text-[#787B86]">
-                  O <span className="text-[#D1D4DC]">{fmt(legend.open)}</span>
+                <span className="text-[var(--qd-text-muted)]">
+                  O <span className="text-[var(--qd-text)]">{fmt(legend.open)}</span>
                 </span>
-                <span className="text-[#787B86]">
-                  H <span className="text-[#D1D4DC]">{fmt(legend.high)}</span>
+                <span className="text-[var(--qd-text-muted)]">
+                  H <span className="text-[var(--qd-text)]">{fmt(legend.high)}</span>
                 </span>
-                <span className="text-[#787B86]">
-                  L <span className="text-[#D1D4DC]">{fmt(legend.low)}</span>
+                <span className="text-[var(--qd-text-muted)]">
+                  L <span className="text-[var(--qd-text)]">{fmt(legend.low)}</span>
                 </span>
-                <span className="text-[#787B86]">
+                <span className="text-[var(--qd-text-muted)]">
                   C{' '}
                   <span className={legend.changePct >= 0 ? 'text-[#26A69A]' : 'text-[#EF5350]'}>
                     {fmt(legend.close)} ({legend.changePct >= 0 ? '+' : ''}
@@ -2118,8 +2458,8 @@ export function TradingViewChart({
                   </span>
                 </span>
                 {showVolume && (
-                  <span className="text-[#787B86]">
-                    Vol <span className="text-[#B2B5BE]">{formatCompactVol(legend.volume)}</span>
+                  <span className="text-[var(--qd-text-muted)]">
+                    Vol <span className="text-[var(--qd-text-secondary)]">{formatCompactVol(legend.volume)}</span>
                   </span>
                 )}
               </div>
@@ -2139,7 +2479,7 @@ export function TradingViewChart({
                   <span className="text-violet-400">EMA50 {fmt(legend.ema50)}</span>
                 )}
                 {showEma200 && legend.ema200 !== null && (
-                  <span className="text-pink-400">EMA200 {fmt(legend.ema200)}</span>
+                  <span className="text-pink-500">EMA200 {fmt(legend.ema200)}</span>
                 )}
                 {showSma20 && legend.sma20 !== null && (
                   <span className="text-[#26A69A]">SMA20 {fmt(legend.sma20)}</span>
@@ -2150,16 +2490,16 @@ export function TradingViewChart({
                   </span>
                 )}
                 {showVwap && legend.vwap !== null && (
-                  <span className="text-yellow-300">VWAP {fmt(legend.vwap)}</span>
+                  <span className="text-amber-500">VWAP {fmt(legend.vwap)}</span>
                 )}
                 {showVpvr && visibleVpvr && (
-                  <span data-testid="chart-vpvr-legend" className="text-amber-300/95">
+                  <span data-testid="chart-vpvr-legend" className="text-amber-500">
                     VPVR POC {fmt(visibleVpvr.pocPrice)} · VA {fmt(visibleVpvr.valPrice)}–
                     {fmt(visibleVpvr.vahPrice)}
                   </span>
                 )}
                 {showIctLayer && ictAnalysis && (
-                  <span className="text-[#787B86]">
+                  <span className="text-[var(--qd-text-muted)]">
                     ICT{' '}
                     <span
                       className={
@@ -2264,8 +2604,8 @@ export function TradingViewChart({
           )}
 
           {/* Floating Historical Trade Fill Crosshair Overlay */}
-          {showPositionLayer && hoveredTradeFills.length > 0 && !brushMode && (
-            <div className="pointer-events-none absolute top-11 left-3 right-44 z-20 flex flex-wrap items-center gap-2 rounded border border-amber-500/35 bg-[#1E222D]/95 px-2.5 py-1 text-[11px] font-mono shadow-md">
+          {effectiveShowPositionLayer && hoveredTradeFills.length > 0 && !brushMode && (
+            <div className="pointer-events-none absolute top-11 left-3 right-60 z-20 flex flex-wrap items-center gap-2 rounded border border-amber-500/35 bg-[#1E222D]/95 px-2.5 py-1 text-[11px] font-mono shadow-md">
               <span className="font-sans font-semibold text-amber-300 shrink-0">
                 本K线成交 ({hoveredTradeFills.length})
               </span>
@@ -2289,45 +2629,229 @@ export function TradingViewChart({
             </div>
           )}
 
-          {/* Floating Multi-Source Sentiment Event Crosshair Overlay */}
-          {showSentimentLayer && activeHoverEvent && hoveredTradeFills.length === 0 && !brushMode && (
-            <div className="pointer-events-none absolute top-11 left-3 right-44 z-10 flex items-center gap-2 rounded border border-[#2A2E39] bg-[#1E222D]/95 px-2.5 py-1 text-[11px] shadow-md">
-              <span className="font-mono text-[#5B8DEF] font-semibold shrink-0">
-                {activeHoverEvent.providerName ?? 'Seeking Alpha'}
-              </span>
+          {/* Floating Bottom-Rail News Preview (when hovering a news dot or bar) */}
+          {effectiveShowSentimentLayer &&
+            (hoveredRailEvent ?? activeHoverEvent) &&
+            hoveredTradeFills.length === 0 &&
+            !brushMode &&
+            (() => {
+              const ev = hoveredRailEvent ?? activeHoverEvent!;
+              const pol = ev.aiAnalysis?.polarity ?? ev.baselinePolarity;
+              return (
+                <div className="pointer-events-none absolute bottom-12 left-3 right-24 z-20 flex items-center gap-2 rounded border border-[#2A2E39] bg-[#141822]/96 px-2.5 py-1.5 text-[11px] shadow-lg">
+                  <span className="font-mono text-[#5B8DEF] font-semibold shrink-0">
+                    {ev.providerName ?? 'News'}
+                  </span>
+                  <span className="text-[#4B5563]">·</span>
+                  <span
+                    className={`font-semibold shrink-0 ${
+                      pol === 'BULLISH'
+                        ? 'text-[#26A69A]'
+                        : pol === 'BEARISH'
+                          ? 'text-[#EF5350]'
+                          : 'text-[#B2B5BE]'
+                    }`}
+                  >
+                    {pol === 'BULLISH' ? '偏多' : pol === 'BEARISH' ? '偏空' : '中性'}
+                  </span>
+                  <span className="text-[#E2E8F0] truncate">
+                    {ev.aiAnalysis?.chineseHeadline ?? ev.title}
+                  </span>
+                </div>
+              );
+            })()}
+
+          {/* Compact Projected Plan Header Tag (with instant dismiss) */}
+          {effectiveShowRadarPlan && activeSymbolPlan && !brushMode && (
+            <div
+              data-testid="chart-plan-projection-badge"
+              className="qd-glass-popover absolute top-11 right-20 z-20 inline-flex items-center gap-2 rounded-lg px-2.5 py-1 text-[11px] font-mono tabular-nums"
+            >
               <span
-                className={`font-semibold shrink-0 ${
-                  (activeHoverEvent.aiAnalysis?.polarity ?? activeHoverEvent.baselinePolarity) ===
-                  'BULLISH'
-                    ? 'text-[#26A69A]'
-                    : (activeHoverEvent.aiAnalysis?.polarity ??
-                          activeHoverEvent.baselinePolarity) === 'BEARISH'
-                      ? 'text-[#EF5350]'
-                      : 'text-[#B2B5BE]'
+                className={`font-sans font-semibold ${
+                  activeSymbolPlan.direction === 'LONG' ? 'text-[var(--qd-up)]' : 'text-[var(--qd-down)]'
                 }`}
               >
-                {(activeHoverEvent.aiAnalysis?.polarity ?? activeHoverEvent.baselinePolarity) ===
-                'BULLISH'
-                  ? '偏多'
-                  : (activeHoverEvent.aiAnalysis?.polarity ??
-                        activeHoverEvent.baselinePolarity) === 'BEARISH'
-                    ? '偏空'
-                    : '中性'}
+                {activeSymbolPlan.direction === 'LONG' ? '多头计划投影' : '空头计划投影'}
               </span>
-              <span className="text-[#D1D4DC] truncate">
-                {activeHoverEvent.aiAnalysis?.chineseHeadline ?? activeHoverEvent.title}
+              <span className="text-[var(--qd-text-muted)]">·</span>
+              <span className="text-[var(--qd-text)]">
+                {activeSymbolPlan.timeframe} · {activeSymbolPlan.riskRewardRatio.toFixed(1)}R
               </span>
+              {activeSymbolPlan.tag && (
+                <>
+                  <span className="text-[var(--qd-text-muted)]">·</span>
+                  <span className="font-sans text-[var(--qd-warn)]">{activeSymbolPlan.tag}</span>
+                </>
+              )}
+              {onClearRadarPlanProjection && (
+                <button
+                  type="button"
+                  onClick={onClearRadarPlanProjection}
+                  aria-label="隐藏计划投影"
+                  title="隐藏主图计划投影"
+                  className="text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] transition-colors cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
             </div>
           )}
 
-          {/* Top-Right Compact Viewport Controls */}
-          <div className="hidden sm:inline-flex absolute top-2 right-20 z-10 items-center gap-1">
+          {/* Top-Right Compact Viewport & Layer Hygiene Controls */}
+          <div className="hidden sm:inline-flex absolute top-2 right-20 z-30 items-center gap-1">
+            {onToggleIndicator && (
+              <div ref={layerMenuRef} className="relative">
+                <button
+                  type="button"
+                  data-testid="chart-layers-btn"
+                  onClick={() => setLayerMenuOpen((v) => !v)}
+                  aria-expanded={layerMenuOpen}
+                  aria-label="管理 K 线叠加图层"
+                  title="快速开关挂单、历史成交、策略点、新闻底轨、计划投影"
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+                    layerMenuOpen
+                      ? 'border-[var(--qd-accent)]/60 bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)] font-medium'
+                      : 'border-[var(--qd-border)] bg-[var(--qd-surface)]/92 text-[var(--qd-text-secondary)] hover:bg-[var(--qd-surface-hover)] hover:text-[var(--qd-text)]'
+                  }`}
+                >
+                  <Layers className="h-3 w-3" />
+                  <span>图层</span>
+                </button>
+
+                <AnimatePresence>
+                  {layerMenuOpen && (
+                    <motion.div
+                      data-testid="chart-layers-popover"
+                      initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: -4, scale: 0.97 }}
+                      transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                      className="qd-glass-popover absolute right-0 mt-1.5 w-56 rounded-xl p-1.5 text-[11px] z-40"
+                    >
+                      <div className="px-2 py-1 text-[10px] font-medium text-[var(--qd-text-muted)] flex items-center justify-between border-b border-[var(--qd-border)] mb-1">
+                        <span>K 线叠加图层管理</span>
+                        <span className="font-mono text-[var(--qd-text-secondary)]">1键净图</span>
+                      </div>
+                      {(
+                        [
+                          {
+                            id: 'radar_plan' as ChartIndicatorId,
+                            label: '计划投影区间',
+                            count: activeSymbolPlan ? 1 : 0,
+                            accent: 'text-[var(--qd-up)]',
+                          },
+                          {
+                            id: 'open_orders' as ChartIndicatorId,
+                            label: '当前活跃委托线',
+                            count: openOrders.length,
+                            accent: 'text-[var(--qd-accent-text)]',
+                          },
+                          {
+                            id: 'position_trades' as ChartIndicatorId,
+                            label: '成本与历史成交',
+                            count: inWindowFillCount,
+                            accent: 'text-[var(--qd-warn)]',
+                          },
+                          {
+                            id: 'strategy_alerts' as ChartIndicatorId,
+                            label: '历史策略回测点',
+                            count: markers.length,
+                            accent: 'text-[var(--qd-up)]',
+                          },
+                          {
+                            id: 'sentiment_layer' as ChartIndicatorId,
+                            label: '新闻舆情底轨',
+                            count: sentimentEvents.filter((e) => e.inChartWindow).length,
+                            accent: 'text-[var(--qd-accent-text)]',
+                          },
+                          {
+                            id: 'ict_structure' as ChartIndicatorId,
+                            label: 'ICT 订单块/结构',
+                            count: 0,
+                            accent: 'text-[var(--qd-accent-text)]',
+                          },
+                          {
+                            id: 'vpvr' as ChartIndicatorId,
+                            label: '筹码分布 VPVR',
+                            count: 0,
+                            accent: 'text-[var(--qd-warn)]',
+                          },
+                        ] as const
+                      ).map((item) => {
+                        const active = indicatorSet.has(item.id);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            data-testid={`layer-toggle-${item.id}`}
+                            onClick={() => {
+                              if (cleanChartMode) setCleanChartMode(false);
+                              onToggleIndicator(item.id);
+                            }}
+                            className="w-full px-2 py-1.5 rounded-lg flex items-center justify-between gap-2 hover:bg-[var(--qd-surface-hover)] transition-colors text-left cursor-pointer"
+                          >
+                            <span
+                              className={
+                                active
+                                  ? 'text-[var(--qd-text)] font-medium'
+                                  : 'text-[var(--qd-text-muted)]'
+                              }
+                            >
+                              {item.label}
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+                              {item.count > 0 && (
+                                <span className={`text-[10px] ${item.accent}`}>({item.count})</span>
+                              )}
+                              <span
+                                className={`h-3.5 w-3.5 rounded flex items-center justify-center border ${
+                                  active
+                                    ? 'border-[var(--qd-accent)] bg-[var(--qd-accent)] text-white'
+                                    : 'border-[var(--qd-border-strong)] bg-transparent text-transparent'
+                                }`}
+                              >
+                                <Check className="h-2.5 w-2.5" />
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                      {activeSymbolAlerts.length > 0 && onDeletePriceAlert && (
+                        <div className="mt-1 pt-1 border-t border-[var(--qd-border)] px-2 py-1 flex items-center justify-between text-[10px] text-[var(--qd-warn)]">
+                          <span>触价提醒线 ({activeSymbolAlerts.length})</span>
+                          <span className="text-[var(--qd-text-muted)]">右侧盯盘管理</span>
+                        </div>
+                      )}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            )}
+
+            <button
+              type="button"
+              data-testid="chart-clean-mode-btn"
+              onClick={() => setCleanChartMode((v) => !v)}
+              aria-pressed={cleanChartMode}
+              aria-label={cleanChartMode ? '退出纯净 K 线模式' : '一键纯净 K 线模式'}
+              title={cleanChartMode ? '恢复叠加图层' : '隐藏挂单、成交点、新闻轨与计划投影，只看裸 K 线与均线'}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
+                cleanChartMode
+                  ? 'border-[var(--qd-up)]/60 bg-[var(--qd-up-soft)] text-[var(--qd-up)] font-medium'
+                  : 'border-[var(--qd-border)] bg-[var(--qd-surface)]/92 text-[var(--qd-text-secondary)] hover:bg-[var(--qd-surface-hover)] hover:text-[var(--qd-text)]'
+              }`}
+            >
+              {cleanChartMode ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+              <span>{cleanChartMode ? '已纯净' : '纯净'}</span>
+            </button>
+
             <button
               type="button"
               onClick={handleFitContent}
               aria-label="重置图表缩放视野"
               title="重置缩放视野"
-              className="inline-flex items-center gap-1 rounded border border-[#2A2E39] bg-[#1E222D]/90 px-2 py-1 text-[11px] text-[#B2B5BE] hover:bg-[#2A2E39] hover:text-white transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--qd-border)] bg-[var(--qd-surface)]/92 px-2 py-1 text-[11px] text-[var(--qd-text-secondary)] hover:bg-[var(--qd-surface-hover)] hover:text-[var(--qd-text)] transition-colors whitespace-nowrap cursor-pointer"
             >
               <Maximize2 className="h-3 w-3" />
               <span>自适应</span>
@@ -2338,10 +2862,10 @@ export function TradingViewChart({
                 onClick={onToggleImmersive}
                 aria-label={isImmersive ? '退出沉浸式 K 线' : '进入沉浸式全屏 K 线'}
                 title={isImmersive ? '退出沉浸式 K 线 (Esc / F)' : '沉浸式全屏 K 线 (F)'}
-                className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors whitespace-nowrap cursor-pointer ${
                   isImmersive
-                    ? 'border-[#2962FF]/50 bg-[#2962FF]/20 text-blue-200 hover:bg-[#2962FF]/30'
-                    : 'border-[#2A2E39] bg-[#1E222D]/90 text-[#B2B5BE] hover:bg-[#2A2E39] hover:text-white'
+                    ? 'border-[var(--qd-accent)]/50 bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)] font-medium'
+                    : 'border-[var(--qd-border)] bg-[var(--qd-surface)]/92 text-[var(--qd-text-secondary)] hover:bg-[var(--qd-surface-hover)] hover:text-[var(--qd-text)]'
                 }`}
               >
                 {isImmersive ? (
@@ -2366,12 +2890,34 @@ export function TradingViewChart({
             style={fillContainer ? undefined : { height }}
           />
 
-          {/* Synchronized Retina Canvas Overlay: VPVR (筹码分布图) & Drawings */}
+          {/* Synchronized Retina Canvas Overlay: VPVR, Plan Projection, Price Alerts, News Rail & Drawings */}
           <canvas
             ref={overlayCanvasRef}
             data-testid="tv-vpvr-drawings-canvas"
             className="pointer-events-none absolute inset-0 z-10"
           />
+
+          {/* Interactive Hit Targets for Bottom-Rail News Timeline Dots (Zero Candle Overlap) */}
+          {effectiveShowSentimentLayer && newsRailDots.length > 0 && !brushMode && activeTool === 'cursor' && (
+            <div
+              data-testid="chart-news-bottom-rail"
+              className="pointer-events-none absolute left-0 right-16 bottom-7 h-[18px] z-20"
+            >
+              {newsRailDots.map((dot) => (
+                <button
+                  key={`${dot.primary.id}-${Math.round(dot.x)}`}
+                  type="button"
+                  style={{ left: `${dot.x}px` }}
+                  onMouseEnter={() => setHoveredRailEvent(dot.primary)}
+                  onMouseLeave={() => setHoveredRailEvent(null)}
+                  onClick={() => onSelectSentimentEvent?.(dot.primary.id)}
+                  aria-label={`查看新闻事件：${dot.primary.title}`}
+                  title={dot.primary.aiAnalysis?.chineseHeadline ?? dot.primary.title}
+                  className="pointer-events-auto absolute top-1/2 -translate-x-1/2 -translate-y-1/2 h-4 w-4 rounded-full hover:bg-white/15 transition-colors cursor-pointer"
+                />
+              ))}
+            </div>
+          )}
 
           {/* Interactive Drawing Capture Layer when a Drawing Tool is Active */}
           {activeTool !== 'cursor' && !brushMode && (
@@ -2431,8 +2977,8 @@ export function TradingViewChart({
             </div>
           )}
 
-          {/* TradingView-style Right-Click Quick Limit Order & TP/SL Context Menu */}
-          {contextMenu && !brushMode && onChartQuickOrder && (() => {
+          {/* TradingView-style Right-Click Price Alert + Quick Limit Order & TP/SL Context Menu */}
+          {contextMenu && !brushMode && (onChartQuickOrder || onAddPriceAlert) && (() => {
             const lastPx =
               latestSnapshotRef.current?.close ??
               (candles.length > 0 ? candles[candles.length - 1].close : contextMenu.price);
@@ -2447,21 +2993,24 @@ export function TradingViewChart({
             const sellLabel = marketType === 'FUTURES' ? '限价开空' : '限价卖出 / 开空';
 
             return (
-              <div
+              <motion.div
                 ref={contextMenuRef}
                 role="menu"
-                aria-label="K线右键快捷挂单与止盈止损菜单"
+                aria-label="K线右键触价提醒与快捷挂单菜单"
                 data-testid="chart-context-menu"
                 data-clicked-price={contextMenu.price}
+                initial={{ opacity: 0, scale: 0.96, y: -4 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
                 style={{ left: `${contextMenu.left}px`, top: `${contextMenu.top}px` }}
-                className="absolute z-40 w-64 rounded-md border border-[#2A2E39] bg-[#1E222D]/98 shadow-2xl overflow-hidden text-xs"
+                className="qd-glass-popover absolute z-40 w-64 rounded-xl overflow-hidden text-xs"
               >
-                <div className="px-3 py-2 border-b border-[#2A2E39] bg-[#131722] flex items-center justify-between gap-2">
+                <div className="px-3 py-2 border-b border-[var(--qd-border)] bg-[var(--qd-surface-alt)] flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="font-mono font-semibold text-white tabular-nums">
+                    <div className="font-mono font-semibold text-[var(--qd-text)] tabular-nums">
                       @ {fmt(contextMenu.price)} {currency}
                     </div>
-                    <div className="text-[10px] font-mono text-[#787B86]">
+                    <div className="text-[10px] font-mono text-[var(--qd-text-muted)]">
                       相对现价 {diffPct >= 0 ? '+' : ''}
                       {diffPct.toFixed(2)}%
                       {isLiveMode ? ' · 实盘带入' : ' · 模拟直挂'}
@@ -2471,95 +3020,122 @@ export function TradingViewChart({
                     type="button"
                     onClick={() => setContextMenu(null)}
                     aria-label="关闭右键菜单"
-                    className="p-0.5 text-[#787B86] hover:text-white"
+                    className="p-0.5 text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] cursor-pointer"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
                 </div>
 
                 <div className="py-1">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="ctx-limit-buy-long"
-                    onClick={() => triggerContextAction('LIMIT_BUY_LONG')}
-                    className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[#26A69A]/15 transition-colors"
-                  >
-                    <span className="font-medium text-[#26A69A]">
-                      {buyLabel}
-                      <span className="font-mono text-[11px] text-[#26A69A]/80">{qtyTag}</span>
-                    </span>
-                    <span className="text-[10px] font-mono text-[#787B86]">
-                      {isBelowMarket ? '低吸挂单' : '突破成交'}
-                    </span>
-                  </button>
+                  {onAddPriceAlert && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="ctx-add-price-alert"
+                        onClick={() =>
+                          triggerAddAlertFromContext(isBelowMarket ? 'BELOW' : 'ABOVE')
+                        }
+                        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[var(--qd-warn-soft)] transition-colors cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--qd-warn)]">
+                          <Bell className="h-3.5 w-3.5" />
+                          <span>在此价位设触价提醒</span>
+                        </span>
+                        <span className="text-[10px] font-mono text-[var(--qd-text-muted)]">
+                          {isBelowMarket ? '下穿提醒' : '上穿提醒'}
+                        </span>
+                      </button>
+                      {onChartQuickOrder && <div className="my-1 border-t border-[var(--qd-border)]" />}
+                    </>
+                  )}
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="ctx-limit-sell-short"
-                    onClick={() => triggerContextAction('LIMIT_SELL_SHORT')}
-                    className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[#EF5350]/15 transition-colors"
-                  >
-                    <span className="font-medium text-[#EF5350]">
-                      {sellLabel}
-                      <span className="font-mono text-[11px] text-[#EF5350]/80">{qtyTag}</span>
-                    </span>
-                    <span className="text-[10px] font-mono text-[#787B86]">
-                      {!isBelowMarket ? '高抛 / 挂空' : '追空成交'}
-                    </span>
-                  </button>
+                  {onChartQuickOrder && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="ctx-limit-buy-long"
+                        onClick={() => triggerContextAction('LIMIT_BUY_LONG')}
+                        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[var(--qd-up-soft)] transition-colors cursor-pointer"
+                      >
+                        <span className="font-medium text-[var(--qd-up)]">
+                          {buyLabel}
+                          <span className="font-mono text-[11px] opacity-80">{qtyTag}</span>
+                        </span>
+                        <span className="text-[10px] font-mono text-[var(--qd-text-muted)]">
+                          {isBelowMarket ? '低吸挂单' : '突破成交'}
+                        </span>
+                      </button>
 
-                  <div className="my-1 border-t border-[#2A2E39]" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="ctx-limit-sell-short"
+                        onClick={() => triggerContextAction('LIMIT_SELL_SHORT')}
+                        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[var(--qd-down-soft)] transition-colors cursor-pointer"
+                      >
+                        <span className="font-medium text-[var(--qd-down)]">
+                          {sellLabel}
+                          <span className="font-mono text-[11px] opacity-80">{qtyTag}</span>
+                        </span>
+                        <span className="text-[10px] font-mono text-[var(--qd-text-muted)]">
+                          {!isBelowMarket ? '高抛 / 挂空' : '追空成交'}
+                        </span>
+                      </button>
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="ctx-set-tp"
-                    onClick={() => triggerContextAction('SET_TAKE_PROFIT')}
-                    className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-[#2A2E39] transition-colors"
-                  >
-                    <span className="text-[#26A69A]">
-                      {hasActivePosition
-                        ? `设${activePositionSide === 'SHORT' ? '空仓' : '持仓'}止盈 (TP)`
-                        : '设为下单止盈价 (TP)'}
-                    </span>
-                    <span className="font-mono text-[10px] text-[#787B86]">
-                      {fmt(contextMenu.price)}
-                    </span>
-                  </button>
+                      <div className="my-1 border-t border-[var(--qd-border)]" />
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="ctx-set-sl"
-                    onClick={() => triggerContextAction('SET_STOP_LOSS')}
-                    className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-[#2A2E39] transition-colors"
-                  >
-                    <span className="text-[#EF5350]">
-                      {hasActivePosition
-                        ? `设${activePositionSide === 'SHORT' ? '空仓' : '持仓'}止损 (SL)`
-                        : '设为下单止损价 (SL)'}
-                    </span>
-                    <span className="font-mono text-[10px] text-[#787B86]">
-                      {fmt(contextMenu.price)}
-                    </span>
-                  </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="ctx-set-tp"
+                        onClick={() => triggerContextAction('SET_TAKE_PROFIT')}
+                        className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
+                      >
+                        <span className="text-[var(--qd-up)]">
+                          {hasActivePosition
+                            ? `设${activePositionSide === 'SHORT' ? '空仓' : '持仓'}止盈 (TP)`
+                            : '设为下单止盈价 (TP)'}
+                        </span>
+                        <span className="font-mono text-[10px] text-[var(--qd-text-muted)]">
+                          {fmt(contextMenu.price)}
+                        </span>
+                      </button>
 
-                  <div className="my-1 border-t border-[#2A2E39]" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="ctx-set-sl"
+                        onClick={() => triggerContextAction('SET_STOP_LOSS')}
+                        className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
+                      >
+                        <span className="text-[var(--qd-down)]">
+                          {hasActivePosition
+                            ? `设${activePositionSide === 'SHORT' ? '空仓' : '持仓'}止损 (SL)`
+                            : '设为下单止损价 (SL)'}
+                        </span>
+                        <span className="font-mono text-[10px] text-[var(--qd-text-muted)]">
+                          {fmt(contextMenu.price)}
+                        </span>
+                      </button>
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="ctx-prefill-limit"
-                    onClick={() => triggerContextAction('PREFILL_LIMIT')}
-                    className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-[#5B8DEF] hover:bg-[#2962FF]/15 transition-colors"
-                  >
-                    <span>带入右侧限价面板微调</span>
-                    <span className="font-mono text-[10px] text-[#787B86]">LIMIT</span>
-                  </button>
+                      <div className="my-1 border-t border-[var(--qd-border)]" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="ctx-prefill-limit"
+                        onClick={() => triggerContextAction('PREFILL_LIMIT')}
+                        className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-[var(--qd-accent-text)] hover:bg-[var(--qd-accent-soft)] transition-colors cursor-pointer"
+                      >
+                        <span>带入右侧限价面板微调</span>
+                        <span className="font-mono text-[10px] text-[var(--qd-text-muted)]">LIMIT</span>
+                      </button>
+                    </>
+                  )}
                 </div>
-              </div>
+              </motion.div>
             );
           })()}
 
@@ -2571,26 +3147,26 @@ export function TradingViewChart({
       {showOscillatorStrip && legend && (
         <div
           data-testid="oscillator-telemetry-strip"
-          className="px-3.5 py-1.5 border-t border-[#1E222D] bg-[#131722] flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] font-mono tabular-nums"
+          className="px-3.5 py-1.5 border-t border-[var(--qd-border)] bg-[var(--qd-surface)] flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] font-mono tabular-nums"
         >
           {showRsi && (
             <div className="flex items-center gap-2">
-              <span className="text-[#787B86]">RSI(14)</span>
+              <span className="text-[var(--qd-text-muted)]">RSI(14)</span>
               <span
                 className={`font-semibold ${
                   legend.rsi14 === null
-                    ? 'text-[#787B86]'
+                    ? 'text-[var(--qd-text-muted)]'
                     : legend.rsi14 >= 70
-                      ? 'text-[#EF5350]'
+                      ? 'text-[var(--qd-down)]'
                       : legend.rsi14 <= 30
-                        ? 'text-[#26A69A]'
-                        : 'text-[#D1D4DC]'
+                        ? 'text-[var(--qd-up)]'
+                        : 'text-[var(--qd-text)]'
                 }`}
               >
                 {legend.rsi14 !== null ? legend.rsi14.toFixed(1) : '—'}
               </span>
               {legend.rsi14 !== null && (
-                <span className="font-sans text-[10px] text-[#787B86]">
+                <span className="font-sans text-[10px] text-[var(--qd-text-muted)]">
                   {legend.rsi14 >= 70 ? '超买区' : legend.rsi14 <= 30 ? '超卖区' : '中性'}
                 </span>
               )}
@@ -2598,11 +3174,11 @@ export function TradingViewChart({
           )}
           {showMacd && (
             <div className="flex items-center gap-2.5">
-              <span className="text-[#787B86]">MACD(12,26,9)</span>
-              <span className="text-[#5B8DEF]">
+              <span className="text-[var(--qd-text-muted)]">MACD(12,26,9)</span>
+              <span className="text-[var(--qd-accent-text)]">
                 DIF {legend.macd !== null ? legend.macd.toFixed(Math.max(2, precision)) : '—'}
               </span>
-              <span className="text-amber-300">
+              <span className="text-[var(--qd-warn)]">
                 DEA{' '}
                 {legend.macdSignal !== null
                   ? legend.macdSignal.toFixed(Math.max(2, precision))
@@ -2611,10 +3187,10 @@ export function TradingViewChart({
               <span
                 className={
                   legend.macdHist === null
-                    ? 'text-[#787B86]'
+                    ? 'text-[var(--qd-text-muted)]'
                     : legend.macdHist >= 0
-                      ? 'text-[#26A69A]'
-                      : 'text-[#EF5350]'
+                      ? 'text-[var(--qd-up)]'
+                      : 'text-[var(--qd-down)]'
                 }
               >
                 HIST{' '}
@@ -2631,7 +3207,7 @@ export function TradingViewChart({
       {candles.length > 0 && (
         <div
           data-testid="chart-range-bar"
-          className="px-3 py-1 border-t border-[#1E222D] bg-[#131722] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+          className="px-3 py-1.5 border-t border-[var(--qd-border)] bg-[var(--qd-surface)] flex flex-wrap items-center justify-between gap-2 text-[11px]"
         >
           <div className="flex items-center gap-1" role="group" aria-label="快捷切换历年K线视野">
             {historyMeta.rangeButtons.length > 0 ? (
@@ -2640,28 +3216,30 @@ export function TradingViewChart({
                   key={btn.key}
                   type="button"
                   onClick={() => handleZoomRange(btn.key, btn.days)}
-                  className={`px-2 py-0.5 rounded font-mono transition-colors ${
+                  className={`px-2 py-0.5 rounded-md font-mono transition-colors cursor-pointer ${
                     activeRangeKey === btn.key
-                      ? 'bg-[#2962FF] text-white font-medium'
-                      : 'text-[#787B86] hover:text-[#D1D4DC] hover:bg-[#1E222D]'
+                      ? 'bg-[var(--qd-accent)] text-white font-medium'
+                      : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] hover:bg-[var(--qd-surface-hover)]'
                   }`}
                 >
                   {btn.label}
                 </button>
               ))
             ) : (
-              <span className="text-[#787B86] font-sans">左键拖拽看历史 · 滚轮缩放 · 左侧画线工具</span>
+              <span className="text-[var(--qd-text-muted)] font-sans">
+                左键拖拽看历史 · 滚轮缩放 · 左侧画线工具
+              </span>
             )}
           </div>
-          <div className="flex items-center gap-3 font-mono tabular-nums text-[#787B86]">
-            {onChartQuickOrder && (
-              <span className="hidden md:inline font-sans text-[11px] text-[#787B86]">
-                右键快捷挂单 / 止盈止损
+          <div className="flex items-center gap-3 font-mono tabular-nums text-[var(--qd-text-muted)]">
+            {(onChartQuickOrder || onAddPriceAlert) && (
+              <span className="hidden md:inline font-sans text-[11px] text-[var(--qd-text-muted)]">
+                右键设触价提醒 / 快捷挂单
               </span>
             )}
             <div className="flex items-center gap-1.5">
-              <span className="font-sans text-[#787B86]">跨度</span>
-              <span className="text-[#B2B5BE]">{historyMeta.spanLabel}</span>
+              <span className="font-sans text-[var(--qd-text-muted)]">跨度</span>
+              <span className="text-[var(--qd-text-secondary)]">{historyMeta.spanLabel}</span>
             </div>
           </div>
         </div>

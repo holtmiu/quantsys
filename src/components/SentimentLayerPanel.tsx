@@ -9,7 +9,12 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { buildInstantSentimentAnalysis, summarizeChartSentiment } from '../quant/sentiment';
+import {
+  buildInstantSentimentAnalysis,
+  isOpinionPredictionText,
+  OPINION_SENTIMENT_DISCOUNT,
+  summarizeChartSentiment,
+} from '../quant/sentiment';
 import { formatFundingRatePct } from '../quant/derivativesOverlay';
 import type {
   AnchoredSentimentEvent,
@@ -470,8 +475,13 @@ export function SentimentLayerPanel({
           <div className="max-h-[380px] overflow-y-auto divide-y divide-[#161922]">
             {events.map((ev) => {
               const isSelected = selectedEvent?.id === ev.id;
+              const isOpinion = Boolean(ev.isOpinion) || isOpinionPredictionText(ev.title);
               const pol = ev.aiAnalysis?.polarity ?? ev.baselinePolarity;
-              const score = ev.aiAnalysis?.score ?? ev.baselineScore;
+              const rawScore = ev.aiAnalysis?.score ?? ev.baselineScore;
+              const score =
+                ev.aiAnalysis && isOpinion
+                  ? Math.round(rawScore * OPINION_SENTIMENT_DISCOUNT)
+                  : rawScore;
               return (
                 <button
                   key={ev.id}
@@ -489,6 +499,15 @@ export function SentimentLayerPanel({
                       <span className={`font-semibold ${polarityColor(pol)}`}>
                         {POLARITY_LABEL[pol]} {score >= 0 ? `+${score}` : score}
                       </span>
+                      {isOpinion && (
+                        <span
+                          data-testid="sentiment-opinion-badge"
+                          title="名人/评论员主观预测观点已自动降权至 30%，防止无实锤嘴炮干扰交易信号"
+                          className="font-mono text-[10px] text-amber-400/90"
+                        >
+                          观点×0.3
+                        </span>
+                      )}
                       <span className="text-neutral-400">
                         {ev.providerName ?? (ev.eventType === 'SUBSCRIBER_NOTE' ? 'SA 订阅' : 'Seeking Alpha')}
                       </span>

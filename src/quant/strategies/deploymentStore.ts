@@ -60,6 +60,7 @@ export interface ResolvedDeployedStrategy {
 
 export const DEFAULT_GLOBAL_OVERLAYS: GlobalOverlayConfig = {
   riskBudgetPct: 0.5,
+  longTermRiskBudgetPct: 1.0,
   enableVpvrSteppingAnchor: true,
   enableOrderbookImbalance: true,
   enableSessionAndCmeOverlay: true,
@@ -68,6 +69,21 @@ export const DEFAULT_GLOBAL_OVERLAYS: GlobalOverlayConfig = {
 
 export function isShortTermTimeframe(timeframe: Timeframe): boolean {
   return SHORT_TERM_TIMEFRAMES.includes(timeframe);
+}
+
+/**
+ * Resolves the effective per-trade risk budget (% of account equity) for a given timeframe:
+ * - Intraday short-term (1m–1h): uses `riskBudgetPct` (default 0.5%)
+ * - Swing long-term (4h–1M): uses `longTermRiskBudgetPct` (default 1.0%)
+ */
+export function resolveEffectiveRiskBudgetPct(
+  overlays: GlobalOverlayConfig | undefined,
+  timeframe: Timeframe
+): number {
+  const shortPct = overlays?.riskBudgetPct ?? DEFAULT_GLOBAL_OVERLAYS.riskBudgetPct;
+  const longPct =
+    overlays?.longTermRiskBudgetPct ?? DEFAULT_GLOBAL_OVERLAYS.longTermRiskBudgetPct ?? 1.0;
+  return isShortTermTimeframe(timeframe) ? shortPct : longPct;
 }
 
 export function createDefaultDeploymentStore(): StrategyDeploymentStore {
@@ -120,8 +136,14 @@ function sanitizeOverlays(raw: Partial<GlobalOverlayConfig> | null | undefined):
     ? Math.max(0.1, Math.min(5, Number(riskRaw.toFixed(2))))
     : DEFAULT_GLOBAL_OVERLAYS.riskBudgetPct;
 
+  const longRiskRaw = Number(raw?.longTermRiskBudgetPct);
+  const longTermRiskBudgetPct = Number.isFinite(longRiskRaw)
+    ? Math.max(0.1, Math.min(5, Number(longRiskRaw.toFixed(2))))
+    : (DEFAULT_GLOBAL_OVERLAYS.longTermRiskBudgetPct ?? 1.0);
+
   return {
     riskBudgetPct,
+    longTermRiskBudgetPct,
     enableVpvrSteppingAnchor:
       typeof raw?.enableVpvrSteppingAnchor === 'boolean'
         ? raw.enableVpvrSteppingAnchor

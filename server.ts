@@ -956,12 +956,12 @@ async function startServer() {
         tickers: {} as Record<string, { price: number; change24hPct: number }>,
       })),
       Promise.allSettled(
-        targetSymbols.map((sym) => fetchRealKlines(sym, timeframe, 220, fetch, { bypassCache: true }))
+        targetSymbols.map((sym) => fetchRealKlines(sym, timeframe, 600, fetch, { bypassCache: true }))
       ),
       higherTimeframe
         ? Promise.allSettled(
             targetSymbols.map((sym) =>
-              fetchRealKlines(sym, higherTimeframe, 180, fetch, { bypassCache: false })
+              fetchRealKlines(sym, higherTimeframe, 300, fetch, { bypassCache: false })
             )
           )
         : Promise.resolve([] as PromiseSettledResult<Awaited<ReturnType<typeof fetchRealKlines>>>[]),

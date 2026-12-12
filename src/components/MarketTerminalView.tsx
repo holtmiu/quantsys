@@ -65,8 +65,18 @@ import {
 } from '../quant/radarEngine';
 import {
   createDefaultDeploymentStore,
+  resolveEffectiveRiskBudgetPct,
   type StrategyDeploymentStore,
 } from '../quant/strategies/deploymentStore';
+import {
+  buildWorkspaceHeldSymbolSet,
+  filterAdaptersForWorkspace,
+  filterOrdersForWorkspace,
+  resolveWorkspaceAccountEquityUsd,
+  resolveWorkspaceEffectiveVenue,
+  validateWorkspaceOrderBoundary,
+  type TerminalWorkspaceMode,
+} from '../quant/workspaceIsolation';
 import { evaluateOrderGuardianAlerts } from '../quant/orderGuardian';
 import {
   buildPlanAlertsFromProjection,
@@ -119,7 +129,6 @@ import {
   isBinanceTradFiUsSymbol,
   mapToBinanceFuturesSymbol,
   normalizeVenueOrder,
-  resolveEffectiveVenueId,
 } from '../quant/venues';
 import type {
   AnchoredSentimentEvent,
@@ -235,7 +244,7 @@ interface MarketTerminalViewProps {
   onSelectRemoteHit: (hit: MarketSearchHit) => void;
   onSelectTimeframe: (tf: Timeframe) => void;
   onSelectExchange: (id: ExchangeId) => void;
-  onChangeExecutionMode: (mode: ExecutionMode) => void;
+  onChangeExecutionMode?: (mode: ExecutionMode) => void;
   onToggleAutoTrading: () => void;
   activeIndicators: ChartIndicatorId[];
   aiModelPreset: ChartAiModelPreset;
@@ -258,6 +267,9 @@ interface MarketTerminalViewProps {
   deploymentStore?: StrategyDeploymentStore;
   onChangeDeploymentStore?: (next: StrategyDeploymentStore) => void;
   onOpenBacktestWithPreset?: (presetId?: string) => void;
+  /** Strict workspace isolation boundary: LIVE (main terminal) vs PAPER (isolated sandbox in Backtest Lab) */
+  workspaceMode?: TerminalWorkspaceMode;
+  onOpenPaperSandbox?: () => void;
 }
 
 const TIMEFRAMES: Timeframe[] = ALL_TIMEFRAMES;
@@ -360,7 +372,6 @@ export function MarketTerminalView({
   onSelectRemoteHit,
   onSelectTimeframe,
   onSelectExchange,
-  onChangeExecutionMode,
   onToggleAutoTrading,
   activeIndicators,
   aiModelPreset,
@@ -381,13 +392,21 @@ export function MarketTerminalView({
   deploymentStore: externalDeploymentStore,
   onChangeDeploymentStore,
   onOpenBacktestWithPreset,
+  workspaceMode = 'LIVE',
+  onOpenPaperSandbox,
 }: MarketTerminalViewProps) {
+  const effectiveExecutionMode: ExecutionMode = workspaceMode;
+  const isLiveWorkspace = workspaceMode === 'LIVE';
+  const isPaperWorkspace = workspaceMode === 'PAPER';
   const [fallbackDeploymentStore, setFallbackDeploymentStore] = useState<StrategyDeploymentStore>(
     () => createDefaultDeploymentStore()
   );
   const deploymentStore = externalDeploymentStore ?? fallbackDeploymentStore;
   const handleChangeDeploymentStore = onChangeDeploymentStore ?? setFallbackDeploymentStore;
-  const globalRiskBudgetPct = deploymentStore.globalOverlays.riskBudgetPct;
+  const globalRiskBudgetPct = resolveEffectiveRiskBudgetPct(
+    deploymentStore.globalOverlays,
+    activeTimeframe
+  );
   const [strategyDrawerOpen, setStrategyDrawerOpen] = useState(false);
 
   const [assetFilter, setAssetFilter] = useState<'ALL' | 'FAVORITES' | AssetClass>('ALL');
@@ -551,21 +570,21 @@ export function MarketTerminalView({
   const [limitPriceInput, setLimitPriceInput] = useState('');
   const [tpSlEnabled, setTpSlEnabled] = useState(false);
   const [takeProfitInput, setTakeProfitInput] = useState('');
+  const [takeProfit2Input, setTakeProfit2Input] = useState('');
+  const [splitTpEnabled, setSplitTpEnabled] = useState(false);
   const [stopLossInput, setStopLossInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [cancelingId, setCancelingId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const [accountViewMode, setAccountViewMode] = useState<'live' | 'paper'>('paper');
-  const userToggledAccountModeRef = useRef(false);
 
   const hasLiveAccount = Boolean(liveAccountSnapshot?.ok);
-  const showLiveAccount = accountViewMode === 'live' && hasLiveAccount && liveAccountSnapshot !== null;
+  // Strictly isolated: Live terminal ONLY shows Live account; Paper sandbox ONLY shows Paper account.
+  const showLiveAccount = isLiveWorkspace && hasLiveAccount && liveAccountSnapshot !== null;
 
-  useEffect(() => {
-    if (liveAccountSnapshot?.ok && !userToggledAccountModeRef.current) {
-      setAccountViewMode('live');
-    }
-  }, [liveAccountSnapshot?.ok]);
+  const workspaceOrders = useMemo(
+    () => filterOrdersForWorkspace(orders, workspaceMode),
+    [orders, workspaceMode]
+  );
 
   const normalizeKey = (symbolOrAsset: string): string => {
     const upper = symbolOrAsset.trim().toUpperCase();
@@ -614,13 +633,14 @@ export function MarketTerminalView({
     orderType === 'LIMIT' && Number(limitPriceInput) > 0 ? Number(limitPriceInput) : currentPrice;
   const parsedQty = Number(quantityInput);
 
-  // Pick venue: include Binance for .US tickers (Binance TradFi USDT-M Perpetuals like AAPLUSDT)
+  // Pick venue strictly inside the active workspace boundary (LIVE excludes paper; PAPER is paper-only)
   const compatibleAdapters = useMemo(() => {
-    return getCompatibleVenuesForSymbol(adapters, activeSymbol, meta.assetClass);
-  }, [adapters, activeSymbol, meta.assetClass]);
+    const raw = getCompatibleVenuesForSymbol(adapters, activeSymbol, meta.assetClass);
+    return filterAdaptersForWorkspace(raw, workspaceMode);
+  }, [adapters, activeSymbol, meta.assetClass, workspaceMode]);
 
   const firstConfiguredCompatibleVenue = useMemo<ExchangeId | null>(() => {
-    if (!executionStatus) return null;
+    if (!executionStatus || isPaperWorkspace) return null;
     if (
       activeExchange !== 'paper' &&
       compatibleAdapters.some((a) => a.id === activeExchange) &&
@@ -632,31 +652,31 @@ export function MarketTerminalView({
       (a) => a.id !== 'paper' && executionStatus.venues[a.id]?.configured
     );
     return found ? found.id : null;
-  }, [compatibleAdapters, executionStatus, activeExchange]);
+  }, [compatibleAdapters, executionStatus, activeExchange, isPaperWorkspace]);
 
   const effectiveVenueId: ExchangeId = useMemo(
     () =>
-      resolveEffectiveVenueId({
+      resolveWorkspaceEffectiveVenue({
         compatibleAdapters,
         activeExchange,
         defaultVenue: meta.defaultVenue,
-        executionMode,
         executionStatus,
+        workspaceMode,
       }),
-    [compatibleAdapters, activeExchange, meta.defaultVenue, executionMode, executionStatus]
+    [compatibleAdapters, activeExchange, meta.defaultVenue, executionStatus, workspaceMode]
   );
 
   // When trading a .US ticker via Binance in LIVE mode, automatically switch to FUTURES (TradFi USDT-M perp)
   useEffect(() => {
     if (
-      executionMode === 'LIVE' &&
+      effectiveExecutionMode === 'LIVE' &&
       effectiveVenueId === 'binance' &&
       isBinanceTradFiUsSymbol(activeSymbol) &&
       orderMarketType !== 'FUTURES'
     ) {
       setOrderMarketType('FUTURES');
     }
-  }, [executionMode, effectiveVenueId, activeSymbol, orderMarketType]);
+  }, [effectiveExecutionMode, effectiveVenueId, activeSymbol, orderMarketType]);
 
   const supportsFuturesTicket =
     isPerpetualSymbol(activeSymbol) ||
@@ -723,6 +743,10 @@ export function MarketTerminalView({
     tpSlEnabled && openingDirection !== null && takeProfitInput.trim() !== ''
       ? Number(takeProfitInput)
       : undefined;
+  const parsedTakeProfit2 =
+    tpSlEnabled && splitTpEnabled && openingDirection !== null && takeProfit2Input.trim() !== ''
+      ? Number(takeProfit2Input)
+      : undefined;
   const parsedStopLoss =
     tpSlEnabled && openingDirection !== null && stopLossInput.trim() !== ''
       ? Number(stopLossInput)
@@ -757,6 +781,59 @@ export function MarketTerminalView({
     normalizedPreview.normalizedQty,
     meta.lotSize,
     meta.contractMultiplier,
+  ]);
+
+  const blendedTpSlSummary = useMemo(() => {
+    if (
+      !tpSlEnabled ||
+      !splitTpEnabled ||
+      openingDirection === null ||
+      parsedTakeProfit2 === undefined
+    ) {
+      return null;
+    }
+    if (!Number.isFinite(parsedTakeProfit2) || parsedTakeProfit2 <= 0) {
+      return { valid: false, error: 'TP2 远端止盈价无效，请输入大于 0 的有效价格。', blendedProfitUsd: null, blendedRr: null };
+    }
+    if (openingDirection === 'LONG' && parsedTakeProfit2 <= effectivePrice) {
+      return { valid: false, error: '做多 TP2 远端止盈价必须高于入场价。', blendedProfitUsd: null, blendedRr: null };
+    }
+    if (openingDirection === 'SHORT' && parsedTakeProfit2 >= effectivePrice) {
+      return { valid: false, error: '做空 TP2 远端止盈价必须低于入场价。', blendedProfitUsd: null, blendedRr: null };
+    }
+    const qty =
+      Number.isFinite(parsedQty) && parsedQty > 0
+        ? normalizedPreview.normalizedQty
+        : meta.lotSize;
+    const mult = meta.contractMultiplier || 1;
+    const tp2ProfitUsd = Math.abs(parsedTakeProfit2 - effectivePrice) * qty * mult;
+    const tp1ProfitUsd =
+      tpSlValidation?.valid && tpSlValidation.estimatedProfitUsd !== null
+        ? tpSlValidation.estimatedProfitUsd
+        : tp2ProfitUsd;
+    const blendedProfitUsd = 0.5 * tp1ProfitUsd + 0.5 * tp2ProfitUsd;
+    const lossUsd = tpSlValidation?.valid ? tpSlValidation.estimatedLossUsd : null;
+    const blendedRr =
+      lossUsd !== null && lossUsd > 1e-8
+        ? Number((blendedProfitUsd / lossUsd).toFixed(2))
+        : null;
+    return {
+      valid: true,
+      error: undefined,
+      blendedProfitUsd,
+      blendedRr,
+    };
+  }, [
+    tpSlEnabled,
+    splitTpEnabled,
+    openingDirection,
+    parsedTakeProfit2,
+    effectivePrice,
+    parsedQty,
+    normalizedPreview.normalizedQty,
+    meta.lotSize,
+    meta.contractMultiplier,
+    tpSlValidation,
   ]);
 
   const [derivativesSnapshot, setDerivativesSnapshot] =
@@ -843,40 +920,39 @@ export function MarketTerminalView({
   ]);
 
   const walletBalancesContext = useMemo<WalletBalancesContext>(() => {
-    const synced = Boolean(liveAccountSnapshot && liveAccountSnapshot.ok);
+    const synced = Boolean(isLiveWorkspace && liveAccountSnapshot && liveAccountSnapshot.ok);
     return {
-      executionMode,
-      paperCashUsd: cashUsdt,
-      paperFuturesCashUsd: futuresCashUsdt,
+      executionMode: effectiveExecutionMode,
+      paperCashUsd: isPaperWorkspace ? cashUsdt : 0,
+      paperFuturesCashUsd: isPaperWorkspace ? futuresCashUsdt : 0,
       liveSpotAvailableUsd: liveAccountSnapshot?.availableCashUsd ?? 0,
       liveFuturesAvailableUsd: liveAccountSnapshot?.futuresAvailableUsd ?? 0,
       liveEarnUsd: liveAccountSnapshot?.earnUsd ?? 0,
       liveAccountSynced: synced,
     };
-  }, [executionMode, cashUsdt, futuresCashUsdt, liveAccountSnapshot]);
+  }, [isLiveWorkspace, isPaperWorkspace, effectiveExecutionMode, cashUsdt, futuresCashUsdt, liveAccountSnapshot]);
 
   const liveHoldingsPartition = useMemo(
     () => partitionLiveAccountHoldings(liveAccountSnapshot, 1),
     [liveAccountSnapshot]
   );
 
-  const effectiveAccountEquityUsd = useMemo(() => {
-    if (
-      executionMode === 'LIVE' &&
-      liveAccountSnapshot?.ok &&
-      liveAccountSnapshot.totalEquityUsd !== undefined &&
-      liveAccountSnapshot.totalEquityUsd > 0
-    ) {
-      return liveAccountSnapshot.totalEquityUsd;
-    }
-    return totalEquityUsdt;
-  }, [executionMode, liveAccountSnapshot, totalEquityUsdt]);
+  const effectiveAccountEquityUsd = useMemo(
+    () =>
+      resolveWorkspaceAccountEquityUsd({
+        workspaceMode,
+        liveAccountSnapshot,
+        paperTotalEquityUsdt: totalEquityUsdt,
+      }),
+    [workspaceMode, liveAccountSnapshot, totalEquityUsdt]
+  );
 
   const activeWalletHoldingQty = useMemo(() => {
     const baseAsset = activeSymbol.includes('/')
       ? activeSymbol.split('/')[0].toUpperCase()
       : activeSymbol.split('.')[0].toUpperCase();
-    if (executionMode === 'LIVE' && liveAccountSnapshot?.ok) {
+    if (isLiveWorkspace) {
+      if (!liveAccountSnapshot?.ok) return 0;
       if (effectiveMarketType === 'FUTURES') {
         const targetSide: 'LONG' | 'SHORT' =
           futuresAction === 'CLOSE_SHORT' ? 'SHORT' : 'LONG';
@@ -899,7 +975,7 @@ export function MarketTerminalView({
     return paperPos ? paperPos.quantity : 0;
   }, [
     activeSymbol,
-    executionMode,
+    isLiveWorkspace,
     liveAccountSnapshot,
     effectiveMarketType,
     futuresAction,
@@ -944,17 +1020,19 @@ export function MarketTerminalView({
         type: orderType,
         quantity: Number.isFinite(parsedQty) && parsedQty > 0 ? normalizedPreview.normalizedQty : 0,
         price: effectivePrice,
+        takeProfitPrice: parsedTakeProfit,
+        stopLossPrice: parsedStopLoss,
         marketType: effectiveMarketType,
         futuresAction: effectiveMarketType === 'FUTURES' ? futuresAction : undefined,
         leverage: effectiveMarketType === 'FUTURES' ? futuresLeverage : 1,
         reduceOnly: effectiveReduceOnly,
         marginMode: futuresMarginMode,
-        executionMode,
+        executionMode: effectiveExecutionMode,
         source: 'MANUAL',
       },
       accountEquityUsdt: effectiveAccountEquityUsd,
-      positions,
-      openOrders: orders,
+      positions: isPaperWorkspace ? positions : [],
+      openOrders: workspaceOrders,
       dailyPnlPct,
       riskConfig,
       circuitBreakerTripped,
@@ -967,15 +1045,18 @@ export function MarketTerminalView({
     parsedQty,
     normalizedPreview.normalizedQty,
     effectivePrice,
+    parsedTakeProfit,
+    parsedStopLoss,
     effectiveMarketType,
     futuresAction,
     futuresLeverage,
     effectiveReduceOnly,
     futuresMarginMode,
-    executionMode,
+    effectiveExecutionMode,
     effectiveAccountEquityUsd,
+    isPaperWorkspace,
     positions,
-    orders,
+    workspaceOrders,
     dailyPnlPct,
     riskConfig,
     circuitBreakerTripped,
@@ -1167,71 +1248,73 @@ export function MarketTerminalView({
     }
   }, [radarMonitoredSymbols]);
 
-  // Derive unified live + paper trading holdings (strictly Spot / Stock / Futures — NEVER Simple Earn or cash!)
+  // Derive strictly workspace-isolated holdings (LIVE never falls back to fake Paper positions)
   const radarHoldings = useMemo<RadarHoldingInput[]>(() => {
     const map = new Map<SymbolId, RadarHoldingInput>();
-    if (showLiveAccount && liveAccountSnapshot?.ok) {
-      for (const bal of liveHoldingsPartition.spotAndStockPositions) {
-        const sym = normalizeBalanceAssetToRadarSymbol(bal.asset, false);
-        if (!sym) continue;
-        const totalQty = bal.free + bal.locked;
-        if (totalQty <= 0) continue;
-        if (bal.usdValue !== undefined && bal.usdValue < 15) continue;
-        const canonicalBase = sym.split(/[/.]/)[0];
-        const overrideCost =
-          manualCostOverrides[normalizeKey(sym)] ??
-          manualCostOverrides[canonicalBase] ??
-          manualCostOverrides[bal.asset.toUpperCase()];
-        const avgCost =
-          overrideCost && overrideCost > 0
-            ? overrideCost
-            : bal.avgCostUsd && bal.avgCostUsd > 0
-              ? bal.avgCostUsd
-              : null;
-        const existing = map.get(sym);
-        if (existing) {
-          const mergedQty = existing.quantity + totalQty;
-          const mergedMarketValue =
-            existing.marketValueUsd !== undefined || bal.usdValue !== undefined
-              ? (existing.marketValueUsd ?? 0) + (bal.usdValue ?? 0)
-              : undefined;
-          map.set(sym, {
-            ...existing,
-            quantity: mergedQty,
-            avgCostPrice: existing.avgCostPrice ?? avgCost,
-            marketValueUsd: mergedMarketValue,
-          });
-        } else {
-          map.set(sym, {
-            symbol: sym,
-            quantity: totalQty,
-            avgCostPrice: avgCost,
-            marketValueUsd: bal.usdValue,
-            source: 'LIVE',
-          });
+    if (isLiveWorkspace) {
+      if (liveAccountSnapshot?.ok) {
+        for (const bal of liveHoldingsPartition.spotAndStockPositions) {
+          const sym = normalizeBalanceAssetToRadarSymbol(bal.asset, false);
+          if (!sym) continue;
+          const totalQty = bal.free + bal.locked;
+          if (totalQty <= 0) continue;
+          if (bal.usdValue !== undefined && bal.usdValue < 15) continue;
+          const canonicalBase = sym.split(/[/.]/)[0];
+          const overrideCost =
+            manualCostOverrides[normalizeKey(sym)] ??
+            manualCostOverrides[canonicalBase] ??
+            manualCostOverrides[bal.asset.toUpperCase()];
+          const avgCost =
+            overrideCost && overrideCost > 0
+              ? overrideCost
+              : bal.avgCostUsd && bal.avgCostUsd > 0
+                ? bal.avgCostUsd
+                : null;
+          const existing = map.get(sym);
+          if (existing) {
+            const mergedQty = existing.quantity + totalQty;
+            const mergedMarketValue =
+              existing.marketValueUsd !== undefined || bal.usdValue !== undefined
+                ? (existing.marketValueUsd ?? 0) + (bal.usdValue ?? 0)
+                : undefined;
+            map.set(sym, {
+              ...existing,
+              quantity: mergedQty,
+              avgCostPrice: existing.avgCostPrice ?? avgCost,
+              marketValueUsd: mergedMarketValue,
+            });
+          } else {
+            map.set(sym, {
+              symbol: sym,
+              quantity: totalQty,
+              avgCostPrice: avgCost,
+              marketValueUsd: bal.usdValue,
+              source: 'LIVE',
+            });
+          }
         }
-      }
-      for (const lp of [
-        ...liveHoldingsPartition.futuresPositions,
-        ...liveHoldingsPartition.brokerEquityPositions,
-      ]) {
-        if (lp.quantity <= 0) continue;
-        const sym = lp.symbol.toUpperCase();
-        if (!map.has(sym)) {
-          const overrideCost = manualCostOverrides[normalizeKey(sym)];
-          map.set(sym, {
-            symbol: sym,
-            side: lp.side === 'SHORT' ? 'SHORT' : 'LONG',
-            quantity: lp.quantity,
-            avgCostPrice:
-              overrideCost && overrideCost > 0
-                ? overrideCost
-                : lp.avgEntryPrice > 0
-                  ? lp.avgEntryPrice
-                  : null,
-            marketValueUsd: lp.marketValue,
-            source: 'LIVE',
-          });
+        for (const lp of [
+          ...liveHoldingsPartition.futuresPositions,
+          ...liveHoldingsPartition.brokerEquityPositions,
+        ]) {
+          if (lp.quantity <= 0) continue;
+          const sym = lp.symbol.toUpperCase();
+          if (!map.has(sym)) {
+            const overrideCost = manualCostOverrides[normalizeKey(sym)];
+            map.set(sym, {
+              symbol: sym,
+              side: lp.side === 'SHORT' ? 'SHORT' : 'LONG',
+              quantity: lp.quantity,
+              avgCostPrice:
+                overrideCost && overrideCost > 0
+                  ? overrideCost
+                  : lp.avgEntryPrice > 0
+                    ? lp.avgEntryPrice
+                    : null,
+              marketValueUsd: lp.marketValue,
+              source: 'LIVE',
+            });
+          }
         }
       }
     } else {
@@ -1248,7 +1331,17 @@ export function MarketTerminalView({
       }
     }
     return Array.from(map.values());
-  }, [showLiveAccount, liveAccountSnapshot, liveHoldingsPartition, positions, manualCostOverrides]);
+  }, [isLiveWorkspace, liveAccountSnapshot, liveHoldingsPartition, positions, manualCostOverrides]);
+
+  const workspaceHeldSymbols = useMemo(
+    () =>
+      buildWorkspaceHeldSymbolSet({
+        workspaceMode,
+        liveHoldingSymbols: radarHoldings.filter((h) => h.source === 'LIVE').map((h) => h.symbol),
+        paperPositions: positions,
+      }),
+    [workspaceMode, radarHoldings, positions]
+  );
 
   const effectiveRadarSymbols = useMemo<SymbolId[]>(() => {
     const set = new Set<SymbolId>(radarMonitoredSymbols);
@@ -1426,12 +1519,13 @@ export function MarketTerminalView({
       const targetBase = prefill.symbol.includes('/')
         ? prefill.symbol.split('/')[0].toUpperCase()
         : prefill.symbol.split('.')[0].toUpperCase();
-      const targetHoldingQty =
-        executionMode === 'LIVE' && liveAccountSnapshot?.ok
+      const targetHoldingQty = isLiveWorkspace
+        ? liveAccountSnapshot?.ok
           ? liveAccountSnapshot.balances.find(
               (b) => b.asset.toUpperCase() === targetBase && !b.isEarn
             )?.free ?? 0
-          : positions.find((p) => p.symbol === prefill.symbol)?.quantity ?? 0;
+          : 0
+        : positions.find((p) => p.symbol === prefill.symbol)?.quantity ?? 0;
 
       const requestedLev =
         prefill.leverage && prefill.leverage >= 1
@@ -1498,6 +1592,18 @@ export function MarketTerminalView({
         if (prefill.takeProfitPrice && Number.isFinite(prefill.takeProfitPrice) && prefill.takeProfitPrice > 0) {
           setTakeProfitInput(String(prefill.takeProfitPrice));
         }
+        if (
+          prefill.takeProfit2Price &&
+          Number.isFinite(prefill.takeProfit2Price) &&
+          prefill.takeProfit2Price > 0 &&
+          (!prefill.takeProfitPrice || Math.abs(prefill.takeProfit2Price - prefill.takeProfitPrice) > 1e-8)
+        ) {
+          setTakeProfit2Input(String(prefill.takeProfit2Price));
+          setSplitTpEnabled(true);
+        } else {
+          setTakeProfit2Input('');
+          setSplitTpEnabled(false);
+        }
       }
       if (prefill.pinLevel) {
         setPinnedPriceLevel(prefill.pinLevel);
@@ -1523,7 +1629,7 @@ export function MarketTerminalView({
       effectiveAccountEquityUsd,
       effectiveVenueId,
       effectiveMarketType,
-      executionMode,
+      isLiveWorkspace,
       futuresLeverage,
       handleSelectSymbolWithDefaultQty,
       liveAccountSnapshot,
@@ -1546,23 +1652,23 @@ export function MarketTerminalView({
       priceBySymbol[activeSymbol] = currentPrice;
     }
     return evaluateOrderGuardianAlerts({
-      openOrders: orders,
+      openOrders: workspaceOrders,
       priceBySymbol,
       radarSignals: radarResult?.signals ?? [],
       macroBlackoutActive,
       macroEventLabel: macroBlackoutActive ? 'CPI/FOMC 高波事件窗口' : null,
     });
-  }, [orders, tickers, activeSymbol, currentPrice, radarResult, macroBlackoutActive]);
+  }, [workspaceOrders, tickers, activeSymbol, currentPrice, radarResult, macroBlackoutActive]);
 
   const handleCancelOrderById = useCallback(
     (orderId: string) => {
-      const target = orders.find((o) => o.id === orderId);
+      const target = workspaceOrders.find((o) => o.id === orderId);
       if (!target) return;
       void onCancelOrder(target).then((res) => {
         setFeedback({ ok: res.ok, text: res.message });
       });
     },
-    [orders, onCancelOrder]
+    [workspaceOrders, onCancelOrder]
   );
 
   // Notify immediately when a new high-priority Order Guardian cancel alert fires
@@ -1915,19 +2021,105 @@ export function MarketTerminalView({
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+    const boundary = validateWorkspaceOrderBoundary({
+      workspaceMode,
+      executionMode: effectiveExecutionMode,
+      venueId: effectiveVenueId,
+    });
+    if (!boundary.ok) {
+      setFeedback({ ok: false, text: boundary.reason ?? '执行模式与当前工作区隔离规则冲突' });
+      return;
+    }
     if (tpSlValidation && !tpSlValidation.valid) {
       setFeedback({ ok: false, text: tpSlValidation.error ?? '止盈/止损价格方向无效，请检查' });
       return;
     }
+    if (blendedTpSlSummary && !blendedTpSlSummary.valid) {
+      setFeedback({ ok: false, text: blendedTpSlSummary.error ?? 'TP2 远端止盈价方向无效，请检查' });
+      return;
+    }
+    const totalQty =
+      Number.isFinite(parsedQty) && parsedQty > 0 ? normalizedPreview.normalizedQty : 0;
+    const shouldSplitTp =
+      tpSlEnabled &&
+      splitTpEnabled &&
+      openingDirection !== null &&
+      parsedTakeProfit !== undefined &&
+      parsedTakeProfit2 !== undefined &&
+      Number.isFinite(parsedTakeProfit2) &&
+      parsedTakeProfit2 > 0;
+
     setSubmitting(true);
     setFeedback(null);
     try {
+      if (shouldSplitTp) {
+        const step = Math.max(meta.lotSize, 1e-8);
+        const halfSteps = Math.floor(totalQty / 2 / step);
+        const leg1Qty = Number((halfSteps * step).toFixed(meta.qtyPrecision));
+        const leg2Qty = Number((totalQty - leg1Qty).toFixed(meta.qtyPrecision));
+        const minNotional = getExchangeMinNotionalUsd(activeSymbol, effectiveMarketType);
+        if (
+          leg1Qty <= 0 ||
+          leg2Qty <= 0 ||
+          leg1Qty * effectivePrice < minNotional ||
+          leg2Qty * effectivePrice < minNotional
+        ) {
+          setFeedback({
+            ok: false,
+            text: `当前数量 ${totalQty} 按 50%/50% 拆单后单腿低于最小下单门槛 ($${minNotional})，请取消勾选「拆分两笔委托」或适当增加数量。`,
+          });
+          return;
+        }
+        const baseOrder = {
+          symbol: activeSymbol,
+          exchange: effectiveVenueId,
+          side: effectiveTicketSide,
+          type: orderType,
+          price: effectivePrice,
+          referenceMarketPrice: currentPrice,
+          stopLossPrice: parsedStopLoss,
+          marketType: effectiveMarketType,
+          futuresAction: effectiveMarketType === 'FUTURES' ? futuresAction : undefined,
+          leverage: effectiveMarketType === 'FUTURES' ? futuresLeverage : 1,
+          reduceOnly: effectiveReduceOnly,
+          marginMode: effectiveMarketType === 'FUTURES' ? futuresMarginMode : undefined,
+          source: 'MANUAL' as const,
+          executionMode: effectiveExecutionMode,
+        };
+        const leg1Res = await onSubmitOrder({
+          ...baseOrder,
+          quantity: leg1Qty,
+          takeProfitPrice: parsedTakeProfit,
+        });
+        if (!leg1Res.approved) {
+          setFeedback({ ok: false, text: `第 1 笔 (TP1 50%) 拦截：${leg1Res.message}` });
+          return;
+        }
+        const leg2Res = await onSubmitOrder({
+          ...baseOrder,
+          quantity: leg2Qty,
+          takeProfitPrice: parsedTakeProfit2,
+        });
+        if (!leg2Res.approved) {
+          setFeedback({
+            ok: false,
+            text: `第 1 笔 (TP1 ${leg1Qty}) 已发送，但第 2 笔 (TP2 ${leg2Qty}) 被拦截：${leg2Res.message}`,
+          });
+          return;
+        }
+        setFeedback({
+          ok: true,
+          text: `已按 TP1 / TP2 拆分为两笔 50% 委托发送：第 1 笔 ${leg1Qty} (TP1 ${parsedTakeProfit}) + 第 2 笔 ${leg2Qty} (TP2 ${parsedTakeProfit2})`,
+        });
+        return;
+      }
+
       const res = await onSubmitOrder({
         symbol: activeSymbol,
         exchange: effectiveVenueId,
         side: effectiveTicketSide,
         type: orderType,
-        quantity: Number.isFinite(parsedQty) && parsedQty > 0 ? normalizedPreview.normalizedQty : 0,
+        quantity: totalQty,
         price: effectivePrice,
         referenceMarketPrice: currentPrice,
         takeProfitPrice: parsedTakeProfit,
@@ -1938,7 +2130,7 @@ export function MarketTerminalView({
         reduceOnly: effectiveReduceOnly,
         marginMode: effectiveMarketType === 'FUTURES' ? futuresMarginMode : undefined,
         source: 'MANUAL',
-        executionMode,
+        executionMode: effectiveExecutionMode,
       });
       setFeedback({ ok: res.approved, text: res.message });
     } finally {
@@ -2045,6 +2237,26 @@ export function MarketTerminalView({
         realizedPnlUsd: historyMatches && liveTradeHistory ? liveTradeHistory.realizedPnlUsd : null,
         rawFills,
         historyMessage: historyMatches ? liveTradeHistory?.message : undefined,
+      };
+    }
+
+    if (isLiveWorkspace) {
+      return {
+        mode: 'LIVE' as const,
+        baseAsset: activeSymbol.split('/')[0],
+        quantity: 0,
+        marketValueUsd: 0,
+        hasEarn: false,
+        costPrice: null,
+        breakevenCostPrice: null,
+        tradeCoveredQty: null,
+        hasUntrackedQtyGap: false,
+        costSource: 'UNAVAILABLE' as const,
+        unrealizedPnlUsd: null,
+        unrealizedPnlPct: null,
+        realizedPnlUsd: null,
+        rawFills: [],
+        historyMessage: undefined,
       };
     }
 
@@ -2173,8 +2385,8 @@ export function MarketTerminalView({
   ]);
 
   const activeOpenOrders = useMemo(
-    () => orders.filter((o) => o.symbol === activeSymbol && o.status === 'OPEN'),
-    [orders, activeSymbol]
+    () => workspaceOrders.filter((o) => o.symbol === activeSymbol && o.status === 'OPEN'),
+    [workspaceOrders, activeSymbol]
   );
 
   const startEditPositionTpSl = (pos: PositionRecord) => {
@@ -2267,9 +2479,9 @@ export function MarketTerminalView({
       }
 
       const isBuyLong = intent.action === 'LIMIT_BUY_LONG';
-      const hasLongHolding =
-        positions.some((p) => p.symbol === activeSymbol && p.side === 'LONG') ||
-        (showLiveAccount && activePositionSummary.quantity > 0);
+      const hasLongHolding = isPaperWorkspace
+        ? positions.some((p) => p.symbol === activeSymbol && p.side === 'LONG')
+        : showLiveAccount && activePositionSummary.quantity > 0;
       const useFutures =
         effectiveMarketType === 'FUTURES' ||
         (!isBuyLong && !hasLongHolding && supportsFuturesTicket);
@@ -2279,7 +2491,7 @@ export function MarketTerminalView({
           : 'OPEN_SHORT'
         : undefined;
       const chosenSide: OrderSide = isBuyLong ? 'BUY' : 'SELL';
-      const isLiveProtected = executionMode === 'LIVE' && effectiveVenueId !== 'paper';
+      const isLiveProtected = isLiveWorkspace;
 
       if (isLiveProtected) {
         if (useFutures) {
@@ -2359,7 +2571,7 @@ export function MarketTerminalView({
       showLiveAccount,
       effectiveMarketType,
       supportsFuturesTicket,
-      executionMode,
+      effectiveExecutionMode,
       effectiveVenueId,
       parsedQty,
       normalizedPreview.normalizedQty,
@@ -2403,6 +2615,7 @@ export function MarketTerminalView({
   return (
     <div
       data-testid="terminal-workbench-grid"
+      data-workspace-mode={workspaceMode}
       data-left-collapsed={sidebarLayout.leftCollapsed ? 'true' : 'false'}
       data-right-collapsed={sidebarLayout.rightCollapsed ? 'true' : 'false'}
       style={{ '--qd-grid-cols': computeTerminalGridCols(sidebarLayout) } as CSSProperties}
@@ -2598,7 +2811,7 @@ export function MarketTerminalView({
                     const t = tickers[sym.symbol];
                     const isSelected = sym.symbol === activeSymbol;
                     const isFav = favorites.includes(sym.symbol);
-                    const pos = positions.find((p) => p.symbol === sym.symbol);
+                    const hasHeldPos = workspaceHeldSymbols.has(sym.symbol.toUpperCase());
                     const change = t?.change24hPct ?? 0;
                     const sessionClosed = isEquitySessionClosed(sym.symbol).closed;
 
@@ -2621,7 +2834,7 @@ export function MarketTerminalView({
                               <span className="text-[13px] font-semibold text-[var(--qd-text)] truncate">
                                 {sym.symbol}
                               </span>
-                              {pos && (
+                              {hasHeldPos && (
                                 <span className="text-[10px] text-[var(--qd-accent-text)] font-medium shrink-0">
                                   持仓
                                 </span>
@@ -2723,175 +2936,179 @@ export function MarketTerminalView({
               )}
             </div>
 
-            {/* Account Summary Footer */}
-            <div className="mt-auto border-t border-[var(--qd-border)] px-3.5 py-3 bg-[var(--qd-surface)] space-y-2">
-              {showLiveAccount ? (
-                <>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-[11px] font-semibold text-[var(--qd-up)] truncate">
-                        {liveAccountSnapshot.venueId.toUpperCase()} 实盘账户
-                      </span>
-                      <span className="text-[10px] font-mono text-[var(--qd-text-muted)] shrink-0">
-                        · {liveAccountSnapshot.environment === 'MAINNET' ? '主网' : '测试网'}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
+            {/* Account Summary Footer (Strictly Isolated by Workspace Mode) */}
+            <div
+              className="mt-auto border-t border-[var(--qd-border)] px-3.5 py-3 bg-[var(--qd-surface)] space-y-2"
+              data-testid="sidebar-account-footer"
+            >
+              {isLiveWorkspace ? (
+                showLiveAccount && liveAccountSnapshot ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[11px] font-semibold text-[var(--qd-up)] truncate">
+                          {liveAccountSnapshot.venueId.toUpperCase()} 实盘账户
+                        </span>
+                        <span className="text-[10px] font-mono text-[var(--qd-text-muted)] shrink-0">
+                          · {liveAccountSnapshot.environment === 'MAINNET' ? '主网' : '测试网'}
+                        </span>
+                      </div>
                       <button
                         type="button"
                         onClick={() => onSyncLiveAccount(liveAccountSnapshot.venueId)}
                         disabled={syncingLiveAccount}
                         aria-label="刷新实盘账户余额"
                         title="刷新实盘账户余额"
-                        className="qd-rail-btn h-6 w-6 disabled:opacity-50 cursor-pointer"
+                        className="qd-rail-btn h-6 w-6 disabled:opacity-50 cursor-pointer shrink-0"
                       >
                         <RefreshCw
                           className={`h-3 w-3 ${syncingLiveAccount ? 'animate-spin text-[var(--qd-accent-text)]' : ''}`}
                         />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          userToggledAccountModeRef.current = true;
-                          setAccountViewMode('paper');
-                        }}
-                        aria-label="切换至模拟账户"
-                        className="text-[10px] px-1.5 py-0.5 rounded-md border border-[var(--qd-border)] text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] hover:border-[var(--qd-border-strong)] transition-colors cursor-pointer"
-                      >
-                        切模拟
-                      </button>
                     </div>
-                  </div>
-                  <div className="flex items-baseline justify-between font-mono tabular-nums">
-                    <span className="text-xs text-[var(--qd-text-muted)]">实盘总权益</span>
-                    <span className="text-sm font-semibold text-[var(--qd-text)]">
-                      $
-                      {(liveAccountSnapshot.totalEquityUsd ?? 0).toLocaleString('en-US', {
-                        minimumFractionDigits: 2,
-                        maximumFractionDigits: 2,
-                      })}
-                    </span>
-                  </div>
-                  <div className="flex items-baseline justify-between font-mono tabular-nums">
-                    <span className="text-xs text-[var(--qd-text-muted)]">现货可用</span>
-                    <span className="text-xs text-[var(--qd-text-secondary)]">
-                      $
-                      {(liveAccountSnapshot.availableCashUsd ?? 0).toLocaleString('en-US', {
-                        minimumFractionDigits: 2,
-                        maximumFractionDigits: 2,
-                      })}
-                    </span>
-                  </div>
-                  {liveAccountSnapshot.futuresAvailableUsd !== undefined && (
                     <div className="flex items-baseline justify-between font-mono tabular-nums">
-                      <span className="text-xs text-[var(--qd-text-muted)]">
-                        {liveAccountSnapshot.futuresAccountMode === 'PORTFOLIO_MARGIN'
-                          ? '统一账户'
-                          : '合约可用'}
-                      </span>
-                      <span className="text-xs text-[var(--qd-accent-text)]">
+                      <span className="text-xs text-[var(--qd-text-muted)]">实盘总权益</span>
+                      <span className="text-sm font-semibold text-[var(--qd-text)]">
                         $
-                        {liveAccountSnapshot.futuresAvailableUsd.toLocaleString('en-US', {
+                        {(liveAccountSnapshot.totalEquityUsd ?? 0).toLocaleString('en-US', {
                           minimumFractionDigits: 2,
                           maximumFractionDigits: 2,
                         })}
                       </span>
                     </div>
-                  )}
-                  {(liveAccountSnapshot.earnUsd ?? 0) > 0 && (
                     <div className="flex items-baseline justify-between font-mono tabular-nums">
-                      <span className="text-xs text-[var(--qd-text-muted)]">活期理财</span>
-                      <span className="text-xs text-[var(--qd-warn)]">
+                      <span className="text-xs text-[var(--qd-text-muted)]">现货可用</span>
+                      <span className="text-xs text-[var(--qd-text-secondary)]">
                         $
-                        {(liveAccountSnapshot.earnUsd ?? 0).toLocaleString('en-US', {
+                        {(liveAccountSnapshot.availableCashUsd ?? 0).toLocaleString('en-US', {
                           minimumFractionDigits: 2,
                           maximumFractionDigits: 2,
                         })}
                       </span>
                     </div>
-                  )}
-                  {livePortfolioCostStats.trackedCount > 0 && (
-                    <div className="flex items-baseline justify-between font-mono tabular-nums">
-                      <span className="text-xs text-[var(--qd-text-muted)]">持仓浮盈亏</span>
-                      <span
-                        className={`text-xs font-medium ${
-                          livePortfolioCostStats.totalUnrealizedUsd >= 0
-                            ? 'text-[var(--qd-up)]'
-                            : 'text-[var(--qd-down)]'
-                        }`}
-                      >
-                        {livePortfolioCostStats.totalUnrealizedUsd >= 0 ? '+' : ''}$
-                        {livePortfolioCostStats.totalUnrealizedUsd.toFixed(2)}
-                        {livePortfolioCostStats.totalCostUsd > 0
-                          ? ` (${((livePortfolioCostStats.totalUnrealizedUsd / livePortfolioCostStats.totalCostUsd) * 100) >= 0 ? '+' : ''}${((livePortfolioCostStats.totalUnrealizedUsd / livePortfolioCostStats.totalCostUsd) * 100).toFixed(2)}%)`
-                          : ''}
-                      </span>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between pt-0.5 text-[10px] text-[var(--qd-text-muted)] font-mono">
-                    <span>交易持仓 {liveHoldingsPartition.totalTradingPositionCount} 项</span>
-                    <span>
-                      同步于{' '}
-                      {new Date(liveAccountSnapshot.timestamp * 1000).toLocaleTimeString('zh-CN', {
-                        hour12: false,
-                      })}
-                    </span>
-                  </div>
-                  {onOpenAccount && (
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.98 }}
-                      transition={SPRING_TACTILE}
-                      onClick={() => onOpenAccount('MAIN_UMFUTURE')}
-                      data-testid="sidebar-open-account-btn"
-                      className="qd-card-surface w-full mt-1 py-1.5 px-2.5 rounded-xl text-[11px] text-[var(--qd-text)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <ArrowLeftRight className="h-3 w-3 text-[var(--qd-accent-text)]" />
-                      <span>账户资产与现货/合约划转</span>
-                    </motion.button>
-                  )}
-                </>
-              ) : (
-                <>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-[var(--qd-text-secondary)]">
-                      模拟保证金账户
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {hasLiveAccount ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            userToggledAccountModeRef.current = true;
-                            setAccountViewMode('live');
-                          }}
-                          aria-label="切换至实盘账户"
-                          className="text-[10px] px-1.5 py-0.5 rounded-md border border-[var(--qd-up)]/40 bg-[var(--qd-up-soft)] text-[var(--qd-up)] transition-colors cursor-pointer"
+                    {liveAccountSnapshot.futuresAvailableUsd !== undefined && (
+                      <div className="flex items-baseline justify-between font-mono tabular-nums">
+                        <span className="text-xs text-[var(--qd-text-muted)]">
+                          {liveAccountSnapshot.futuresAccountMode === 'PORTFOLIO_MARGIN'
+                            ? '统一账户'
+                            : '合约可用'}
+                        </span>
+                        <span className="text-xs text-[var(--qd-accent-text)]">
+                          $
+                          {liveAccountSnapshot.futuresAvailableUsd.toLocaleString('en-US', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </span>
+                      </div>
+                    )}
+                    {(liveAccountSnapshot.earnUsd ?? 0) > 0 && (
+                      <div className="flex items-baseline justify-between font-mono tabular-nums">
+                        <span className="text-xs text-[var(--qd-text-muted)]">活期理财</span>
+                        <span className="text-xs text-[var(--qd-warn)]">
+                          $
+                          {(liveAccountSnapshot.earnUsd ?? 0).toLocaleString('en-US', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </span>
+                      </div>
+                    )}
+                    {livePortfolioCostStats.trackedCount > 0 && (
+                      <div className="flex items-baseline justify-between font-mono tabular-nums">
+                        <span className="text-xs text-[var(--qd-text-muted)]">持仓浮盈亏</span>
+                        <span
+                          className={`text-xs font-medium ${
+                            livePortfolioCostStats.totalUnrealizedUsd >= 0
+                              ? 'text-[var(--qd-up)]'
+                              : 'text-[var(--qd-down)]'
+                          }`}
                         >
-                          切实盘
-                        </button>
-                      ) : firstConfiguredVenue ? (
+                          {livePortfolioCostStats.totalUnrealizedUsd >= 0 ? '+' : ''}$
+                          {livePortfolioCostStats.totalUnrealizedUsd.toFixed(2)}
+                          {livePortfolioCostStats.totalCostUsd > 0
+                            ? ` (${((livePortfolioCostStats.totalUnrealizedUsd / livePortfolioCostStats.totalCostUsd) * 100) >= 0 ? '+' : ''}${((livePortfolioCostStats.totalUnrealizedUsd / livePortfolioCostStats.totalCostUsd) * 100).toFixed(2)}%)`
+                            : ''}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between pt-0.5 text-[10px] text-[var(--qd-text-muted)] font-mono">
+                      <span>交易持仓 {liveHoldingsPartition.totalTradingPositionCount} 项</span>
+                      <span>
+                        同步于{' '}
+                        {new Date(liveAccountSnapshot.timestamp * 1000).toLocaleTimeString('zh-CN', {
+                          hour12: false,
+                        })}
+                      </span>
+                    </div>
+                    {onOpenAccount && (
+                      <motion.button
+                        type="button"
+                        whileTap={{ scale: 0.98 }}
+                        transition={SPRING_TACTILE}
+                        onClick={() => onOpenAccount('MAIN_UMFUTURE')}
+                        data-testid="sidebar-open-account-btn"
+                        className="qd-card-surface w-full mt-1 py-1.5 px-2.5 rounded-xl text-[11px] text-[var(--qd-text)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <ArrowLeftRight className="h-3 w-3 text-[var(--qd-accent-text)]" />
+                        <span>实盘资产与现货/合约划转</span>
+                      </motion.button>
+                    )}
+                  </>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-[var(--qd-text-secondary)]">
+                        实盘账户未连接
+                      </span>
+                      {firstConfiguredVenue && (
                         <button
                           type="button"
                           onClick={() => onSyncLiveAccount(firstConfiguredVenue)}
                           disabled={syncingLiveAccount}
-                          aria-label="同步实盘账户"
-                          className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border border-[var(--qd-accent)]/40 bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)] transition-colors disabled:opacity-50 cursor-pointer"
+                          className="inline-flex items-center gap-1 text-[10.5px] px-2 py-0.5 rounded-md border border-[var(--qd-accent)]/40 bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)] disabled:opacity-50 cursor-pointer"
                         >
                           <RefreshCw
                             className={`h-2.5 w-2.5 ${syncingLiveAccount ? 'animate-spin' : ''}`}
                           />
                           <span>{syncingLiveAccount ? '同步中' : '同步实盘'}</span>
                         </button>
-                      ) : (
-                        <span className="text-[11px] font-mono text-[var(--qd-text-muted)]">
-                          USD 折算
-                        </span>
                       )}
                     </div>
+                    <p className="text-[11px] text-[var(--qd-text-muted)] leading-relaxed">
+                      实时盯盘仅对接真实交易通道，不会混入模拟盘资金。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onOpenGateway}
+                      className="qd-card-surface w-full py-1.5 px-2.5 rounded-xl text-[11px] font-medium text-[var(--qd-text)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Wallet className="h-3 w-3 text-[var(--qd-accent-text)]" />
+                      <span>配置交易所 API 通道</span>
+                    </button>
+                    {onOpenPaperSandbox && (
+                      <button
+                        type="button"
+                        onClick={onOpenPaperSandbox}
+                        className="w-full py-1 text-[11px] text-[var(--qd-accent-text)] hover:underline text-center cursor-pointer"
+                      >
+                        去「策略与回测 → 模拟盘演练」→
+                      </button>
+                    )}
+                  </div>
+                )
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-[var(--qd-accent-text)]">
+                      模拟演练虚拟账户
+                    </span>
+                    <span className="text-[10.5px] font-mono text-[var(--qd-text-muted)]">
+                      与实盘隔离
+                    </span>
                   </div>
                   <div className="flex items-baseline justify-between font-mono tabular-nums">
-                    <span className="text-xs text-[var(--qd-text-muted)]">总权益</span>
+                    <span className="text-xs text-[var(--qd-text-muted)]">模拟总权益</span>
                     <span className="text-sm font-semibold text-[var(--qd-text)]">
                       ${totalEquityUsdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}
                     </span>
@@ -2919,19 +3136,6 @@ export function MarketTerminalView({
                       {dailyPnlPct.toFixed(2)}%
                     </span>
                   </div>
-                  {onOpenAccount && (
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.98 }}
-                      transition={SPRING_TACTILE}
-                      onClick={() => onOpenAccount('MAIN_UMFUTURE')}
-                      data-testid="sidebar-open-account-btn"
-                      className="qd-card-surface w-full mt-1 py-1.5 px-2.5 rounded-xl text-[11px] text-[var(--qd-text)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Wallet className="h-3 w-3 text-[var(--qd-accent-text)]" />
-                      <span>账户资产与划转</span>
-                    </motion.button>
-                  )}
                 </>
               )}
             </div>
@@ -3176,7 +3380,7 @@ export function MarketTerminalView({
             symbol={activeSymbol}
             currency={meta.currency}
             marketType={effectiveMarketType}
-            executionMode={executionMode}
+            executionMode={effectiveExecutionMode}
             defaultOrderQty={
               Number.isFinite(parsedQty) && parsedQty > 0
                 ? normalizedPreview.normalizedQty
@@ -3205,12 +3409,17 @@ export function MarketTerminalView({
                 [
                   [
                     'positions',
-                    showLiveAccount
-                      ? `实盘持仓 (${liveHoldingsPartition.totalTradingPositionCount})`
-                      : `跨市场持仓 (${positions.length})`,
+                    isLiveWorkspace
+                      ? `实盘持仓 (${hasLiveAccount ? liveHoldingsPartition.totalTradingPositionCount : 0})`
+                      : `模拟持仓 (${positions.length})`,
                   ],
                   ['fills', `历史加减仓 (${anchoredPositionFills.length})`],
-                  ['orders', `统一委托明细 (${orders.length})`],
+                  [
+                    'orders',
+                    isLiveWorkspace
+                      ? `实盘委托明细 (${workspaceOrders.length})`
+                      : `模拟委托明细 (${workspaceOrders.length})`,
+                  ],
                   ['sentiment', `SA 舆情与事件分析 (${sentimentEvents.length})`],
                   ['signals', `风控与路由审计 (${riskEvents.length})`],
                   ...(studyAlerts.length > 0
@@ -3513,16 +3722,6 @@ export function MarketTerminalView({
                             className={`h-3 w-3 ${syncingLiveAccount ? 'animate-spin text-sky-400' : ''}`}
                           />
                           <span>{syncingLiveAccount ? '同步中...' : '刷新实盘'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            userToggledAccountModeRef.current = true;
-                            setAccountViewMode('paper');
-                          }}
-                          className="px-2.5 py-1 rounded border border-[#252A36] text-[11px] text-neutral-400 hover:text-white transition-colors"
-                        >
-                          查看模拟持仓 ({positions.length})
                         </button>
                       </div>
                     </div>
@@ -3903,27 +4102,38 @@ export function MarketTerminalView({
                       </>
                     )}
                   </>
-                ) : (
-                  <>
-                    {hasLiveAccount && liveAccountSnapshot && (
-                      <div className="px-5 py-2 bg-[#0C0E14] border-b border-[#181B23] flex items-center justify-between text-xs">
-                        <span className="text-neutral-400">当前正在查看本地模拟持仓视图</span>
+                ) : isLiveWorkspace ? (
+                  <div className="py-12 px-6 text-center space-y-3">
+                    <div className="text-sm font-medium text-[var(--qd-text)]">
+                      尚未连接实盘交易账户
+                    </div>
+                    <p className="text-xs text-[var(--qd-text-muted)] max-w-md mx-auto leading-relaxed">
+                      实时盯盘仅展示真实交易所持仓，避免与模拟盘混淆。请先在「接入网关」配置 API 密钥，或前往「策略与回测 → 模拟盘演练」零风险测试策略。
+                    </p>
+                    <div className="flex items-center justify-center gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={onOpenGateway}
+                        className="px-3.5 py-1.5 rounded-xl bg-[var(--qd-accent)] text-white text-xs font-medium hover:opacity-92 transition-opacity cursor-pointer"
+                      >
+                        前往接入网关配置 API
+                      </button>
+                      {onOpenPaperSandbox && (
                         <button
                           type="button"
-                          onClick={() => {
-                            userToggledAccountModeRef.current = true;
-                            setAccountViewMode('live');
-                          }}
-                          className="px-2.5 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                          onClick={onOpenPaperSandbox}
+                          className="px-3.5 py-1.5 rounded-xl border border-[var(--qd-border-strong)] bg-[var(--qd-surface)] text-xs font-medium text-[var(--qd-text)] hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
                         >
-                          切回 {liveAccountSnapshot.venueId.toUpperCase()} 实盘持仓 (
-                          {liveHoldingsPartition.totalTradingPositionCount})
+                          进入模拟盘演练 →
                         </button>
-                      </div>
-                    )}
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <>
                     {positions.length === 0 ? (
-                      <div className="py-12 text-center text-sm text-neutral-500">
-                        当前无模拟持仓头寸，可在右侧统一委托面板下单或启动自动策略引擎。
+                      <div className="py-12 text-center text-sm text-[var(--qd-text-muted)]">
+                        当前无模拟持仓头寸，可在右侧模拟委托面板下单演练，与实盘完全隔离。
                       </div>
                     ) : (
                       <table className="w-full text-xs text-left">
@@ -3961,7 +4171,7 @@ export function MarketTerminalView({
                                   (isFuturesPos ? lev : 1)
                                 : 0;
                             const isEditingThis = editingCostKey === costKey;
-                            const posFillCount = orders.filter(
+                            const posFillCount = workspaceOrders.filter(
                               (o) => o.symbol === pos.symbol && o.status === 'FILLED'
                             ).length;
                             return (
@@ -4478,7 +4688,16 @@ export function MarketTerminalView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#161922] font-mono tabular-nums">
-                  {orders.map((ord) => {
+                  {workspaceOrders.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-10 text-center font-sans text-xs text-[var(--qd-text-muted)]">
+                        {isLiveWorkspace
+                          ? '暂无实盘委托记录（模拟盘委托已隔离至「策略与回测 → 模拟盘演练」）。'
+                          : '暂无模拟委托记录，可在右侧下单演练。'}
+                      </td>
+                    </tr>
+                  ) : (
+                    workspaceOrders.map((ord) => {
                     const ordMeta = getSymbolMeta(ord.symbol);
                     return (
                       <tr key={ord.id} className="hover:bg-[#13161E]">
@@ -4596,7 +4815,8 @@ export function MarketTerminalView({
                         </td>
                       </tr>
                     );
-                  })}
+                  })
+                  )}
                 </tbody>
               </table>
             )}
@@ -4909,171 +5129,114 @@ export function MarketTerminalView({
             </div>
           )}
 
-          {/* Execution Mode Switch: Paper vs Real Signed API */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-[var(--qd-text-secondary)] font-medium">路由执行模式</span>
-              <span className="text-[11px] font-mono text-[var(--qd-text-muted)]">
-                {executionMode === 'LIVE'
-                  ? selectedVenueReadiness?.environment === 'MAINNET'
-                    ? '实盘主网'
-                    : selectedVenueReadiness?.environment === 'LOCAL_BRIDGE'
-                      ? '本地桥接'
-                      : '测试网/模拟盘'
-                  : '本地仿真'}
-              </span>
-            </div>
+          {/* Execution Channel (Strictly isolated: LIVE shows real venues only, PAPER shows isolated simulator) */}
+          {isPaperWorkspace ? (
             <div
-              className="grid grid-cols-2 gap-0.5 p-0.5 bg-[var(--qd-input-bg)] border border-[var(--qd-border)] rounded-xl"
-              role="group"
-              aria-label="执行模式切换"
+              data-testid="paper-ticket-isolation-banner"
+              className="rounded-xl px-3 py-2.5 border border-[var(--qd-accent)]/30 bg-[var(--qd-accent-soft)] space-y-1"
             >
-              <button
-                type="button"
-                onClick={() => {
-                  onChangeExecutionMode('PAPER');
-                  setFeedback(null);
-                }}
-                className={`relative py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
-                  executionMode === 'PAPER'
-                    ? 'text-[var(--qd-text)]'
-                    : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
-                }`}
-              >
-                {executionMode === 'PAPER' && <SlidingTabPill layoutId="ticket-exec-mode-pill" />}
-                <span className="relative z-10">模拟撮合 (Paper)</span>
-              </button>
-              <button
-                type="button"
-                data-testid="exec-mode-live-btn"
-                onClick={() => {
-                  onChangeExecutionMode('LIVE');
-                  // Auto-route from Paper (or unconfigured venue) to the user's configured live venue
-                  const currentIsConfiguredLive =
-                    effectiveVenueId !== 'paper' &&
-                    Boolean(executionStatus?.venues[effectiveVenueId]?.configured);
-                  if (!currentIsConfiguredLive && firstConfiguredCompatibleVenue) {
-                    onSelectExchange(firstConfiguredCompatibleVenue);
-                    if (
-                      firstConfiguredCompatibleVenue === 'binance' &&
-                      isBinanceTradFiUsSymbol(activeSymbol)
-                    ) {
-                      setOrderMarketType('FUTURES');
-                    }
-                  } else if (
-                    effectiveVenueId === 'binance' &&
-                    isBinanceTradFiUsSymbol(activeSymbol)
-                  ) {
-                    setOrderMarketType('FUTURES');
-                  }
-                  setFeedback(null);
-                }}
-                className={`relative py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
-                  executionMode === 'LIVE'
-                    ? 'text-[var(--qd-warn)]'
-                    : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
-                }`}
-              >
-                {executionMode === 'LIVE' && (
-                  <SlidingTabPill
-                    layoutId="ticket-exec-mode-pill"
-                    className="bg-[var(--qd-warn-soft)] border-[var(--qd-warn)]/45"
-                  />
-                )}
-                <span className="relative z-10">真实 API 下单</span>
-              </button>
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[var(--qd-accent-text)]">
+                  模拟撮合引擎 (Paper)
+                </span>
+                <span className="text-[10.5px] font-mono text-[var(--qd-text-muted)]">
+                  本地仿真 · 零真实资金
+                </span>
+              </div>
+              <p className="text-[11px] text-[var(--qd-text-secondary)] leading-relaxed">
+                仅消耗沙盒虚拟资金，绝不触发任何实盘 API 委托，与实盘账户完全隔离。
+              </p>
             </div>
-          </div>
-
-          {/* Venue Selector right inside the ticket */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <label htmlFor="ticket-venue-select" className="text-[var(--qd-text-secondary)] font-medium">
-                执行通道 (交易所 / 券商)
-              </label>
-              <button
-                type="button"
-                onClick={onOpenGateway}
-                className="inline-flex items-center gap-0.5 text-[11px] text-[var(--qd-accent-text)] hover:underline cursor-pointer"
-              >
-                <span>配置与测试</span>
-                <ArrowUpRight className="h-3 w-3" />
-              </button>
-            </div>
-            <select
-              id="ticket-venue-select"
-              value={effectiveVenueId}
-              onChange={(e) => {
-                const nextVenue = e.target.value as ExchangeId;
-                onSelectExchange(nextVenue);
-                if (nextVenue === 'binance' && isBinanceTradFiUsSymbol(activeSymbol)) {
-                  setOrderMarketType('FUTURES');
-                }
-              }}
-              className="qd-input-surface w-full px-3 py-2 rounded-xl text-xs"
-            >
-              {compatibleAdapters.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name}
-                  {a.id === 'binance' && isBinanceTradFiUsSymbol(activeSymbol)
-                    ? ' (美股永续 TradFi)'
-                    : ''}
-                </option>
-              ))}
-            </select>
-
-            {executionMode === 'LIVE' && effectiveVenueId === 'paper' && (
-              <div
-                data-testid="live-paper-venue-warning"
-                className="rounded-xl px-2.5 py-2 text-[11px] leading-relaxed border border-[var(--qd-warn)]/45 bg-[var(--qd-warn-soft)] text-[var(--qd-warn)] space-y-1.5"
-              >
-                <div>
-                  当前通道仍选在「模拟撮合引擎 (Paper)」，真实单不会发往交易所。
-                </div>
-                {firstConfiguredCompatibleVenue ? (
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label
+                  htmlFor="ticket-venue-select"
+                  className="text-[var(--qd-text-secondary)] font-medium"
+                >
+                  实盘执行通道 (交易所 / 券商)
+                </label>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-mono text-[var(--qd-text-muted)]">
+                    {selectedVenueReadiness?.environment === 'MAINNET'
+                      ? '实盘主网'
+                      : selectedVenueReadiness?.environment === 'LOCAL_BRIDGE'
+                        ? '本地桥接'
+                        : '实盘通道'}
+                  </span>
                   <button
                     type="button"
-                    data-testid="switch-to-live-venue-btn"
-                    onClick={() => {
-                      onSelectExchange(firstConfiguredCompatibleVenue);
-                      if (
-                        firstConfiguredCompatibleVenue === 'binance' &&
-                        isBinanceTradFiUsSymbol(activeSymbol)
-                      ) {
-                        setOrderMarketType('FUTURES');
-                      }
-                      setFeedback(null);
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--qd-accent)] text-white text-[11px] font-medium hover:opacity-92 transition-opacity cursor-pointer"
+                    onClick={onOpenGateway}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-[var(--qd-accent-text)] hover:underline cursor-pointer"
                   >
-                    <span>一键切换至 {firstConfiguredCompatibleVenue.toUpperCase()} 实盘通道 →</span>
+                    <span>配置</span>
+                    <ArrowUpRight className="h-3 w-3" />
                   </button>
-                ) : (
-                  <div className="text-[10.5px] text-[var(--qd-text-secondary)]">
-                    当前标的暂无已配置凭据的实盘券商，请先在「交易通道」配置对应 API。
-                  </div>
-                )}
+                </div>
               </div>
-            )}
+              <select
+                id="ticket-venue-select"
+                data-testid="live-venue-select"
+                value={effectiveVenueId}
+                onChange={(e) => {
+                  const nextVenue = e.target.value as ExchangeId;
+                  onSelectExchange(nextVenue);
+                  if (nextVenue === 'binance' && isBinanceTradFiUsSymbol(activeSymbol)) {
+                    setOrderMarketType('FUTURES');
+                  }
+                }}
+                className="qd-input-surface w-full px-3 py-2 rounded-xl text-xs"
+              >
+                {compatibleAdapters.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                    {a.id === 'binance' && isBinanceTradFiUsSymbol(activeSymbol)
+                      ? ' (美股永续 TradFi)'
+                      : ''}
+                  </option>
+                ))}
+              </select>
 
-            {executionMode === 'LIVE' && effectiveVenueId !== 'paper' && (
               <div
                 data-testid="live-venue-readiness-banner"
                 className="qd-panel-subtle rounded-xl px-2.5 py-2 text-[11px] leading-relaxed space-y-1"
               >
                 {!liveArmed ? (
-                  <span className="text-[var(--qd-warn)]">
-                    服务端总开关锁定：请在 Secrets 配置{' '}
-                    <code className="font-mono text-[var(--qd-text)]">LIVE_TRADING_ENABLED=true</code> 解锁真实发单。
-                  </span>
+                  <div className="space-y-1">
+                    <div className="text-[var(--qd-warn)]">
+                      服务端实盘总开关锁定：配置{' '}
+                      <code className="font-mono text-[var(--qd-text)]">LIVE_TRADING_ENABLED=true</code>{' '}
+                      解锁真实发单。
+                    </div>
+                    {onOpenPaperSandbox && (
+                      <button
+                        type="button"
+                        onClick={onOpenPaperSandbox}
+                        className="text-[11px] text-[var(--qd-accent-text)] hover:underline cursor-pointer"
+                      >
+                        想先无风险练习？前往「策略与回测 → 模拟盘演练」→
+                      </button>
+                    )}
+                  </div>
                 ) : selectedVenueReadiness && !selectedVenueReadiness.configured ? (
-                  <span className="text-[var(--qd-warn)]">
-                    缺少凭据：请配置{' '}
-                    <code className="font-mono text-[var(--qd-text)]">
-                      {selectedVenueReadiness.missingEnvVars.join(', ')}
-                    </code>
-                    。
-                  </span>
+                  <div className="space-y-1">
+                    <div className="text-[var(--qd-warn)]">
+                      缺少凭据：请配置{' '}
+                      <code className="font-mono text-[var(--qd-text)]">
+                        {selectedVenueReadiness.missingEnvVars.join(', ')}
+                      </code>
+                      。
+                    </div>
+                    {onOpenPaperSandbox && (
+                      <button
+                        type="button"
+                        onClick={onOpenPaperSandbox}
+                        className="text-[11px] text-[var(--qd-accent-text)] hover:underline cursor-pointer"
+                      >
+                        暂不绑卡？前往「策略与回测 → 模拟盘演练」→
+                      </button>
+                    )}
+                  </div>
                 ) : (
                   <>
                     <div className="text-[var(--qd-up)]">
@@ -5088,7 +5251,9 @@ export function MarketTerminalView({
                       isBinanceTradFiUsSymbol(activeSymbol) &&
                       effectiveMarketType === 'SPOT' && (
                         <div className="pt-1 flex items-center justify-between gap-2 text-[var(--qd-warn)]">
-                          <span>Binance 美股需走 U本位永续 ({mapToBinanceFuturesSymbol(activeSymbol)})</span>
+                          <span>
+                            Binance 美股需走 U本位永续 ({mapToBinanceFuturesSymbol(activeSymbol)})
+                          </span>
                           <button
                             type="button"
                             onClick={() => setOrderMarketType('FUTURES')}
@@ -5101,8 +5266,8 @@ export function MarketTerminalView({
                   </>
                 )}
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
           {/* Spot vs USDT-M Perpetual Futures Switch */}
           {supportsFuturesTicket && (
@@ -5176,7 +5341,7 @@ export function MarketTerminalView({
                   }`}
                 >
                   <span className="block font-sans text-[10px] text-[var(--qd-text-muted)]">
-                    {executionMode === 'LIVE' && liveAccountSnapshot?.ok ? '现货可用' : '模拟现货'}
+                    {isLiveWorkspace ? '实盘现货可用' : '模拟现货'}
                   </span>
                   <span>
                     $
@@ -5199,10 +5364,10 @@ export function MarketTerminalView({
                   }`}
                 >
                   <span className="block font-sans text-[10px] text-[var(--qd-text-muted)]">
-                    {executionMode === 'LIVE' && liveAccountSnapshot?.ok
-                      ? liveAccountSnapshot.futuresAccountMode === 'PORTFOLIO_MARGIN'
-                        ? '统一账户'
-                        : '合约可用'
+                    {isLiveWorkspace
+                      ? liveAccountSnapshot?.futuresAccountMode === 'PORTFOLIO_MARGIN'
+                        ? '统一账户可用'
+                        : '实盘合约可用'
                       : '模拟合约'}
                   </span>
                   <span>
@@ -5467,11 +5632,11 @@ export function MarketTerminalView({
 
               {tpSlEnabled && (
                 <div className="space-y-2.5 pt-1 border-t border-[var(--qd-border)]">
-                  {/* Take Profit */}
+                  {/* Take Profit 1 */}
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[11px]">
                       <label htmlFor="order-tp-input" className="text-[var(--qd-up)] font-medium">
-                        止盈触发价 (TP)
+                        {splitTpEnabled ? '第一止盈 (TP1 · 50%)' : '止盈触发价 (TP)'}
                       </label>
                       <div className="flex items-center gap-1">
                         {[3, 5, 10].map((pct) => (
@@ -5515,6 +5680,79 @@ export function MarketTerminalView({
                       }}
                       className="qd-input-surface w-full px-2.5 py-1.5 rounded-lg border-[var(--qd-up)]/40 text-xs font-mono tabular-nums"
                     />
+                  </div>
+
+                  {/* Split TP1 / TP2 Toggle + TP2 Input */}
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      data-testid="split-tp-toggle"
+                      onClick={() => {
+                        setSplitTpEnabled((prev) => {
+                          const next = !prev;
+                          if (next && takeProfit2Input.trim() === '' && effectivePrice > 0) {
+                            const px = computePresetTpSlPrice({
+                              positionSide: openingDirection,
+                              entryPrice: effectivePrice,
+                              kind: 'TP',
+                              pct: 6,
+                              precision: meta.precision,
+                            });
+                            setTakeProfit2Input(px.toFixed(meta.precision));
+                          }
+                          return next;
+                        });
+                        setFeedback(null);
+                      }}
+                      className="w-full flex items-center justify-between text-[11px] text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] transition-colors cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className={`h-3.5 w-3.5 rounded border inline-flex items-center justify-center transition-colors ${
+                            splitTpEnabled
+                              ? 'border-[var(--qd-accent)] bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)]'
+                              : 'border-[var(--qd-border-strong)] bg-[var(--qd-input-bg)] text-transparent'
+                          }`}
+                        >
+                          <Check className="h-2.5 w-2.5" />
+                        </span>
+                        <span>按 TP1 / TP2 拆为两笔 50% 委托发送</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--qd-text-muted)]">
+                        {splitTpEnabled ? '50% + 50%' : '单笔'}
+                      </span>
+                    </button>
+
+                    {splitTpEnabled && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <label htmlFor="order-tp2-input" className="text-[var(--qd-up)]/90 font-medium">
+                            远端止盈 (TP2 · 剩余 50%)
+                          </label>
+                          <span className="text-[10px] font-mono text-[var(--qd-text-muted)]">
+                            共用同一止损位
+                          </span>
+                        </div>
+                        <input
+                          id="order-tp2-input"
+                          data-testid="order-tp2-input"
+                          type="number"
+                          step="any"
+                          min="0"
+                          placeholder={
+                            openingDirection === 'SHORT'
+                              ? `低于 TP1 (${effectivePrice.toFixed(meta.precision)})`
+                              : `高于 TP1 (${effectivePrice.toFixed(meta.precision)})`
+                          }
+                          value={takeProfit2Input}
+                          onChange={(e) => {
+                            setTakeProfit2Input(e.target.value);
+                            setFeedback(null);
+                          }}
+                          className="qd-input-surface w-full px-2.5 py-1.5 rounded-lg border-[var(--qd-up)]/35 text-xs font-mono tabular-nums"
+                        />
+                      </div>
+                    )}
                   </div>
 
                   {/* Stop Loss */}
@@ -5568,42 +5806,62 @@ export function MarketTerminalView({
                   </div>
 
                   {/* Live R:R & Validation Telemetry */}
-                  {tpSlValidation && (
+                  {(tpSlValidation || (blendedTpSlSummary && !blendedTpSlSummary.valid)) && (
                     <div
                       data-testid="tpsl-rr-summary"
                       className={`rounded-lg px-2.5 py-1.5 text-[11px] font-mono tabular-nums border ${
-                        tpSlValidation.valid
+                        (tpSlValidation?.valid ?? true) && (blendedTpSlSummary?.valid ?? true)
                           ? 'bg-[var(--qd-input-bg)] border-[var(--qd-border)] text-[var(--qd-text-secondary)]'
                           : 'bg-[var(--qd-down-soft)] border-[var(--qd-down)]/40 text-[var(--qd-down)] font-sans'
                       }`}
                     >
-                      {!tpSlValidation.valid ? (
+                      {tpSlValidation && !tpSlValidation.valid ? (
                         <span>{tpSlValidation.error}</span>
+                      ) : blendedTpSlSummary && !blendedTpSlSummary.valid ? (
+                        <span>{blendedTpSlSummary.error}</span>
                       ) : (
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                             <div className="flex items-center gap-2">
-                              {tpSlValidation.estimatedProfitUsd !== null && (
-                                <span className="text-[var(--qd-up)]">
-                                  预计盈 +${tpSlValidation.estimatedProfitUsd.toFixed(2)}
+                              {blendedTpSlSummary?.valid && blendedTpSlSummary.blendedProfitUsd !== null ? (
+                                <span data-testid="tpsl-blended-profit" className="text-[var(--qd-up)]">
+                                  50/50 综合预计盈 +${blendedTpSlSummary.blendedProfitUsd.toFixed(2)}
                                 </span>
+                              ) : (
+                                tpSlValidation?.estimatedProfitUsd !== null &&
+                                tpSlValidation?.estimatedProfitUsd !== undefined && (
+                                  <span className="text-[var(--qd-up)]">
+                                    预计盈 +${tpSlValidation.estimatedProfitUsd.toFixed(2)}
+                                  </span>
+                                )
                               )}
-                              {tpSlValidation.estimatedLossUsd !== null && (
-                                <span
-                                  data-testid="tpsl-max-loss-equity"
-                                  className="text-[var(--qd-down)] font-medium"
-                                >
-                                  预计触发止损最大亏损：-${tpSlValidation.estimatedLossUsd.toFixed(2)}
-                                  {effectiveAccountEquityUsd > 0
-                                    ? ` (${((tpSlValidation.estimatedLossUsd / effectiveAccountEquityUsd) * 100).toFixed(2)}% 权益)`
-                                    : ''}
-                                </span>
-                              )}
+                              {tpSlValidation?.estimatedLossUsd !== null &&
+                                tpSlValidation?.estimatedLossUsd !== undefined && (
+                                  <span
+                                    data-testid="tpsl-max-loss-equity"
+                                    className="text-[var(--qd-down)] font-medium"
+                                  >
+                                    预计触发止损最大亏损：-${tpSlValidation.estimatedLossUsd.toFixed(2)}
+                                    {effectiveAccountEquityUsd > 0
+                                      ? ` (${((tpSlValidation.estimatedLossUsd / effectiveAccountEquityUsd) * 100).toFixed(2)}% 权益)`
+                                      : ''}
+                                  </span>
+                                )}
                             </div>
-                            {tpSlValidation.riskRewardRatio !== null && (
-                              <span className="text-[var(--qd-accent-text)] font-semibold">
-                                盈亏比 1 : {tpSlValidation.riskRewardRatio}
+                            {blendedTpSlSummary?.valid && blendedTpSlSummary.blendedRr !== null ? (
+                              <span
+                                data-testid="tpsl-blended-rr"
+                                className="text-[var(--qd-accent-text)] font-semibold"
+                              >
+                                综合盈亏比 1 : {blendedTpSlSummary.blendedRr}
                               </span>
+                            ) : (
+                              tpSlValidation?.riskRewardRatio !== null &&
+                              tpSlValidation?.riskRewardRatio !== undefined && (
+                                <span className="text-[var(--qd-accent-text)] font-semibold">
+                                  盈亏比 1 : {tpSlValidation.riskRewardRatio}
+                                </span>
+                              )
                             )}
                           </div>
                           {parsedStopLoss !== undefined &&
@@ -5805,7 +6063,7 @@ export function MarketTerminalView({
                     data-testid="ticket-goto-transfer-btn"
                     onClick={() => {
                       const isPm =
-                        executionMode === 'LIVE' &&
+                        effectiveExecutionMode === 'LIVE' &&
                         liveAccountSnapshot?.futuresAccountMode === 'PORTFOLIO_MARGIN';
                       onOpenAccount(
                         effectiveMarketType === 'FUTURES'
@@ -5863,7 +6121,7 @@ export function MarketTerminalView({
             <span>
               {(() => {
                 if (submitting) return '正在提交委托...';
-                const isLive = executionMode === 'LIVE' && effectiveVenueId !== 'paper';
+                const isLive = isLiveWorkspace;
                 if (effectiveMarketType === 'FUTURES') {
                   const actText =
                     futuresAction === 'OPEN_LONG'
@@ -5875,22 +6133,37 @@ export function MarketTerminalView({
                           : '平空';
                   return isLive
                     ? `发送真实 API 合约${actText} ${activeSymbol}`
-                    : `确认合约${actText} ${activeSymbol}`;
+                    : `确认模拟合约${actText} ${activeSymbol}`;
                 }
                 return isLive
                   ? side === 'BUY'
                     ? `发送真实 API 买入 ${activeSymbol}`
                     : `发送真实 API 卖出 ${activeSymbol}`
                   : side === 'BUY'
-                    ? `确认买入 ${activeSymbol}`
-                    : `确认卖出 ${activeSymbol}`;
+                    ? `确认模拟买入 ${activeSymbol}`
+                    : `确认模拟卖出 ${activeSymbol}`;
               })()}
             </span>
           </motion.button>
 
-          {/* Active Symbol Position Summary */}
+          {/* Active Symbol Position Summary (Strictly Isolated by Workspace Mode) */}
           {(() => {
-            if (showLiveAccount) {
+            if (isLiveWorkspace) {
+              if (!showLiveAccount || !liveAccountSnapshot) {
+                return (
+                  <div
+                    className="pt-3 border-t border-[var(--qd-border)] space-y-1.5 text-xs"
+                    data-testid="active-position-card"
+                  >
+                    <div className="font-semibold text-[var(--qd-text-secondary)]">
+                      {activeSymbol} 实盘头寸
+                    </div>
+                    <p className="text-[11px] text-[var(--qd-text-muted)]">
+                      连接交易所 API 后将自动同步该标的实盘头寸与成本均价。
+                    </p>
+                  </div>
+                );
+              }
               const totalQty = activePositionSummary.quantity;
               const totalUsd = activePositionSummary.marketValueUsd;
               const hasEarn = activePositionSummary.hasEarn;
@@ -6151,7 +6424,7 @@ export function MarketTerminalView({
           stopLossPrice={activeChartSlPrice}
           openOrders={activeOpenOrders}
           marketType={effectiveMarketType}
-          executionMode={executionMode}
+          executionMode={effectiveExecutionMode}
           defaultOrderQty={
             Number.isFinite(parsedQty) && parsedQty > 0
               ? normalizedPreview.normalizedQty

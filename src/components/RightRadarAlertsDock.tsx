@@ -38,6 +38,7 @@ import { countActiveRadarBadgeSignals } from '../quant/radarEngine';
 import { getSymbolMeta } from '../quant/marketGenerator';
 import {
   resolveDeployedStrategyForScan,
+  resolveEffectiveRiskBudgetPct,
   type StrategyDeploymentStore,
 } from '../quant/strategies/deploymentStore';
 import type {
@@ -187,8 +188,12 @@ export function RightRadarAlertsDock({
 
   const watchlistPopoverRef = useRef<HTMLDivElement | null>(null);
 
-  const riskBudgetPct = deploymentStore?.globalOverlays.riskBudgetPct ?? 0.5;
-  const maxRiskLossUsd = Math.max(1, (effectiveEquityUsd * riskBudgetPct) / 100);
+  const riskBudgetPct = resolveEffectiveRiskBudgetPct(
+    deploymentStore?.globalOverlays,
+    scanTimeframe
+  );
+  const maxRiskLossUsd =
+    effectiveEquityUsd > 0 ? Math.max(0.5, (effectiveEquityUsd * riskBudgetPct) / 100) : 0;
 
   useEffect(() => {
     setDetailsExpanded(false);
@@ -344,6 +349,7 @@ export function RightRadarAlertsDock({
         limitPrice: sig.tradeSetup.entryPrice,
         stopLossPrice: sig.tradeSetup.stopLossPrice,
         takeProfitPrice: sig.tradeSetup.tp1Price ?? sig.tradeSetup.targetPrice,
+        takeProfit2Price: sig.tradeSetup.tp2Price ?? sig.tradeSetup.targetPrice,
         riskBudgetPct,
         badge: sig.actionLabel,
         reason: sig.headline,
@@ -783,7 +789,9 @@ export function RightRadarAlertsDock({
 
                   <div>
                     <div className="text-[11px] text-[var(--qd-text-muted)]">
-                      止损 · 预计亏 -${maxRiskLossUsd < 100 ? maxRiskLossUsd.toFixed(1) : maxRiskLossUsd.toFixed(0)}
+                      {maxRiskLossUsd > 0
+                        ? `止损 · 预计亏 -$${maxRiskLossUsd < 100 ? maxRiskLossUsd.toFixed(1) : maxRiskLossUsd.toFixed(0)}`
+                        : `止损 · 按 ${riskBudgetPct}% 权益定仓`}
                     </div>
                     <div className="text-[14px] font-bold text-[var(--qd-down)] mt-0.5">
                       {fmtPx(activeSymbolPlan.stopLossPrice, precision)}

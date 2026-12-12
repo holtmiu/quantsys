@@ -132,4 +132,21 @@ describe('StrategyDeploymentStore slot bindings & JSON import/export', () => {
     const bad = importDeploymentStoreJson('{not valid json');
     assert.equal(bad.ok, false);
   });
+
+  it('resolves per-slot risk budget (0.5% short-term intraday vs 1.0% long-term swing)', async () => {
+    const { resolveEffectiveRiskBudgetPct } = await import('./deploymentStore.ts');
+    const store = createDefaultDeploymentStore();
+    assert.equal(resolveEffectiveRiskBudgetPct(store.globalOverlays, '15m'), 0.5);
+    assert.equal(resolveEffectiveRiskBudgetPct(store.globalOverlays, '1h'), 0.5);
+    assert.equal(resolveEffectiveRiskBudgetPct(store.globalOverlays, '4h'), 1.0);
+    assert.equal(resolveEffectiveRiskBudgetPct(store.globalOverlays, '1d'), 1.0);
+
+    const updated = updateGlobalOverlays(store, {
+      riskBudgetPct: 0.4,
+      longTermRiskBudgetPct: 1.2,
+    });
+    assert.equal(resolveEffectiveRiskBudgetPct(updated.globalOverlays, '15m'), 0.4);
+    assert.equal(resolveEffectiveRiskBudgetPct(updated.globalOverlays, '4h'), 1.2);
+  });
 });
+

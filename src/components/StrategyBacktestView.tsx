@@ -4,6 +4,7 @@ import {
   Brush,
   Check,
   FlaskConical,
+  Gamepad2,
   Play,
   Sparkles,
   Trash2,
@@ -51,6 +52,8 @@ import type {
 } from '../quant/types';
 import { cn } from '../lib/utils';
 
+export type StrategyLabSubTab = 'ma-backtest' | 'paper-sandbox' | 'factor-lab';
+
 interface StrategyBacktestViewProps {
   activeSymbol: SymbolId;
   activeTimeframe: Timeframe;
@@ -63,6 +66,9 @@ interface StrategyBacktestViewProps {
   onConsumeFocusPreset?: () => void;
   backtestKlineLimit?: number | null;
   onChangeBacktestKlineLimit?: (limit: number | null) => void;
+  activeSubTab?: StrategyLabSubTab;
+  onChangeSubTab?: (tab: StrategyLabSubTab) => void;
+  paperSandboxNode?: React.ReactNode;
   onSelectSymbol: (s: SymbolId) => void;
   onSelectTimeframe: (tf: Timeframe) => void;
   onApplyStrategyConfig: (cfg: MaStrategyConfig) => void;
@@ -83,6 +89,9 @@ export function StrategyBacktestView({
   onConsumeFocusPreset,
   backtestKlineLimit = null,
   onChangeBacktestKlineLimit,
+  activeSubTab: controlledSubTab,
+  onChangeSubTab,
+  paperSandboxNode,
   onSelectSymbol,
   onSelectTimeframe,
   onApplyStrategyConfig,
@@ -99,7 +108,15 @@ export function StrategyBacktestView({
     }
   };
 
-  const [subTab, setSubTab] = useState<'ma-backtest' | 'factor-lab'>('ma-backtest');
+  const [internalSubTab, setInternalSubTab] = useState<StrategyLabSubTab>('ma-backtest');
+  const subTab = controlledSubTab ?? internalSubTab;
+  const setSubTab = (next: StrategyLabSubTab) => {
+    if (onChangeSubTab) {
+      onChangeSubTab(next);
+    } else {
+      setInternalSubTab(next);
+    }
+  };
   const [draft, setDraft] = useState<MaStrategyConfig>(() =>
     sanitizeConfigForPlugin(strategyConfig.strategyMode ?? 'MA_ICT_CONFLUENCE', strategyConfig)
   );
@@ -400,13 +417,25 @@ export function StrategyBacktestView({
   };
 
   return (
-    <div className="max-w-[1600px] mx-auto px-4 lg:px-6 py-5 space-y-5">
+    <div
+      className={
+        subTab === 'paper-sandbox'
+          ? 'w-full flex-1 flex flex-col min-h-0'
+          : 'max-w-[1600px] mx-auto px-4 lg:px-6 py-5 space-y-5'
+      }
+    >
       {/* Top Bar: Segmented Sub-Nav + Symbol & Timeframe Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--qd-border)]">
+      <div
+        className={cn(
+          'flex flex-wrap items-center justify-between gap-3 border-b border-[var(--qd-border)]',
+          subTab === 'paper-sandbox' ? 'px-4 lg:px-6 py-2.5 bg-[var(--qd-surface)]' : 'pb-3'
+        )}
+      >
         {/* Apple Segmented Control */}
         <div className="inline-flex items-center p-1 rounded-[10px] bg-[var(--qd-surface-alt)] border border-[var(--qd-border)]">
           <button
             type="button"
+            data-testid="strategy-subtab-backtest"
             onClick={() => setSubTab('ma-backtest')}
             className={cn(
               'px-3.5 h-8 rounded-[7px] text-[13px] font-medium flex items-center gap-1.5 transition-all cursor-pointer',
@@ -418,8 +447,25 @@ export function StrategyBacktestView({
             <TrendingUp className="w-3.5 h-3.5" />
             策略回测与槽位部署
           </button>
+          {paperSandboxNode && (
+            <button
+              type="button"
+              data-testid="strategy-subtab-paper"
+              onClick={() => setSubTab('paper-sandbox')}
+              className={cn(
+                'px-3.5 h-8 rounded-[7px] text-[13px] font-medium flex items-center gap-1.5 transition-all cursor-pointer',
+                subTab === 'paper-sandbox'
+                  ? 'bg-[var(--qd-surface)] text-[var(--qd-accent-text)] shadow-xs'
+                  : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+              )}
+            >
+              <Gamepad2 className="w-3.5 h-3.5" />
+              模拟盘演练 (Paper)
+            </button>
+          )}
           <button
             type="button"
+            data-testid="strategy-subtab-factor"
             onClick={() => setSubTab('factor-lab')}
             className={cn(
               'px-3.5 h-8 rounded-[7px] text-[13px] font-medium flex items-center gap-1.5 transition-all cursor-pointer',
@@ -433,7 +479,8 @@ export function StrategyBacktestView({
           </button>
         </div>
 
-        {/* Symbol, Timeframe & History Depth */}
+        {/* Symbol, Timeframe & History Depth (hidden in Paper Sandbox since Terminal has its own controls) */}
+        {subTab !== 'paper-sandbox' && (
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={activeSymbol}
@@ -494,9 +541,14 @@ export function StrategyBacktestView({
             {candles.length} 根 K 线
           </span>
         </div>
+        )}
       </div>
 
-      {subTab === 'ma-backtest' ? (
+      {subTab === 'paper-sandbox' && paperSandboxNode && (
+        <div className="flex-1 flex flex-col min-h-0">{paperSandboxNode}</div>
+      )}
+
+      {subTab === 'ma-backtest' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
           {/* Left Column: Strategy Plugin Picker + Dynamic Schema Form + Preset Library */}
           <div className="xl:col-span-4 space-y-4">
@@ -1068,7 +1120,9 @@ export function StrategyBacktestView({
             </div>
           </div>
         </div>
-      ) : (
+      )}
+
+      {subTab === 'factor-lab' && (
         /* Factor Lab Sub-Tab */
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-[var(--qd-surface)] border border-[var(--qd-border)] p-4 shadow-[var(--qd-shadow-card)]">

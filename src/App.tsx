@@ -11,7 +11,8 @@ import {
 } from 'lucide-react';
 import { MarketTerminalView } from './components/MarketTerminalView';
 import { AccountAssetsView } from './components/AccountAssetsView';
-import { StrategyBacktestView } from './components/StrategyBacktestView';
+import { StrategyBacktestView, type StrategyLabSubTab } from './components/StrategyBacktestView';
+import { PaperSandboxHeader } from './components/PaperSandboxHeader';
 import { ExchangeGatewayView } from './components/ExchangeGatewayView';
 import { RiskControlView } from './components/RiskControlView';
 import { ArchitectureView } from './components/ArchitectureView';
@@ -62,6 +63,7 @@ import {
   saveStrategyDeploymentStore,
   type StrategyDeploymentStore,
 } from './quant/strategies/deploymentStore';
+import { buildPaperSandboxResetPatch } from './quant/workspaceIsolation';
 import type {
   AnchoredSentimentEvent,
   Candle,
@@ -284,7 +286,8 @@ export default function App() {
   const [state, setState] = useState<PersistedTradingState>(() => loadTradingState());
   const [adapters, setAdapters] = useState<ExchangeAdapterInfo[]>(FALLBACK_ADAPTERS);
   const [executionStatus, setExecutionStatus] = useState<ExecutionStatusPayload | null>(null);
-  const [executionMode, setExecutionMode] = useState<ExecutionMode>('PAPER');
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>('LIVE');
+  const [strategySubTab, setStrategySubTab] = useState<StrategyLabSubTab>('ma-backtest');
   const {
     liveAccountSnapshot,
     setLiveAccountSnapshot,
@@ -2194,6 +2197,31 @@ export default function App() {
     }));
   };
 
+  const openPaperSandbox = useCallback(() => {
+    setStrategySubTab('paper-sandbox');
+    setActiveTab('strategy');
+  }, []);
+
+  const handleResetPaperAccount = useCallback(() => {
+    const now = Math.floor(Date.now() / 1000);
+    const resetEvent: RiskAuditEvent = {
+      id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
+      timestamp: now,
+      severity: 'INFO',
+      rule: 'PAPER_SANDBOX_RESET',
+      symbol: 'PAPER',
+      detail: '模拟盘沙盒已重置：$80,000 模拟现货 + $20,000 模拟合约（仅清空模拟持仓与模拟委托，实盘零影响）。',
+    };
+    setState((prev) => {
+      const patch = buildPaperSandboxResetPatch(prev.orders, 80000, 20000);
+      return {
+        ...prev,
+        ...patch,
+        riskEvents: [resetEvent, ...prev.riskEvents].slice(0, 80),
+      };
+    });
+  }, []);
+
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? '实时盯盘';
 
   return (
@@ -2322,11 +2350,12 @@ export default function App() {
         <WorkbenchViewTransition viewKey={activeTab}>
         {activeTab === 'terminal' && (
           <MarketTerminalView
+            workspaceMode="LIVE"
             activeSymbol={state.activeSymbol}
             activeTimeframe={state.activeTimeframe}
             activeExchange={state.activeExchange}
             catalogSymbols={catalogSymbols}
-            executionMode={executionMode}
+            executionMode="LIVE"
             executionStatus={executionStatus}
             adapters={adapters}
             tickers={tickers}
@@ -2406,10 +2435,12 @@ export default function App() {
               setGatewaySubTab('sentiment');
               setActiveTab('exchanges');
             }}
+            onOpenPaperSandbox={openPaperSandbox}
             deploymentStore={deploymentStore}
             onChangeDeploymentStore={setDeploymentStore}
             onOpenBacktestWithPreset={(presetId?: string) => {
               setFocusBacktestPresetId(presetId ?? null);
+              setStrategySubTab('ma-backtest');
               setActiveTab('strategy');
             }}
           />
@@ -2448,6 +2479,7 @@ export default function App() {
               setGatewaySubTab('venues');
               setActiveTab('exchanges');
             }}
+            onOpenPaperSandbox={openPaperSandbox}
             riskConfig={state.riskConfig}
             onSaveRiskConfig={(cfg: RiskConfig) =>
               setState((prev) => ({ ...prev, riskConfig: cfg }))
@@ -2468,10 +2500,115 @@ export default function App() {
             onConsumeFocusPreset={() => setFocusBacktestPresetId(null)}
             backtestKlineLimit={backtestKlineLimit}
             onChangeBacktestKlineLimit={setBacktestKlineLimit}
+            activeSubTab={strategySubTab}
+            onChangeSubTab={setStrategySubTab}
             onSelectSymbol={(s) => setState((prev) => ({ ...prev, activeSymbol: s }))}
             onSelectTimeframe={(tf) => setState((prev) => ({ ...prev, activeTimeframe: tf }))}
             onApplyStrategyConfig={(cfg: MaStrategyConfig) =>
               setState((prev) => ({ ...prev, strategyConfig: cfg }))
+            }
+            paperSandboxNode={
+              <div className="flex-1 flex flex-col min-h-0">
+                <PaperSandboxHeader
+                  totalEquityUsdt={totalEquityUsdt}
+                  spotCashUsdt={state.cashUsdt}
+                  futuresCashUsdt={state.futuresCashUsdt}
+                  positionCount={state.positions.length}
+                  onExecutePaperTransfer={({ direction, amount }) =>
+                    handleExecuteWalletTransfer({
+                      mode: 'PAPER',
+                      venueId: 'paper',
+                      direction,
+                      asset: 'USDT',
+                      amount,
+                    })
+                  }
+                  onResetPaperAccount={handleResetPaperAccount}
+                />
+                <MarketTerminalView
+                  workspaceMode="PAPER"
+                  activeSymbol={state.activeSymbol}
+                  activeTimeframe={state.activeTimeframe}
+                  activeExchange="paper"
+                  catalogSymbols={catalogSymbols}
+                  executionMode="PAPER"
+                  executionStatus={executionStatus}
+                  adapters={adapters}
+                  tickers={tickers}
+                  candles={candles}
+                  backtestPreview={backtestPreview}
+                  strategyConfig={state.strategyConfig}
+                  riskConfig={state.riskConfig}
+                  positions={state.positions}
+                  orders={state.orders}
+                  riskEvents={state.riskEvents}
+                  cashUsdt={state.cashUsdt}
+                  futuresCashUsdt={state.futuresCashUsdt}
+                  totalEquityUsdt={totalEquityUsdt}
+                  dailyPnlPct={dailyPnlPct}
+                  liveAccountSnapshot={null}
+                  syncingLiveAccount={false}
+                  liveTradeHistory={null}
+                  loadingLiveTrades={false}
+                  manualCostOverrides={manualCostOverrides}
+                  onSyncLiveAccount={syncLiveAccount}
+                  onRefreshLiveTrades={() => {}}
+                  onSetManualCost={handleSetManualCost}
+                  autoTradingEnabled={state.autoTradingEnabled}
+                  circuitBreakerTripped={state.circuitBreakerTripped}
+                  dataSource={dataSource}
+                  sentimentEvents={anchoredSentimentEvents}
+                  sentimentMeta={saMeta}
+                  loadingSentiment={loadingSentiment}
+                  analyzingEventId={analyzingEventId}
+                  analysisError={analysisError}
+                  onRefreshSentiment={() =>
+                    void fetchSentimentForSymbol(state.activeSymbol, enabledSentimentProviders, true)
+                  }
+                  onAnalyzeSentimentEvent={handleAnalyzeSentimentEvent}
+                  onAddSubscriberNote={handleAddSubscriberNote}
+                  onSelectSymbol={(s) => setState((prev) => ({ ...prev, activeSymbol: s }))}
+                  onSelectRemoteHit={handleSelectRemoteHit}
+                  onSelectTimeframe={(tf) => setState((prev) => ({ ...prev, activeTimeframe: tf }))}
+                  onSelectExchange={() => {}}
+                  onToggleAutoTrading={() =>
+                    setState((prev) => ({ ...prev, autoTradingEnabled: !prev.autoTradingEnabled }))
+                  }
+                  activeIndicators={activeIndicators}
+                  aiModelPreset={aiModelPreset}
+                  studyAlerts={studyAlerts}
+                  onToggleIndicator={handleToggleIndicator}
+                  onResetIndicators={handleResetIndicators}
+                  onChangeAiModelPreset={setAiModelPreset}
+                  onGenerateStudyAlert={handleGenerateStudyAlert}
+                  onClearStudyAlerts={() => setStudyAlerts([])}
+                  onPracticePaperSignal={handlePracticePaperSignal}
+                  onSubmitOrder={executeOrder}
+                  onCancelOrder={handleCancelOrder}
+                  onClosePosition={handleClosePosition}
+                  liveTpSlOverrides={liveTpSlOverrides}
+                  onUpdatePositionTpSl={handleUpdatePositionTpSl}
+                  onOpenAccountSettings={() => {
+                    setAccountPresetDirection(null);
+                    setAccountInitialSection('settings');
+                    setActiveTab('account');
+                  }}
+                  onOpenGateway={() => {
+                    setGatewaySubTab('venues');
+                    setActiveTab('exchanges');
+                  }}
+                  onOpenSentimentGateway={() => {
+                    setGatewaySubTab('sentiment');
+                    setActiveTab('exchanges');
+                  }}
+                  deploymentStore={deploymentStore}
+                  onChangeDeploymentStore={setDeploymentStore}
+                  onOpenBacktestWithPreset={(presetId?: string) => {
+                    setFocusBacktestPresetId(presetId ?? null);
+                    setStrategySubTab('ma-backtest');
+                  }}
+                />
+              </div>
             }
           />
         )}

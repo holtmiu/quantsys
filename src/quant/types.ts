@@ -721,6 +721,8 @@ export interface RiskCheckResult {
     | 'INVALID_ORDER_PARAMS'
     | 'MAX_ORDER_NOTIONAL_EXCEEDED'
     | 'MAX_POSITION_PCT_EXCEEDED'
+    | 'MAX_FUTURES_LEVERAGE_EXCEEDED'
+    | 'MAX_SINGLE_TRADE_RISK_EXCEEDED'
     | 'MAX_OPEN_POSITIONS_EXCEEDED'
     | 'MAX_DAILY_DRAWDOWN_BREACHED'
     | 'INSUFFICIENT_POSITION_TO_SELL';
@@ -866,6 +868,8 @@ export interface SentimentEvent {
   baselinePolarity: SentimentPolarity;
   baselineScore: number;
   baselineImpact: SentimentImpactLevel;
+  /** True when headline is pundit commentary/price prediction rather than hard factual catalyst (discounted 0.3x) */
+  isOpinion?: boolean;
   quantRating?: string;
   aiAnalysis?: SentimentAiAnalysis;
 }
@@ -1211,8 +1215,10 @@ export interface RadarThresholds {
 }
 
 export interface GlobalOverlayConfig {
-  /** Account equity % risked per trade when stop-loss is defined (wired into orderSizing.ts) */
+  /** Short-term intraday (1m–1h) account equity % risked per trade when stop-loss is defined (default 0.5%) */
   riskBudgetPct: number;
+  /** Long-term swing (4h–1w) account equity % risked per trade when stop-loss is defined (default 1.0%) */
+  longTermRiskBudgetPct?: number;
   /** Enable 4-bar stepping anchor above VPVR POC + EMA200 */
   enableVpvrSteppingAnchor: boolean;
   /** Enable ±1% orderbook depth imbalance tags & warnings */
@@ -1249,6 +1255,7 @@ export interface RadarTicketPrefill {
   leverage?: number;
   stopLossPrice?: number;
   takeProfitPrice?: number;
+  takeProfit2Price?: number;
   /** Risk-based position sizing budget as % of total account equity (default 0.5% when stopLossPrice is supplied) */
   riskBudgetPct?: number;
   badge: string;

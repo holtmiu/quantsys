@@ -387,3 +387,122 @@ test('8. chartRegion evaluateStrategyStudyAlert delegates to unified radarSignal
   assert.equal(studyAlert.studySetup.referenceEntry, 47073.54);
   assert.equal(studyAlert.studySetup.invalidationStop, 46268.07);
 });
+
+test('9. risk validateOrderRisk applies institutional futures rules (<=3x leverage, <=1.5% SL risk) without Spot 30% notional false blocks', () => {
+  // Real-world scenario: $4,253 total equity, 3x futures BTC long sized via 0.5% SL risk (~0.038 BTC @ 47795, SL 47245)
+  // Notional = $1,816 (42.7% notional > Spot 30%, effective leverage 0.43x <= 3x, SL loss = $20.90 = 0.49% <= 1.5%)
+  const safeFuturesCheck = validateOrderRisk({
+    order: {
+      symbol: 'BTC/USDT:PERP',
+      exchange: 'binance',
+      side: 'BUY',
+      type: 'LIMIT',
+      quantity: 0.038,
+      price: 47795,
+      stopLossPrice: 47245,
+      marketType: 'FUTURES',
+      futuresAction: 'OPEN_LONG',
+      leverage: 3,
+      executionMode: 'LIVE',
+      source: 'MANUAL',
+    },
+    accountEquityUsdt: 4253,
+    positions: [],
+    openOrders: [],
+    dailyPnlPct: 0,
+    riskConfig: BASE_RISK_CONFIG,
+    circuitBreakerTripped: false,
+  });
+  assert.equal(safeFuturesCheck.approved, true, `Expected safe 0.5% SL risk futures order to pass, got: ${safeFuturesCheck.reason}`);
+
+  // Oversized SL risk: 0.14 BTC @ 47795 with SL 47245 => loss = $77.00 = 1.81% > 1.5% => MUST REJECT!
+  const excessRiskCheck = validateOrderRisk({
+    order: {
+      symbol: 'BTC/USDT:PERP',
+      exchange: 'binance',
+      side: 'BUY',
+      type: 'LIMIT',
+      quantity: 0.14,
+      price: 47795,
+      stopLossPrice: 47245,
+      marketType: 'FUTURES',
+      futuresAction: 'OPEN_LONG',
+      leverage: 3,
+      executionMode: 'LIVE',
+      source: 'MANUAL',
+    },
+    accountEquityUsdt: 4253,
+    positions: [],
+    openOrders: [],
+    dailyPnlPct: 0,
+    riskConfig: BASE_RISK_CONFIG,
+    circuitBreakerTripped: false,
+  });
+  assert.equal(excessRiskCheck.approved, false);
+  assert.equal(excessRiskCheck.code, 'MAX_SINGLE_TRADE_RISK_EXCEEDED');
+
+  // Effective leverage > 3.0x: $14,000 notional on $4,253 equity = 3.29x > 3.0x => MUST REJECT!
+  const excessLevCheck = validateOrderRisk({
+    order: {
+      symbol: 'BTC/USDT:PERP',
+      exchange: 'binance',
+      side: 'BUY',
+      type: 'LIMIT',
+      quantity: 0.3,
+      price: 47795,
+      marketType: 'FUTURES',
+      futuresAction: 'OPEN_LONG',
+      leverage: 5,
+      executionMode: 'LIVE',
+      source: 'MANUAL',
+    },
+    accountEquityUsdt: 4253,
+    positions: [],
+    openOrders: [],
+    dailyPnlPct: 0,
+    riskConfig: BASE_RISK_CONFIG,
+    circuitBreakerTripped: false,
+  });
+  assert.equal(excessLevCheck.approved, false);
+  assert.equal(excessLevCheck.code, 'MAX_FUTURES_LEVERAGE_EXCEEDED');
+});
+
+test('10. radarEngine riskRewardRatio equals true 50/50 blended expectation of TP1 and TP2', () => {
+  const startSec = 1760000000;
+  // Construct clean uptrend with pullback so LONG_OPPORTUNITY emits with TP1 and TP2
+  const candles: Candle[] = Array.from({ length: 120 }, (_, i) => {
+    const base = 44000 + i * 35;
+    const wave = Math.sin(i / 4) * 120;
+    const close = base + wave;
+    const open = i === 0 ? close - 15 : 44000 + (i - 1) * 35 + Math.sin((i - 1) / 4) * 120;
+    return {
+      time: startSec + i * 900,
+      open,
+      high: Math.max(open, close) + 55,
+      low: Math.min(open, close) - 45,
+      close,
+      volume: 1000 + (i > 110 ? 500 : 0),
+    };
+  });
+
+  const res = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '15m',
+    candles,
+    strategyConfig: BASE_STRATEGY_CONFIG,
+  });
+
+  const longSig = res.signals.find((s) => s.kind === 'LONG_OPPORTUNITY' && s.tradeSetup);
+  if (longSig?.tradeSetup) {
+    const { entryPrice, stopLossPrice, tp1Price, tp2Price, targetPrice, riskRewardRatio } =
+      longSig.tradeSetup;
+    const risk = Math.max(1e-8, Math.abs(entryPrice - stopLossPrice));
+    const tp1R = Number((Math.abs((tp1Price ?? targetPrice) - entryPrice) / risk).toFixed(2));
+    const tp2R = Number((Math.abs((tp2Price ?? targetPrice) - entryPrice) / risk).toFixed(2));
+    const expectedBlended = Number((0.5 * tp1R + 0.5 * tp2R).toFixed(2));
+    assert.ok(
+      Math.abs(riskRewardRatio - expectedBlended) <= 0.05,
+      `Expected blended R:R ${expectedBlended}, got ${riskRewardRatio} (tp1R=${tp1R}, tp2R=${tp2R})`
+    );
+  }
+});

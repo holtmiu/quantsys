@@ -12,6 +12,7 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import {
   bindPresetToSlot,
+  createDefaultDeploymentStore,
   exportDeploymentStoreJson,
   importDeploymentStoreJson,
   resolveDeployedStrategyForScan,
@@ -34,7 +35,7 @@ interface RadarStrategyConfigDrawerProps {
 }
 
 interface OverlayToggleItem {
-  key: Exclude<keyof GlobalOverlayConfig, 'riskBudgetPct'>;
+  key: Exclude<keyof GlobalOverlayConfig, 'riskBudgetPct' | 'longTermRiskBudgetPct'>;
   title: string;
   description: string;
 }
@@ -213,9 +214,45 @@ export function RadarStrategyConfigDrawer({
 
               {/* Slot Bindings */}
               <section className="space-y-3.5">
-                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--qd-text-secondary)]">
-                  <Layers className="w-3.5 h-3.5 text-[var(--qd-accent-text)]" />
-                  周期盯盘槽位绑定
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--qd-text-secondary)]">
+                    <Layers className="w-3.5 h-3.5 text-[var(--qd-accent-text)]" />
+                    周期盯盘槽位绑定
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="reset-recommended-deployment-btn"
+                    onClick={() => {
+                      const def = createDefaultDeploymentStore();
+                      const nextShort = deploymentStore.presets.some(
+                        (p) => p.id === def.shortTermSlotPresetId
+                      )
+                        ? def.shortTermSlotPresetId
+                        : deploymentStore.presets[0]?.id ?? def.shortTermSlotPresetId;
+                      const nextLong = deploymentStore.presets.some(
+                        (p) => p.id === def.longTermSlotPresetId
+                      )
+                        ? def.longTermSlotPresetId
+                        : deploymentStore.presets[0]?.id ?? def.longTermSlotPresetId;
+                      onChangeDeploymentStore({
+                        ...deploymentStore,
+                        shortTermSlotPresetId: nextShort,
+                        longTermSlotPresetId: nextLong,
+                        globalOverlays: {
+                          ...deploymentStore.globalOverlays,
+                          riskBudgetPct: 0.5,
+                          longTermRiskBudgetPct: 1.0,
+                        },
+                      });
+                      setStatusMsg({
+                        kind: 'ok',
+                        text: '已恢复推荐装配：短线 ICT 狙击 (0.5%) · 长线吊灯趋势 (1.0%)。',
+                      });
+                    }}
+                    className="text-[11px] font-medium text-[var(--qd-accent-text)] hover:underline cursor-pointer"
+                  >
+                    恢复推荐装配
+                  </button>
                 </div>
 
                 {/* Short-Term Slot */}
@@ -356,30 +393,87 @@ export function RadarStrategyConfigDrawer({
                   实盘以损定仓与微观结构叠加层
                 </div>
 
-                {/* Risk Budget % */}
-                <div className="rounded-2xl bg-[var(--qd-surface-alt)] border border-[var(--qd-border)] p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <div className="text-[13px] font-medium text-[var(--qd-text)]">
-                        单笔最大风险预算 (Risk Budget)
+                {/* Per-Slot Risk Budget % (Short-Term 0.5% vs Long-Term 1.0%) */}
+                <div className="rounded-2xl bg-[var(--qd-surface-alt)] border border-[var(--qd-border)] p-3.5 space-y-3">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[13px] font-medium text-[var(--qd-text)]">
+                          短线单笔风险预算 (1m–1h)
+                        </div>
+                        <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
+                          日内狙击推荐 0.5% 权益，按止损距离自动反算下单数量
+                        </div>
                       </div>
-                      <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
-                        预填含止损限价单时，按总权益百分比自动反算下单数量
+                      <div className="flex items-center gap-1 shrink-0">
+                        <input
+                          type="number"
+                          data-testid="global-risk-budget-input"
+                          min={0.1}
+                          max={5}
+                          step={0.05}
+                          value={deploymentStore.globalOverlays.riskBudgetPct}
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            if (Number.isFinite(v)) {
+                              onChangeDeploymentStore(
+                                updateGlobalOverlays(deploymentStore, { riskBudgetPct: v })
+                              );
+                            }
+                          }}
+                          className="w-16 h-8 px-2 rounded-lg bg-[var(--qd-surface)] border border-[var(--qd-border-strong)] text-right text-[13px] font-semibold text-[var(--qd-text)] tabular-nums focus:outline-none focus:ring-2 focus:ring-[var(--qd-accent)]/30"
+                        />
+                        <span className="text-[12px] text-[var(--qd-text-muted)]">%</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {RISK_BUDGET_PRESETS.map((pct) => {
+                        const active = Math.abs(deploymentStore.globalOverlays.riskBudgetPct - pct) < 0.01;
+                        return (
+                          <button
+                            key={pct}
+                            type="button"
+                            onClick={() =>
+                              onChangeDeploymentStore(
+                                updateGlobalOverlays(deploymentStore, { riskBudgetPct: pct })
+                              )
+                            }
+                            className={cn(
+                              'flex-1 h-7 rounded-lg text-[12px] font-medium tabular-nums transition-colors cursor-pointer',
+                              active
+                                ? 'bg-[var(--qd-accent)] text-white shadow-xs'
+                                : 'bg-[var(--qd-surface)] text-[var(--qd-text-secondary)] hover:bg-[var(--qd-surface-hover)] border border-[var(--qd-border)]'
+                            )}
+                          >
+                            {pct}%
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="pt-2.5 border-t border-[var(--qd-border)]/70 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[12.5px] font-medium text-[var(--qd-text)]">
+                        长线波段风险预算 (4h–1w)
+                      </div>
+                      <div className="text-[11px] text-[var(--qd-text-muted)]">
+                        趋势吊灯槽位推荐 1.0% 权益
                       </div>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       <input
                         type="number"
-                        data-testid="global-risk-budget-input"
+                        data-testid="long-term-risk-budget-input"
                         min={0.1}
                         max={5}
-                        step={0.05}
-                        value={deploymentStore.globalOverlays.riskBudgetPct}
+                        step={0.1}
+                        value={deploymentStore.globalOverlays.longTermRiskBudgetPct ?? 1.0}
                         onChange={(e) => {
                           const v = parseFloat(e.target.value);
                           if (Number.isFinite(v)) {
                             onChangeDeploymentStore(
-                              updateGlobalOverlays(deploymentStore, { riskBudgetPct: v })
+                              updateGlobalOverlays(deploymentStore, { longTermRiskBudgetPct: v })
                             );
                           }
                         }}
@@ -387,30 +481,6 @@ export function RadarStrategyConfigDrawer({
                       />
                       <span className="text-[12px] text-[var(--qd-text-muted)]">%</span>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    {RISK_BUDGET_PRESETS.map((pct) => {
-                      const active = Math.abs(deploymentStore.globalOverlays.riskBudgetPct - pct) < 0.01;
-                      return (
-                        <button
-                          key={pct}
-                          type="button"
-                          onClick={() =>
-                            onChangeDeploymentStore(
-                              updateGlobalOverlays(deploymentStore, { riskBudgetPct: pct })
-                            )
-                          }
-                          className={cn(
-                            'flex-1 h-7 rounded-lg text-[12px] font-medium tabular-nums transition-colors cursor-pointer',
-                            active
-                              ? 'bg-[var(--qd-accent)] text-white shadow-xs'
-                              : 'bg-[var(--qd-surface)] text-[var(--qd-text-secondary)] hover:bg-[var(--qd-surface-hover)] border border-[var(--qd-border)]'
-                          )}
-                        >
-                          {pct}%
-                        </button>
-                      );
-                    })}
                   </div>
                 </div>
 

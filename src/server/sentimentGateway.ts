@@ -1,4 +1,5 @@
 import {
+  OPINION_SENTIMENT_DISCOUNT,
   decodeXmlEntities,
   mapSymbolToSeekingAlphaTicker,
   scoreBaselineSentiment,
@@ -401,6 +402,7 @@ export function normalizeFinnhubArticles(
       baselinePolarity: baseline.polarity,
       baselineScore: baseline.score,
       baselineImpact: baseline.impact,
+      isOpinion: baseline.isOpinion || undefined,
     });
   }
   return out;
@@ -438,9 +440,13 @@ export function normalizeAlphaVantageFeed(
     const hasNative = Number.isFinite(nativeRaw);
     const fallback = scoreBaselineSentiment(`${title} ${summary}`);
 
-    const score = hasNative
+    const rawScore = hasNative
       ? Math.max(-100, Math.min(100, Math.round(nativeRaw * 100)))
       : fallback.score;
+    const score =
+      hasNative && fallback.isOpinion
+        ? Math.round(rawScore * OPINION_SENTIMENT_DISCOUNT)
+        : rawScore;
     const polarity: SentimentPolarity = hasNative
       ? score >= 15
         ? 'BULLISH'
@@ -448,8 +454,13 @@ export function normalizeAlphaVantageFeed(
           ? 'BEARISH'
           : 'NEUTRAL'
       : fallback.polarity;
-    const impact: SentimentImpactLevel =
-      Math.abs(score) >= 35 ? 'HIGH' : Math.abs(score) >= 15 ? 'MEDIUM' : 'LOW';
+    const impact: SentimentImpactLevel = fallback.isOpinion
+      ? 'LOW'
+      : Math.abs(score) >= 35
+        ? 'HIGH'
+        : Math.abs(score) >= 15
+          ? 'MEDIUM'
+          : 'LOW';
 
     const tickers = Array.isArray(item?.ticker_sentiment)
       ? (item.ticker_sentiment as Array<{ ticker?: string }>)
@@ -475,6 +486,7 @@ export function normalizeAlphaVantageFeed(
       baselinePolarity: polarity,
       baselineScore: score,
       baselineImpact: impact,
+      isOpinion: fallback.isOpinion || undefined,
     });
   }
   return out;
@@ -501,14 +513,23 @@ export function normalizeCryptoPanicPosts(
     const imp = Number(votes.important ?? 0);
     const baseline = scoreBaselineSentiment(title);
     const voteTotal = pos + neg;
-    const score =
+    const rawScore =
       voteTotal >= 2
         ? Math.max(-100, Math.min(100, Math.round(((pos - neg) / voteTotal) * 85)))
         : baseline.score;
+    const score =
+      voteTotal >= 2 && baseline.isOpinion
+        ? Math.round(rawScore * OPINION_SENTIMENT_DISCOUNT)
+        : rawScore;
     const polarity: SentimentPolarity =
       score >= 18 ? 'BULLISH' : score <= -18 ? 'BEARISH' : 'NEUTRAL';
-    const impact: SentimentImpactLevel =
-      imp >= 3 || Math.abs(score) >= 55 ? 'HIGH' : voteTotal >= 2 ? 'MEDIUM' : baseline.impact;
+    const impact: SentimentImpactLevel = baseline.isOpinion
+      ? 'LOW'
+      : imp >= 3 || Math.abs(score) >= 55
+        ? 'HIGH'
+        : voteTotal >= 2
+          ? 'MEDIUM'
+          : baseline.impact;
 
     const srcObj = (item?.source ?? {}) as { title?: string };
     out.push({
@@ -527,6 +548,7 @@ export function normalizeCryptoPanicPosts(
       baselinePolarity: polarity,
       baselineScore: score,
       baselineImpact: impact,
+      isOpinion: baseline.isOpinion || undefined,
     });
   }
   return out;
@@ -567,6 +589,7 @@ export function normalizeNewsApiArticles(
       baselinePolarity: baseline.polarity,
       baselineScore: baseline.score,
       baselineImpact: baseline.impact,
+      isOpinion: baseline.isOpinion || undefined,
     });
   }
   return out;
@@ -605,6 +628,7 @@ export function normalizeBenzingaArticles(
       baselinePolarity: baseline.polarity,
       baselineScore: baseline.score,
       baselineImpact: baseline.impact,
+      isOpinion: baseline.isOpinion || undefined,
     });
   }
   return out;
@@ -654,6 +678,7 @@ export function parseGenericRssXml(
       baselinePolarity: baseline.polarity,
       baselineScore: baseline.score,
       baselineImpact: baseline.impact,
+      isOpinion: baseline.isOpinion || undefined,
     });
   }
   return out;

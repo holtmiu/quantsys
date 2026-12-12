@@ -1479,6 +1479,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       const shortTp1Rr = Number((Math.abs(entryPrice - shortTp1Price) / Math.max(1e-8, riskDist)).toFixed(2));
       const shortTp2Price = targetPrice;
       const shortTp2Basis = '波段下行目标位（剩余 50% 博取完整盈亏比）';
+      const shortBlendedRr = Number((0.5 * shortTp1Rr + 0.5 * rr).toFixed(2));
 
       // Symmetric MTF constraint for SHORT when higher timeframe is in deep discount (<= 30%) or bullish
       let shortMtfConstraint: RadarMtfConstraint | undefined;
@@ -1543,7 +1544,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         tp1Rr: shortTp1Rr,
         tp2Price: shortTp2Price,
         tp2Basis: shortTp2Basis,
-        riskRewardRatio: rr,
+        riskRewardRatio: shortBlendedRr,
         changePct: change24hPct,
         suggestedCapitalUsd: defaultCapitalUsd,
         suggestedQty: roundQty(defaultCapitalUsd / Math.max(entryPrice, 1e-8), meta.lotSize, meta.qtyPrecision),
@@ -1582,7 +1583,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         volumeSpikeRatio,
         rsi14: rsiNow !== null ? Number(rsiNow.toFixed(1)) : null,
         headline: `${symbol} 反抽阻力区短空观察 · 参考位 ${entryPrice.toFixed(precision)}`,
-        summary: `非超卖/非折价区空头共振（盈亏比 ${rr}:1），${stopBasis} ${stopLossPrice.toFixed(precision)}，TP1 ${shortTp1Price.toFixed(precision)} (${shortTp1Rr}R 止盈50%推保本) / TP2 ${shortTp2Price.toFixed(precision)} (${rr}R)。仅作策略观察参考，严禁无止损重仓扛空。`,
+        summary: `非超卖/非折价区空头共振（50/50 综合盈亏比 ${shortBlendedRr}:1），${stopBasis} ${stopLossPrice.toFixed(precision)}，TP1 ${shortTp1Price.toFixed(precision)} (${shortTp1Rr}R 止盈50%推保本) / TP2 ${shortTp2Price.toFixed(precision)} (${rr}R)。仅作策略观察参考，严禁无止损重仓扛空。`,
         reasons: finalShortReasons.slice(0, 4),
         actionLabel: '预填 1x 带止损观察单',
         tradeSetup: {
@@ -1595,7 +1596,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
           tp1Rr: shortTp1Rr,
           tp2Price: shortTp2Price,
           tp2Basis: shortTp2Basis,
-          riskRewardRatio: rr,
+          riskRewardRatio: shortBlendedRr,
           entryMode: shortEntryMode,
           entryBasis: shortEntryBasis,
           stopBasis,
@@ -1915,6 +1916,64 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       }
     }
 
+    // SHALLOW ANCHOR DEGRADE (浅锚点 TP1 < 1.0R 降级保护):
+    // Even for PULLBACK_LIMIT (e.g. stepping anchor lifted near a freshly confirmed 24H high),
+    // NEVER emit a shallow entry whose first structural target (TP1) yields < 1.0R!
+    // Automatically degrade to the highest deeper 2nd-tier support where TP1 >= 1.0R.
+    let shallowDegradeWarning: string | undefined;
+    if (nearestObstacle) {
+      const currentTp1R =
+        (nearestObstacle.bufferedPrice - entryPrice) / Math.max(1e-8, riskDist);
+      if (currentTp1R < 1.0) {
+        const deeperCandidates: Array<{ price: number; basis: string }> = [
+          ...pullbackPool.filter((c) => c.price < entryPrice * 0.999),
+          ...(slowNow !== null && slowNow < entryPrice * 0.999
+            ? [{ price: slowNow, basis: `${strategyConfig.maType}(${strategyConfig.slowPeriod}) 次级趋势支撑` }]
+            : []),
+          ...(vpvr && vpvr.pocPrice < entryPrice * 0.999
+            ? [{ price: vpvr.pocPrice, basis: 'VPVR 筹码峰 POC 次级支撑' }]
+            : []),
+          ...(ema200Now !== null && ema200Now < entryPrice * 0.999
+            ? [{ price: ema200Now, basis: 'EMA(200) 长期趋势支撑' }]
+            : []),
+          ...(ict.dealingRange && ict.dealingRange.equilibrium < entryPrice * 0.999
+            ? [{ price: ict.dealingRange.equilibrium, basis: 'ICT 50% 均衡中轴支撑' }]
+            : []),
+          ...addPlan.tiers
+            .filter((t) => t.price < entryPrice * 0.999)
+            .map((t) => ({ price: t.price, basis: t.basis })),
+        ]
+          .filter((c) => Number.isFinite(c.price) && c.price > 0)
+          .sort((a, b) => b.price - a.price);
+
+        const deeperQualifying = deeperCandidates.find((cand) => {
+          const st = computeStructuralStopForEntry(cand.price);
+          const candTp1R =
+            (nearestObstacle.bufferedPrice - cand.price) / Math.max(1e-8, st.riskDist);
+          return candTp1R >= 1.0;
+        });
+
+        if (deeperQualifying) {
+          const prevEntry = entryPrice;
+          entryMode = 'PULLBACK_LIMIT';
+          entryPrice = roundPrice(deeperQualifying.price, precision);
+          entryBasis = `${deeperQualifying.basis}（浅位空间不足降级）`;
+          const recomputedStop = computeStructuralStopForEntry(entryPrice);
+          stopLossPrice = recomputedStop.stopLossPrice;
+          stopBasis = recomputedStop.stopBasis;
+          riskDist = recomputedStop.riskDist;
+          const newTp1R =
+            (nearestObstacle.bufferedPrice - entryPrice) / Math.max(1e-8, riskDist);
+          shallowDegradeWarning = `浅锚点降级：原买点 ${prevEntry.toFixed(precision)} 距上方 ${nearestObstacle.shortLabel} (${nearestObstacle.rawPrice.toFixed(precision)}) 仅 ${currentTp1R.toFixed(2)}R (< 1.0R)，已自动下移至次级支撑 ${entryPrice.toFixed(precision)}（TP1 扩至 ${newTp1R.toFixed(2)}R）`;
+          headroomPenalty = Math.max(headroomPenalty, 6);
+        } else {
+          headroomBlocked = true;
+          headroomPenalty = Math.max(headroomPenalty, 14);
+          shallowDegradeWarning = `头顶空间压缩：上方 ${nearestObstacle.shortLabel} (${nearestObstacle.rawPrice.toFixed(precision)}) 限制第一目标仅 ${currentTp1R.toFixed(2)}R (< 1.0R)，建议等更深回踩或放量突破回踩确认`;
+        }
+      }
+    }
+
     // Structure-Anchored TP2 (extended swing target strictly above currentPrice & entryPrice + 1.55R)
     const upperTargets: number[] = [];
     const minTp2Floor = Math.max(currentPrice * (isIntradayFast ? 1.003 : 1.008), entryPrice + riskDist * 1.55);
@@ -1991,6 +2050,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       : '第一阻力位（止盈 50% 并推保本止损）';
     const tp1Rr = Number((Math.abs(tp1Price - entryPrice) / Math.max(1e-8, riskDist)).toFixed(2));
     const tp2Price = targetPrice;
+    const blendedRr = Number((0.5 * tp1Rr + 0.5 * rr).toFixed(2));
     const vahMatchesTp2 =
       vahPrice !== null && Math.abs(tp2Price - vahPrice) / Math.max(tp2Price, 1e-8) <= 0.008;
     const hasConfluentBearObNearVah =
@@ -2142,24 +2202,26 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       entryMode === 'PULLBACK_LIMIT'
         ? [
             ...(isHighAcceptance && ict.acceptanceNote ? [`🔥 ${ict.acceptanceNote}`] : []),
+            ...(shallowDegradeWarning ? [`⚠ ${shallowDegradeWarning}`] : []),
             ...(headroomWarning ? [`⚠ ${headroomWarning}`] : []),
             ...(mtfConstraint ? [`⚠ ${mtfConstraint.warning}`] : []),
             ...(vpvrContext?.overheadLvnVacuum && vpvrContext.vacuumNote
               ? [`📈 ${vpvrContext.vacuumNote}`]
               : []),
-            ...(!headroomWarning && !isHighAcceptance
+            ...(!headroomWarning && !shallowDegradeWarning && !isHighAcceptance
               ? [`⚠ 趋势多头但位置偏高（ICT 溢价 ${Math.round(dealingPct)}%），切忌现价追高；已自动切换为回踩挂单（${entryBasis}）`]
               : []),
-            `结构防守：${stopBasis}（${stopLossPrice.toFixed(precision)}） · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)`,
+            `结构防守：${stopBasis}（${stopLossPrice.toFixed(precision)}） · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)`,
             ...(lowVolumeWarning ? [lowVolumeWarning] : []),
             ...longReasons,
           ]
         : [
+            ...(shallowDegradeWarning ? [`⚠ ${shallowDegradeWarning}`] : []),
             ...(mtfConstraint ? [`⚠ ${mtfConstraint.warning}`] : []),
             ...(vpvrContext?.overheadLvnVacuum && vpvrContext.vacuumNote
               ? [`📈 ${vpvrContext.vacuumNote}`]
               : []),
-            `结构防守：${stopBasis}（${stopLossPrice.toFixed(precision)}） · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)`,
+            `结构防守：${stopBasis}（${stopLossPrice.toFixed(precision)}） · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)`,
             ...(lowVolumeWarning ? [lowVolumeWarning] : []),
             ...longReasons,
           ];
@@ -2182,7 +2244,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       tp1Rr,
       tp2Price,
       tp2Basis,
-      riskRewardRatio: rr,
+      riskRewardRatio: blendedRr,
       changePct: change24hPct,
       suggestedCapitalUsd: defaultCapitalUsd,
       suggestedQty: roundQty(defaultCapitalUsd / Math.max(entryPrice, 1e-8), meta.lotSize, meta.qtyPrecision),
@@ -2270,8 +2332,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
             : entryMode === 'PULLBACK_LIMIT' && isHighAcceptance
               ? `${ict.acceptanceNote ?? '高位强势蓄力（以横代跌）'} 近端限价买点 ${entryBasis}（${entryPrice.toFixed(precision)}），${stopBasis} ${stopLossPrice.toFixed(precision)}，分批止盈 TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`
               : entryMode === 'PULLBACK_LIMIT'
-                ? `趋势转多但当前处于溢价高位（不宜追高），已自动将限价买点下移至 ${entryBasis}（${entryPrice.toFixed(precision)}），${stopBasis} ${stopLossPrice.toFixed(precision)}，分批止盈 TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`
-                : `多头结构共振（盈亏比 ${rr}:1），${stopBasis} ${stopLossPrice.toFixed(precision)}，TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`,
+                ? `趋势转多但当前处于溢价高位（不宜追高），已自动将限价买点下移至 ${entryBasis}（${entryPrice.toFixed(precision)}），${stopBasis} ${stopLossPrice.toFixed(precision)}，分批止盈 TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)。`
+                : `多头结构共振（50/50 综合盈亏比 ${blendedRr}:1），${stopBasis} ${stopLossPrice.toFixed(precision)}，TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`,
       reasons: finalLongReasons.slice(0, 4),
       actionLabel:
         isFarHighAcceptance
@@ -2289,7 +2351,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         tp1Rr,
         tp2Price,
         tp2Basis,
-        riskRewardRatio: rr,
+        riskRewardRatio: blendedRr,
         entryMode,
         entryBasis,
         stopBasis,

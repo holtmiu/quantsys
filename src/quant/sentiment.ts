@@ -199,14 +199,46 @@ const HIGH_IMPACT_TERMS = [
   '评级',
 ];
 
+const OPINION_SPECULATION_PATTERNS: RegExp[] = [
+  /\bcould\s+(reach|hit|fall|drop|sink|plunge|crash|tumble|surge|rally|soar|top|bottom|test|retest|slide)\b/i,
+  /\bmay\s+(reach|hit|fall|drop|plunge|slide|tumble|surge)\b/i,
+  /\bmight\s+(reach|hit|fall|drop|plunge|slide)\b/i,
+  /\b(says|said|predicts|predicted|prediction|forecasts|forecast|warns|warned|believes|thinks|expects|opines|speculates|claims|reckons|sees\s+.+\s+(at|reaching|falling|hitting))\b/i,
+  /\b(price\s+target|analyst\s+says|strategist|pundit|commentary|opinion)\b/i,
+  /(称|预测|预计|或将|或下探|可能下探|可能跌至|可能跌破|可能涨至|看空至|看涨至|认为|喊话|观点|名嘴|分析师称|警告称)/,
+];
+
+const HARD_FACTUAL_CATALYST_PATTERNS: RegExp[] = [
+  /\b(sec\s+(sues|charges|approves|rejects|files|investigates)|lawsuit|indicted|arrested|antitrust|subpoena)\b/i,
+  /\b(hacked|hack|exploit|exploited|breach|stolen|drained|insolvent|bankruptcy|chapter\s+11|delist|delisting|halted)\b/i,
+  /\b(10-q|10-k|8-k|earnings\s+(beat|miss|report|results)|q[1-4]\s+(eps|revenue|results)|cpi|fomc|fed\s+(cuts|hikes|holds|raises)|tariff|etf\s+(approved|approval|inflow|outflow))\b/i,
+  /(被盗|黑客|漏洞攻击|破产|退市|下架|起诉|立案|监管处罚|财报|议息|加息|降息|通胀数据|批准etf)/i,
+];
+
+export const OPINION_SENTIMENT_DISCOUNT = 0.3;
+
+/**
+ * Identifies pundit commentary / speculative price predictions (e.g. "Scaramucci says Bitcoin could reach $30k")
+ * so they can be discounted (0.3x) rather than polluting real event anchors and risk gates.
+ * Hard factual catalysts (hacks, lawsuits, earnings, CPI/FOMC, SEC filings) are never discounted.
+ */
+export function isOpinionPredictionText(text: string): boolean {
+  if (!text) return false;
+  if (HARD_FACTUAL_CATALYST_PATTERNS.some((re) => re.test(text))) {
+    return false;
+  }
+  return OPINION_SPECULATION_PATTERNS.some((re) => re.test(text));
+}
+
 /**
  * Computes fast deterministic financial-lexicon sentiment baseline for an event title/summary
- * prior to optional LLM deep analysis.
+ * prior to optional LLM deep analysis. Opinion/prediction pieces are automatically discounted by 0.3x.
  */
 export function scoreBaselineSentiment(text: string): {
   polarity: SentimentPolarity;
   score: number;
   impact: SentimentImpactLevel;
+  isOpinion: boolean;
 } {
   const lower = text.toLowerCase();
   let bullHits = 0;
@@ -223,17 +255,20 @@ export function scoreBaselineSentiment(text: string): {
     if (lower.includes(t)) impactHits += 1;
   }
 
-  const rawScore = Math.max(-90, Math.min(90, (bullHits - bearHits) * 28));
+  const isOpinion = isOpinionPredictionText(text);
+  const rawBase = Math.max(-90, Math.min(90, (bullHits - bearHits) * 28));
+  const rawScore = isOpinion ? Math.round(rawBase * OPINION_SENTIMENT_DISCOUNT) : rawBase;
   const polarity: SentimentPolarity =
     rawScore >= 18 ? 'BULLISH' : rawScore <= -18 ? 'BEARISH' : 'NEUTRAL';
-  const impact: SentimentImpactLevel =
-    impactHits >= 2 || Math.abs(rawScore) >= 56
+  const impact: SentimentImpactLevel = isOpinion
+    ? 'LOW'
+    : impactHits >= 2 || Math.abs(rawScore) >= 56
       ? 'HIGH'
       : impactHits >= 1 || Math.abs(rawScore) >= 24
         ? 'MEDIUM'
         : 'LOW';
 
-  return { polarity, score: rawScore, impact };
+  return { polarity, score: rawScore, impact, isOpinion };
 }
 
 function sanitizeSeekingAlphaUrl(rawUrl: string): string | undefined {
@@ -325,6 +360,7 @@ export function parseSeekingAlphaRssXml(
       baselinePolarity: baseline.polarity,
       baselineScore: baseline.score,
       baselineImpact: baseline.impact,
+      isOpinion: baseline.isOpinion || undefined,
     });
   }
 
@@ -438,18 +474,24 @@ export function summarizeChartSentiment(events: AnchoredSentimentEvent[]): {
   let bullishCount = 0;
   let bearishCount = 0;
   let neutralCount = 0;
-  let scoreSum = 0;
+  let weightedScoreSum = 0;
+  let totalWeight = 0;
 
   for (const ev of pool) {
+    const opinion = Boolean(ev.isOpinion ?? isOpinionPredictionText(ev.title));
     const pol = ev.aiAnalysis?.polarity ?? ev.baselinePolarity;
-    const sc = ev.aiAnalysis?.score ?? ev.baselineScore;
+    const rawSc = ev.aiAnalysis?.score ?? ev.baselineScore;
+    // If LLM returned an undiscounted score for an opinion headline, apply 0.3x weight in aggregate
+    const sc = opinion && ev.aiAnalysis ? Math.round(rawSc * OPINION_SENTIMENT_DISCOUNT) : rawSc;
+    const weight = opinion ? OPINION_SENTIMENT_DISCOUNT : 1;
     if (pol === 'BULLISH') bullishCount += 1;
     else if (pol === 'BEARISH') bearishCount += 1;
     else neutralCount += 1;
-    scoreSum += sc;
+    weightedScoreSum += sc * weight;
+    totalWeight += weight;
   }
 
-  const compositeScore = pool.length > 0 ? Math.round(scoreSum / pool.length) : 0;
+  const compositeScore = totalWeight > 0 ? Math.round(weightedScoreSum / totalWeight) : 0;
   const compositeBias: SentimentPolarity =
     compositeScore >= 15 ? 'BULLISH' : compositeScore <= -15 ? 'BEARISH' : 'NEUTRAL';
 
@@ -493,9 +535,11 @@ export function buildInstantSentimentAnalysis(ev: AnchoredSentimentEvent): {
   const biasText =
     polarity === 'BULLISH' ? '偏多催化' : polarity === 'BEARISH' ? '偏空压制' : '中性观察';
 
+  const isOpinion = Boolean(ev.isOpinion ?? isOpinionPredictionText(ev.title));
+  const opinionTag = isOpinion ? '（名嘴/预测类观点，系统已自动按 0.3 折降权，不干扰主趋势风控）' : '';
   const eventSummary = ev.summary
-    ? `${srcLabel}${kindLabel}（${ev.author}）释放${biasText}信号（初始情绪分 ${score >= 0 ? `+${score}` : score}），正文要点指向「${ev.summary.slice(0, 90)}${ev.summary.length > 90 ? '...' : ''}」。`
-    : `${srcLabel}${kindLabel}（${ev.author}）聚焦 ${ev.symbol}，文本情绪判定为${biasText}（评分 ${score >= 0 ? `+${score}` : score}，影响度 ${impactLevel}），核心议题围绕原文标题展开。`;
+    ? `${srcLabel}${kindLabel}（${ev.author}）释放${biasText}信号（初始情绪分 ${score >= 0 ? `+${score}` : score}）${opinionTag}，正文要点指向「${ev.summary.slice(0, 90)}${ev.summary.length > 90 ? '...' : ''}」。`
+    : `${srcLabel}${kindLabel}（${ev.author}）聚焦 ${ev.symbol}，文本情绪判定为${biasText}（评分 ${score >= 0 ? `+${score}` : score}，影响度 ${impactLevel}）${opinionTag}，核心议题围绕原文标题展开。`;
 
   const p1 = ev.post1BarReturnPct;
   const pNow = ev.postToNowReturnPct;

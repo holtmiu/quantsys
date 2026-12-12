@@ -118,3 +118,30 @@ test('decodeXmlEntities decodes hex apostrophes and buildInstantSentimentAnalysi
   assert.ok(instant.keyRisks.length >= 1);
 });
 
+test('opinion/pundit prediction headlines are discounted by 0.3x while hard factual catalysts keep full weight', async () => {
+  const { isOpinionPredictionText, scoreBaselineSentiment } = await import('./sentiment.ts');
+
+  const punditEn = 'Scaramucci says Bitcoin sell-off could reach $30,000 low on bearish risk warning';
+  assert.equal(isOpinionPredictionText(punditEn), true);
+  const scoredPunditEn = scoreBaselineSentiment(punditEn);
+  assert.equal(scoredPunditEn.isOpinion, true);
+  assert.equal(scoredPunditEn.impact, 'LOW');
+  // Raw bearish hits would be <= -56; 0.3x discount keeps magnitude small
+  assert.ok(Math.abs(scoredPunditEn.score) <= 27, `Expected discounted score, got ${scoredPunditEn.score}`);
+
+  const punditZh = '斯卡拉穆奇称比特币抛售潮或下探3万美元低位，警告风险并看空至低点';
+  assert.equal(isOpinionPredictionText(punditZh), true);
+  const scoredPunditZh = scoreBaselineSentiment(punditZh);
+  assert.equal(scoredPunditZh.isOpinion, true);
+  assert.equal(scoredPunditZh.impact, 'LOW');
+
+  // Hard factual event (SEC lawsuit / exchange hack) must NOT be discounted even if "says" appears
+  const factualHard = 'SEC sues exchange after hack as token drops and trading plunges';
+  assert.equal(isOpinionPredictionText(factualHard), false);
+  const scoredFact = scoreBaselineSentiment(factualHard);
+  assert.equal(scoredFact.isOpinion, false);
+  assert.equal(scoredFact.polarity, 'BEARISH');
+  assert.ok(scoredFact.score <= -56);
+});
+
+

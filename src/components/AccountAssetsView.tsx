@@ -19,7 +19,6 @@ import {
   validateWalletTransfer,
 } from '../quant/walletTransfer';
 import { getSymbolMeta } from '../quant/marketGenerator';
-import { buildPaperUnifiedPnlLedger } from '../quant/pnlLedger';
 import { UnifiedPnlLedgerPanel } from './UnifiedPnlLedgerPanel';
 import { Button } from './ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
@@ -71,6 +70,7 @@ interface AccountAssetsViewProps {
   }) => Promise<WalletTransferResponse>;
   onJumpToSymbol: (symbol: SymbolId, marketType?: 'SPOT' | 'FUTURES') => void;
   onOpenGateway: () => void;
+  onOpenPaperSandbox?: () => void;
   riskConfig?: RiskConfig;
   onSaveRiskConfig?: (cfg: RiskConfig) => void;
 }
@@ -114,6 +114,7 @@ export function AccountAssetsView({
   onExecuteTransfer,
   onJumpToSymbol,
   onOpenGateway,
+  onOpenPaperSandbox,
   riskConfig,
   onSaveRiskConfig,
 }: AccountAssetsViewProps) {
@@ -124,9 +125,14 @@ export function AccountAssetsView({
     return priority.find((id) => executionStatus.venues[id]?.configured) ?? null;
   }, [executionStatus]);
 
-  const [viewMode, setViewMode] = useState<'LIVE' | 'PAPER'>(() =>
-    hasLiveAccount ? 'LIVE' : executionMode
-  );
+  // Suppress unused legacy props while keeping prop interface backwards-compatible
+  void executionMode;
+  void paperSpotCashUsdt;
+  void paperFuturesCashUsdt;
+  void paperTotalEquityUsdt;
+  void paperPositions;
+  void paperOrders;
+  void prices;
   const [sectionTab, setSectionTab] = useState<AccountSectionTab>(() =>
     initialSection ?? (presetDirection ? 'wallet' : 'pnl')
   );
@@ -163,41 +169,23 @@ export function AccountAssetsView({
     }
   }, [presetDirection]);
 
-  useEffect(() => {
-    if (viewMode === 'LIVE' && !hasLiveAccount && !firstConfiguredVenue) {
-      setViewMode('PAPER');
-    }
-  }, [viewMode, hasLiveAccount, firstConfiguredVenue]);
-
-  const isLiveView = viewMode === 'LIVE' && hasLiveAccount && liveAccountSnapshot !== null;
+  const isLiveView = hasLiveAccount && liveAccountSnapshot !== null;
   const isPortfolioMargin =
     isLiveView && liveAccountSnapshot?.futuresAccountMode === 'PORTFOLIO_MARGIN';
   const activeVenueId: ExchangeId = isLiveView
     ? liveAccountSnapshot.venueId
-    : firstConfiguredVenue ?? 'paper';
+    : firstConfiguredVenue ?? 'binance';
 
-  // Auto-align transfer direction with Portfolio Margin vs Paper mode
+  // Auto-align transfer direction with Portfolio Margin mode
   useEffect(() => {
-    if (!isLiveView) {
-      if (
-        direction === 'MAIN_FUNDING' ||
-        direction === 'FUNDING_MAIN' ||
-        direction === 'MAIN_PORTFOLIO_MARGIN' ||
-        direction === 'PORTFOLIO_MARGIN_MAIN'
-      ) {
-        setDirection('MAIN_UMFUTURE');
-      }
-      if (asset !== 'USDT') {
-        setAsset('USDT');
-      }
-    } else if (isPortfolioMargin && !presetDirection) {
+    if (isPortfolioMargin && !presetDirection) {
       if (direction === 'MAIN_UMFUTURE') {
         setDirection('MAIN_PORTFOLIO_MARGIN');
       } else if (direction === 'UMFUTURE_MAIN') {
         setDirection('PORTFOLIO_MARGIN_MAIN');
       }
     }
-  }, [isLiveView, isPortfolioMargin, presetDirection, direction, asset]);
+  }, [isPortfolioMargin, presetDirection, direction]);
 
   const liveSpotUsdt = useMemo(() => {
     if (!liveAccountSnapshot) return 0;
@@ -207,32 +195,16 @@ export function AccountAssetsView({
     return exact ? exact.free : (liveAccountSnapshot.availableCashUsd ?? 0);
   }, [liveAccountSnapshot]);
 
-  const spotAvailableUsd = isLiveView
-    ? (liveAccountSnapshot.availableCashUsd ?? 0)
-    : paperSpotCashUsdt;
-  const futuresAvailableUsd = isLiveView
-    ? (liveAccountSnapshot.futuresAvailableUsd ?? 0)
-    : paperFuturesCashUsdt;
+  const spotAvailableUsd = isLiveView ? (liveAccountSnapshot.availableCashUsd ?? 0) : 0;
+  const futuresAvailableUsd = isLiveView ? (liveAccountSnapshot.futuresAvailableUsd ?? 0) : 0;
   const futuresWalletBalanceUsd = isLiveView
     ? (liveAccountSnapshot.futuresWalletBalanceUsd ?? futuresAvailableUsd)
-    : paperFuturesCashUsdt;
+    : 0;
   const futuresUnrealizedPnlUsd = isLiveView
     ? (liveAccountSnapshot.futuresUnrealizedPnlUsd ?? 0)
-    : paperPositions
-        .filter((p) => p.marketType === 'FUTURES' || p.side === 'SHORT')
-        .reduce((sum, p) => {
-          const mark = prices[p.symbol] ?? p.avgEntryPrice;
-          return (
-            sum +
-            (p.side === 'SHORT'
-              ? (p.avgEntryPrice - mark) * p.quantity
-              : (mark - p.avgEntryPrice) * p.quantity)
-          );
-        }, 0);
+    : 0;
   const earnUsd = isLiveView ? (liveAccountSnapshot.earnUsd ?? 0) : 0;
-  const totalEquityUsd = isLiveView
-    ? (liveAccountSnapshot.totalEquityUsd ?? 0)
-    : paperTotalEquityUsdt;
+  const totalEquityUsd = isLiveView ? (liveAccountSnapshot.totalEquityUsd ?? 0) : 0;
 
   const allocation = useMemo(
     () =>
@@ -245,10 +217,10 @@ export function AccountAssetsView({
     [totalEquityUsd, spotAvailableUsd, futuresAvailableUsd, earnUsd]
   );
 
-  // Transferable asset options based on direction & active wallet
+  // Transferable asset options based on direction & active live wallet
   const assetOptions = useMemo(() => {
     if (!isLiveView) {
-      return [{ asset: 'USDT', available: direction === 'MAIN_UMFUTURE' ? paperSpotCashUsdt : paperFuturesCashUsdt }];
+      return [{ asset: 'USDT', available: 0 }];
     }
     const isFromFuturesOrPm =
       direction === 'UMFUTURE_MAIN' || direction === 'PORTFOLIO_MARGIN_MAIN';
@@ -283,7 +255,7 @@ export function AccountAssetsView({
     return Array.from(map.entries())
       .map(([code, free]) => ({ asset: code, available: free }))
       .sort((a, b) => (a.asset === 'USDT' ? -1 : b.asset === 'USDT' ? 1 : b.available - a.available));
-  }, [isLiveView, direction, liveAccountSnapshot, liveSpotUsdt, paperSpotCashUsdt, paperFuturesCashUsdt]);
+  }, [isLiveView, direction, liveAccountSnapshot, liveSpotUsdt]);
 
   const sourceAvailable = useMemo(() => {
     if (direction === 'FUNDING_MAIN' && isLiveView) {
@@ -331,11 +303,16 @@ export function AccountAssetsView({
       return;
     }
 
+    if (!isLiveView) {
+      setFeedback({ ok: false, message: '尚未连接实盘交易所 API，无法执行实盘内部划转。' });
+      return;
+    }
+
     setSubmitting(true);
     try {
       const res = await onExecuteTransfer({
-        mode: isLiveView ? 'LIVE' : 'PAPER',
-        venueId: isLiveView ? liveAccountSnapshot.venueId : 'paper',
+        mode: 'LIVE',
+        venueId: liveAccountSnapshot.venueId,
         direction,
         asset: check.normalizedAsset,
         amount: check.normalizedAmount,
@@ -349,114 +326,44 @@ export function AccountAssetsView({
     }
   };
 
-  // Spot & Futures asset rows for the right-hand tables
+  // Spot & Futures asset rows for the right-hand tables (Live-only)
   const spotRows: VenueBalanceItem[] = useMemo(() => {
-    if (isLiveView) {
-      return liveAccountSnapshot.balances;
-    }
-    const rows: VenueBalanceItem[] = [
-      {
-        asset: 'USDT',
-        free: Number(paperSpotCashUsdt.toFixed(2)),
-        locked: 0,
-        unitPriceUsd: 1,
-        usdValue: Number(paperSpotCashUsdt.toFixed(2)),
-        avgCostUsd: 1,
-        unrealizedPnlUsd: 0,
-        unrealizedPnlPct: 0,
-      },
-    ];
-    for (const p of paperPositions) {
-      if (p.marketType === 'FUTURES' || p.side === 'SHORT') continue;
-      const mark = prices[p.symbol] ?? p.avgEntryPrice;
-      const usdValue = Number((p.quantity * mark).toFixed(2));
-      const uPnl = Number(((mark - p.avgEntryPrice) * p.quantity).toFixed(2));
-      const uPct =
-        p.avgEntryPrice > 0 ? Number((((mark - p.avgEntryPrice) / p.avgEntryPrice) * 100).toFixed(2)) : 0;
-      rows.push({
-        asset: p.symbol.split('/')[0],
-        free: p.quantity,
-        locked: 0,
-        unitPriceUsd: mark,
-        usdValue,
-        avgCostUsd: p.avgEntryPrice,
-        unrealizedPnlUsd: uPnl,
-        unrealizedPnlPct: uPct,
-      });
-    }
-    return rows;
-  }, [isLiveView, liveAccountSnapshot, paperSpotCashUsdt, paperPositions, prices]);
+    if (!isLiveView) return [];
+    return liveAccountSnapshot.balances;
+  }, [isLiveView, liveAccountSnapshot]);
 
   const futuresBalanceRows: VenueBalanceItem[] = useMemo(() => {
-    if (isLiveView) {
-      if (liveAccountSnapshot.futuresBalances && liveAccountSnapshot.futuresBalances.length > 0) {
-        return liveAccountSnapshot.futuresBalances;
-      }
-      if (liveAccountSnapshot.futuresWalletBalanceUsd !== undefined) {
-        const wb = liveAccountSnapshot.futuresWalletBalanceUsd;
-        const av = liveAccountSnapshot.futuresAvailableUsd ?? 0;
-        return [
-          {
-            asset: 'USDT',
-            free: av,
-            locked: Math.max(0, Number((wb - av).toFixed(2))),
-            unitPriceUsd: 1,
-            usdValue: Number((wb + (liveAccountSnapshot.futuresUnrealizedPnlUsd ?? 0)).toFixed(2)),
-            unrealizedPnlUsd: liveAccountSnapshot.futuresUnrealizedPnlUsd ?? 0,
-          },
-        ];
-      }
-      return [];
+    if (!isLiveView) return [];
+    if (liveAccountSnapshot.futuresBalances && liveAccountSnapshot.futuresBalances.length > 0) {
+      return liveAccountSnapshot.futuresBalances;
     }
-    return [
-      {
-        asset: 'USDT',
-        free: Number(paperFuturesCashUsdt.toFixed(2)),
-        locked: Number(
-          paperPositions
-            .filter((p) => p.marketType === 'FUTURES' || p.side === 'SHORT')
-            .reduce((sum, p) => sum + (p.quantity * p.avgEntryPrice) / Math.max(1, p.leverage ?? 1), 0)
-            .toFixed(2)
-        ),
-        unitPriceUsd: 1,
-        usdValue: Number((paperFuturesCashUsdt + futuresUnrealizedPnlUsd).toFixed(2)),
-        unrealizedPnlUsd: Number(futuresUnrealizedPnlUsd.toFixed(2)),
-      },
-    ];
-  }, [isLiveView, liveAccountSnapshot, paperFuturesCashUsdt, paperPositions, futuresUnrealizedPnlUsd]);
+    if (liveAccountSnapshot.futuresWalletBalanceUsd !== undefined) {
+      const wb = liveAccountSnapshot.futuresWalletBalanceUsd;
+      const av = liveAccountSnapshot.futuresAvailableUsd ?? 0;
+      return [
+        {
+          asset: 'USDT',
+          free: av,
+          locked: Math.max(0, Number((wb - av).toFixed(2))),
+          unitPriceUsd: 1,
+          usdValue: Number((wb + (liveAccountSnapshot.futuresUnrealizedPnlUsd ?? 0)).toFixed(2)),
+          unrealizedPnlUsd: liveAccountSnapshot.futuresUnrealizedPnlUsd ?? 0,
+        },
+      ];
+    }
+    return [];
+  }, [isLiveView, liveAccountSnapshot]);
 
   const futuresPositions = useMemo(() => {
-    if (isLiveView) {
-      return liveAccountSnapshot.positions.filter((p) => p.marketType === 'FUTURES');
-    }
-    return paperPositions
-      .filter((p) => p.marketType === 'FUTURES' || p.side === 'SHORT')
-      .map((p) => {
-        const mark = prices[p.symbol] ?? p.avgEntryPrice;
-        const uPnl =
-          p.side === 'SHORT'
-            ? (p.avgEntryPrice - mark) * p.quantity
-            : (mark - p.avgEntryPrice) * p.quantity;
-        const lev = Math.max(1, p.leverage ?? 1);
-        const margin = (p.quantity * p.avgEntryPrice) / lev;
-        return {
-          symbol: p.symbol,
-          quantity: p.quantity,
-          avgEntryPrice: p.avgEntryPrice,
-          side: p.side,
-          marketType: 'FUTURES' as const,
-          leverage: lev,
-          marketValue: Number((p.quantity * mark).toFixed(2)),
-          unrealizedPnl: Number(uPnl.toFixed(2)),
-          unrealizedPnlPct: margin > 0 ? Number(((uPnl / margin) * 100).toFixed(2)) : 0,
-        };
-      });
-  }, [isLiveView, liveAccountSnapshot, paperPositions, prices]);
+    if (!isLiveView) return [];
+    return liveAccountSnapshot.positions.filter((p) => p.marketType === 'FUTURES');
+  }, [isLiveView, liveAccountSnapshot]);
 
   const mergedTransferHistory = useMemo(() => {
-    const combined = isLiveView
-      ? [...liveTransferHistory, ...transferHistory.filter((t) => t.executionChannel !== 'PAPER_SIM')]
-      : transferHistory.filter((t) => t.executionChannel === 'PAPER_SIM');
+    const combined = [
+      ...liveTransferHistory,
+      ...transferHistory.filter((t) => t.executionChannel !== 'PAPER_SIM'),
+    ];
     const seen = new Set<string>();
     const deduped: WalletTransferRecord[] = [];
     for (const item of combined) {
@@ -467,35 +374,9 @@ export function AccountAssetsView({
     }
     deduped.sort((a, b) => b.timestamp - a.timestamp);
     return deduped;
-  }, [isLiveView, liveTransferHistory, transferHistory]);
+  }, [liveTransferHistory, transferHistory]);
 
-  const paperPnlLedger = useMemo(() => {
-    const filledHistory = paperOrders
-      .filter((o) => o.status === 'FILLED')
-      .map((o) => ({
-        id: o.id,
-        symbol: o.symbol,
-        venueId: o.exchange,
-        side: o.side,
-        action: o.side === 'BUY' ? ('OPEN' as const) : ('REDUCE' as const),
-        price: o.price,
-        quantity: o.quantity,
-        quoteQty: o.notionalUsdt,
-        fee: o.feeUsdt,
-        feeAsset: 'USDT',
-        timestamp: o.timestamp,
-        source: 'PAPER_SIM' as const,
-      }));
-    return buildPaperUnifiedPnlLedger({
-      positions: paperPositions,
-      tradeHistory: filledHistory,
-      prices,
-      totalEquityUsd: paperTotalEquityUsdt,
-      lookbackDays: pnlLookbackDays,
-    });
-  }, [paperOrders, paperPositions, prices, paperTotalEquityUsdt, pnlLookbackDays]);
-
-  const activePnlLedger = isLiveView ? livePnlLedger : paperPnlLedger;
+  const activePnlLedger = isLiveView ? livePnlLedger : null;
 
   return (
     <div className="max-w-[1440px] w-full mx-auto px-4 lg:px-6 py-5 space-y-5">
@@ -504,66 +385,36 @@ export function AccountAssetsView({
         <div className="space-y-1">
           <div className="flex items-center gap-2.5">
             <Wallet className="h-5 w-5 text-[#5B8DEF]" />
-            <h1 className="text-lg font-semibold text-white tracking-tight">账户资产与统一盈亏总账</h1>
+            <h1 className="text-lg font-semibold text-white tracking-tight">实盘账户资产与统一盈亏总账</h1>
             <span
               data-testid="account-mode-badge"
               className={`text-[11px] font-mono ${
-                isLiveView ? 'text-[#26A69A]' : 'text-[#5B8DEF]'
+                isLiveView ? 'text-[#26A69A]' : 'text-amber-300'
               }`}
             >
               ·{' '}
               {isLiveView
                 ? `${liveAccountSnapshot.venueId.toUpperCase()} ${liveAccountSnapshot.environment === 'MAINNET' ? '实盘主网' : '测试网'}`
-                : '模拟保证金账户'}
+                : '实盘未连接'}
             </span>
           </div>
           <p className="text-xs text-[#787B86]">
-            汇总历史合约、代币化美股现货、加密现货与当前持仓的真实盈亏，同时支持现货与统一账户/合约双向划转。
+            仅展示真实交易所实盘资产、盈亏总账与现货/合约万向划转（模拟盘资金已完全独立至「策略与回测 → 模拟盘演练」）。
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {/* Paper vs Live Account Toggle */}
-          <div
-            role="group"
-            aria-label="账户视图模式切换"
-            className="inline-flex p-0.5 rounded bg-[#0F1117] border border-[#222633]"
-          >
+          {onOpenPaperSandbox && (
             <button
               type="button"
-              data-testid="account-tab-live"
-              onClick={() => {
-                if (!hasLiveAccount && firstConfiguredVenue) {
-                  onSyncLiveAccount(firstConfiguredVenue);
-                }
-                setViewMode('LIVE');
-                setFeedback(null);
-              }}
-              disabled={!hasLiveAccount && !firstConfiguredVenue}
-              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors disabled:opacity-40 ${
-                isLiveView
-                  ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/40'
-                  : 'text-neutral-400 hover:text-white'
-              }`}
+              data-testid="account-goto-paper-sandbox"
+              onClick={onOpenPaperSandbox}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 text-xs font-medium text-sky-300 transition-colors cursor-pointer"
             >
-              实盘账户
+              <span>管理模拟盘资金</span>
+              <ArrowUpRight className="h-3.5 w-3.5" />
             </button>
-            <button
-              type="button"
-              data-testid="account-tab-paper"
-              onClick={() => {
-                setViewMode('PAPER');
-                setFeedback(null);
-              }}
-              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
-                !isLiveView
-                  ? 'bg-sky-500/20 text-sky-200 border border-sky-500/40'
-                  : 'text-neutral-400 hover:text-white'
-              }`}
-            >
-              模拟账户
-            </button>
-          </div>
+          )}
 
           {(hasLiveAccount || firstConfiguredVenue) && (
             <button
@@ -593,16 +444,53 @@ export function AccountAssetsView({
         </div>
       </div>
 
+      {/* Disconnected Live Account Guidance Banner (never silently falls back to fake Paper balances) */}
+      {!isLiveView && (
+        <div
+          data-testid="account-live-disconnected-banner"
+          className="rounded-xl border border-amber-500/35 bg-amber-950/20 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div className="space-y-0.5">
+            <div className="font-semibold text-amber-200">
+              尚未连接实盘交易所账户（当前页面严格与模拟盘隔离）
+            </div>
+            <p className="text-neutral-400">
+              请在「交易通道」配置 Binance / OKX / Bybit / Alpaca 等实盘 API 凭据并同步余额；若仅需无风险演练，请前往「策略与回测 → 模拟盘演练」。
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenGateway}
+              className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-medium cursor-pointer"
+            >
+              配置实盘 API →
+            </button>
+            {onOpenPaperSandbox && (
+              <button
+                type="button"
+                onClick={onOpenPaperSandbox}
+                className="px-3 py-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 font-medium cursor-pointer"
+              >
+                前往模拟盘演练 →
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Live Futures Sync Warning (if API key lacks Futures permission or Futures proxy) */}
       {isLiveView && liveAccountSnapshot.futuresSyncNote && (
         <div
           role="status"
-          className="px-4 py-2.5 rounded border border-amber-500/35 bg-amber-950/25 flex items-start gap-2.5 text-xs text-amber-200"
+          className="px-4 py-2.5 rounded-xl border border-[var(--qd-warn)]/40 bg-[var(--qd-warn-soft)] flex items-start gap-2.5 text-xs text-[var(--qd-text)]"
         >
-          <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+          <AlertTriangle className="h-4 w-4 text-[var(--qd-warn)] shrink-0 mt-0.5" />
           <div className="space-y-0.5">
-            <div className="font-medium text-amber-100">U本位合约钱包同步提示</div>
-            <p className="text-amber-200/85">{liveAccountSnapshot.futuresSyncNote}</p>
+            <div className="font-semibold text-[var(--qd-text)]">U本位合约钱包同步提示</div>
+            <p className="text-[var(--qd-text-secondary)] leading-relaxed">
+              {liveAccountSnapshot.futuresSyncNote}
+            </p>
           </div>
         </div>
       )}
@@ -675,7 +563,7 @@ export function AccountAssetsView({
           </div>
           <div className="flex items-center justify-between pt-1 border-t border-[#181C25] text-[11px]">
             <span className="text-neutral-500">
-              {isLiveView ? `现货资产 ${spotRows.length} 项` : '模拟现货 USDT'}
+              {isLiveView ? `现货资产 ${spotRows.length} 项` : '等待同步实盘现货'}
             </span>
             <button
               type="button"
@@ -750,7 +638,7 @@ export function AccountAssetsView({
             <span>
               {earnUsd > 0 ? `活期理财 $${fmtUsd(earnUsd)}` : `合约持仓 ${futuresPositions.length} 笔`}
             </span>
-            <span>{isLiveView ? '20s 自动同步' : '本地即时撮合'}</span>
+            <span>{isLiveView ? '20s 自动同步' : '等待接入实盘'}</span>
           </div>
         </div>
       </section>
@@ -1015,8 +903,8 @@ export function AccountAssetsView({
               <h2 className="text-sm font-semibold text-white">内部资金划转</h2>
               <p className="text-[11px] text-neutral-400 mt-0.5">
                 {isLiveView
-                  ? '0 手续费秒级到账 · 服务端签名直连 Binance 万向划转'
-                  : '模拟现货与模拟 U本位合约钱包即时划转，实时同步至下单面板'}
+                  ? '0 手续费秒级到账 · 服务端签名直连交易所万向划转'
+                  : '请先连接实盘交易所 API 后再发起真实资金划转'}
               </p>
             </div>
             <span className="text-[11px] font-mono text-neutral-500">0 手续费</span>
@@ -1230,9 +1118,7 @@ export function AccountAssetsView({
             <div className="rounded border border-[#1E2330] bg-[#0B0D12] px-3 py-2 text-[11px] text-neutral-400 flex items-start gap-2">
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
               <span>
-                {isLiveView
-                  ? '实盘划转需服务端开启 LIVE_TRADING_ENABLED=true 且币安 API 勾选「允许万向划转」；划转提交后系统会自动重新同步现货与合约余额。'
-                  : '模拟账户划转立即生效并持久化保存，可直接回到「实时盯盘」测试不同现货/合约保证金分配。'}
+                实盘划转需服务端开启 LIVE_TRADING_ENABLED=true 且币安 API 勾选「允许万向划转」；划转提交后系统会自动重新同步现货与合约余额。
               </span>
             </div>
 

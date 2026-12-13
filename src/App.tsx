@@ -1899,20 +1899,28 @@ export default function App() {
             marketType: order.marketType,
           }),
         });
-        const data = (await res.json()) as { ok: boolean; message: string };
+        const data = (await res.json()) as {
+          ok: boolean;
+          message: string;
+          resolvedStatus?: 'CANCELED' | 'FILLED' | 'REJECTED';
+          alreadyClosed?: boolean;
+        };
         if (data.ok) {
+          const nextStatus = data.resolvedStatus ?? 'CANCELED';
           const now = Math.floor(Date.now() / 1000);
           const cancelEvent: RiskAuditEvent = {
             id: `RSK-${Math.floor(1000 + Math.random() * 8999)}`,
             timestamp: now,
             severity: 'INFO',
-            rule: 'ORDER_CANCELED',
+            rule: nextStatus === 'FILLED' ? 'ORDER_RECONCILED_FILLED' : 'ORDER_CANCELED',
             symbol: order.symbol,
             detail: data.message,
           };
           setState((prev) => ({
             ...prev,
-            orders: prev.orders.map((o) => (o.id === order.id ? { ...o, status: 'CANCELED' } : o)),
+            orders: prev.orders.map((o) =>
+              o.id === order.id ? { ...o, status: nextStatus, venueMessage: data.message } : o
+            ),
             riskEvents: [cancelEvent, ...prev.riskEvents].slice(0, 80),
           }));
           if (order.executionChannel) {

@@ -1778,9 +1778,21 @@ export function MarketTerminalView({
     (orderId: string) => {
       const target = workspaceOrders.find((o) => o.id === orderId);
       if (!target) return;
-      void onCancelOrder(target).then((res) => {
-        setFeedback({ ok: res.ok, text: res.message });
-      });
+      setCancelingId(target.id);
+      void onCancelOrder(target)
+        .then((res) => {
+          setFeedback({ ok: res.ok, text: res.message });
+          setLiveAlertToast({
+            id: `cancel-${target.id}-${Date.now()}`,
+            kind: res.ok ? 'PRICE_ALERT' : 'RADAR_RISK',
+            symbol: target.symbol,
+            title: res.ok ? `撤单已同步 · ${target.symbol}` : `撤单失败 · ${target.symbol}`,
+            detail: res.message,
+          });
+        })
+        .finally(() => {
+          setCancelingId((cur) => (cur === target.id ? null : cur));
+        });
     },
     [workspaceOrders, onCancelOrder]
   );
@@ -2422,8 +2434,15 @@ export function MarketTerminalView({
     try {
       const res = await onCancelOrder(ord);
       setFeedback({ ok: res.ok, text: res.message });
+      setLiveAlertToast({
+        id: `cancel-${ord.id}-${Date.now()}`,
+        kind: res.ok ? 'PRICE_ALERT' : 'RADAR_RISK',
+        symbol: ord.symbol,
+        title: res.ok ? `撤单已同步 · ${ord.symbol}` : `撤单失败 · ${ord.symbol}`,
+        detail: res.message,
+      });
     } finally {
-      setCancelingId(null);
+      setCancelingId((cur) => (cur === ord.id ? null : cur));
     }
   };
 
@@ -5355,6 +5374,7 @@ export function MarketTerminalView({
                     onRearmPriceAlert={handleRearmPriceAlert}
                     onAlertToOrder={handleAlertToOrder}
                     onCancelOrderById={handleCancelOrderById}
+                    cancelingOrderId={cancelingId}
                     onJumpToSymbol={handleSelectSymbolWithDefaultQty}
                     onTriggerStudyReminder={handleTriggerStudyReminder}
                   />

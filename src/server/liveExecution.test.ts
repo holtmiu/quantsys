@@ -6,6 +6,7 @@ import {
   buildBinanceSignedRequest,
   buildBybitSignedRequest,
   buildOkxSignedRequest,
+  cancelUnifiedOrder,
   evaluateExecutionStatus,
   executeUnifiedOrder,
   parseBinanceProxyBaseUrl,
@@ -1353,6 +1354,56 @@ test('executeUnifiedOrder routes Binance Portfolio Margin UM orders and conditio
     )
   );
   assert.match(res.message, /统一账户合约/);
+});
+
+test('cancelUnifiedOrder reconciles Binance -2011 Unknown order sent via GET order query to FILLED or CANCELED', async () => {
+  const env = {
+    LIVE_TRADING_ENABLED: 'true',
+    BINANCE_API_KEY: 'a'.repeat(64),
+    BINANCE_API_SECRET: 'b'.repeat(64),
+    BINANCE_USE_TESTNET: 'false',
+    BINANCE_API_BASE_URL: 'https://spot-relay.example.com',
+  };
+
+  // Case 1: Order already FILLED on Binance
+  const mockFetchFilled: typeof fetch = async (_input, init) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'DELETE') {
+      return new Response(JSON.stringify({ code: -2011, msg: 'Unknown order sent.' }), { status: 400 });
+    }
+    return new Response(JSON.stringify({ orderId: 93374867, status: 'FILLED' }), { status: 200 });
+  };
+  const filledRes = await cancelUnifiedOrder({
+    venueId: 'binance',
+    symbol: 'GOOGLB/USDT',
+    exchangeOrderId: '93374867',
+    marketType: 'SPOT',
+    env,
+    fetchImpl: mockFetchFilled,
+  });
+  assert.equal(filledRes.ok, true);
+  assert.equal(filledRes.alreadyClosed, true);
+  assert.equal(filledRes.resolvedStatus, 'FILLED');
+
+  // Case 2: Order already CANCELED on Binance
+  const mockFetchCanceled: typeof fetch = async (_input, init) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'DELETE') {
+      return new Response(JSON.stringify({ code: -2011, msg: 'Unknown order sent.' }), { status: 400 });
+    }
+    return new Response(JSON.stringify({ orderId: 93374867, status: 'CANCELED' }), { status: 200 });
+  };
+  const canceledRes = await cancelUnifiedOrder({
+    venueId: 'binance',
+    symbol: 'GOOGLB/USDT',
+    exchangeOrderId: '93374867',
+    marketType: 'SPOT',
+    env,
+    fetchImpl: mockFetchCanceled,
+  });
+  assert.equal(canceledRes.ok, true);
+  assert.equal(canceledRes.alreadyClosed, true);
+  assert.equal(canceledRes.resolvedStatus, 'CANCELED');
 });
 
 

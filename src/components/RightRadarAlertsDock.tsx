@@ -105,6 +105,7 @@ interface RightRadarAlertsDockProps {
   onRearmPriceAlert: (alertId: string) => void;
   onAlertToOrder: (alert: ChartPriceAlert) => void;
   onCancelOrderById?: (orderId: string) => void;
+  cancelingOrderId?: string | null;
   onJumpToSymbol: (symbol: SymbolId) => void;
   onTriggerStudyReminder: () => void;
 }
@@ -177,6 +178,7 @@ export function RightRadarAlertsDock({
   onRearmPriceAlert,
   onAlertToOrder,
   onCancelOrderById,
+  cancelingOrderId = null,
   onJumpToSymbol,
   onTriggerStudyReminder,
 }: RightRadarAlertsDockProps) {
@@ -732,10 +734,11 @@ export function RightRadarAlertsDock({
                     type="button"
                     data-solid-cta="true"
                     data-testid={`dock-guardian-cancel-${ga.orderId}`}
+                    disabled={cancelingOrderId === ga.orderId}
                     onClick={() => onCancelOrderById(ga.orderId)}
-                    className="h-6 px-2.5 rounded-lg bg-[var(--qd-down)] text-white text-[11px] font-medium whitespace-nowrap hover:opacity-90 cursor-pointer shrink-0"
+                    className="h-6 px-2.5 rounded-lg bg-[var(--qd-down)] text-white text-[11px] font-medium whitespace-nowrap hover:opacity-90 disabled:opacity-50 cursor-pointer shrink-0"
                   >
-                    一键撤单
+                    {cancelingOrderId === ga.orderId ? '撤单中...' : '一键撤单'}
                   </button>
                 )}
               </div>

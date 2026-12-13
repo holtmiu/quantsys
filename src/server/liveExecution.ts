@@ -3664,14 +3664,19 @@ export async function executeUnifiedOrder(
 
 export async function cancelUnifiedOrder(
   params: CancelLiveOrderParams
-): Promise<{ ok: boolean; message: string }> {
+): Promise<{
+  ok: boolean;
+  message: string;
+  resolvedStatus?: 'CANCELED' | 'FILLED' | 'REJECTED';
+  alreadyClosed?: boolean;
+}> {
   const env = params.env ?? process.env;
   const fetchImpl = params.fetchImpl ?? fetch;
   const status = evaluateExecutionStatus(env);
   const info = status.venues[params.venueId];
 
   if (params.venueId === 'paper') {
-    return { ok: true, message: '模拟挂单已撤销。' };
+    return { ok: true, resolvedStatus: 'CANCELED', message: '模拟挂单已撤销。' };
   }
   if (!status.liveTradingArmed || !info.configured) {
     return { ok: false, message: '实盘总开关未开启或通道未配置，无法向交易所撤单。' };
@@ -3703,14 +3708,21 @@ export async function cancelUnifiedOrder(
             ? resolveBinancePapiConfig(env)
             : resolveBinanceFuturesConfig(env)
           : resolveBinanceConfig(env);
+      const orderPath =
+        effectiveMarketType === 'FUTURES'
+          ? usePapiCancel
+            ? '/papi/v1/um/order'
+            : '/fapi/v1/order'
+          : '/api/v3/order';
+      const marketLabel =
+        effectiveMarketType === 'FUTURES'
+          ? usePapiCancel
+            ? '统一账户合约'
+            : '合约'
+          : '现货';
       const req = buildBinanceSignedRequest({
         method: 'DELETE',
-        path:
-          effectiveMarketType === 'FUTURES'
-            ? usePapiCancel
-              ? '/papi/v1/um/order'
-              : '/fapi/v1/order'
-            : '/api/v3/order',
+        path: orderPath,
         queryParams: { symbol: normalized.nativeSymbol, orderId: params.exchangeOrderId },
         apiKey,
         apiSecret,
@@ -3719,9 +3731,86 @@ export async function cancelUnifiedOrder(
         proxyToken: binanceCfg.proxyToken,
       });
       const res = await sendSignedRequest(req, fetchImpl);
-      return res.ok
-        ? { ok: true, message: `Binance ${effectiveMarketType === 'FUTURES' ? (usePapiCancel ? '统一账户合约' : '合约') : '现货'}委托 #${params.exchangeOrderId} 已撤销。` }
-        : { ok: false, message: extractExchangeError(res.data, res.status, 'Binance 撤单失败') };
+      if (res.ok) {
+        return {
+          ok: true,
+          resolvedStatus: 'CANCELED',
+          message: `Binance ${marketLabel}委托 #${params.exchangeOrderId} 已撤销。`,
+        };
+      }
+
+      // Reconcile Binance -2011 ("Unknown order sent") / -2013 ("Order does not exist"):
+      // Happens when the limit order was ALREADY filled, canceled, or expired on Binance.
+      const errCode = Number(res.data?.code ?? 0);
+      const errMsg = String(res.data?.msg ?? res.text ?? '').toLowerCase();
+      const isUnknownOrder =
+        errCode === -2011 ||
+        errCode === -2013 ||
+        errMsg.includes('unknown order') ||
+        errMsg.includes('order does not exist');
+
+      if (isUnknownOrder) {
+        try {
+          const checkReq = buildBinanceSignedRequest({
+            method: 'GET',
+            path: orderPath,
+            queryParams: { symbol: normalized.nativeSymbol, orderId: params.exchangeOrderId },
+            apiKey,
+            apiSecret,
+            useTestnet: binanceCfg.useTestnet,
+            baseUrlOverride: binanceCfg.baseUrl,
+            proxyToken: binanceCfg.proxyToken,
+          });
+          const checkRes = await sendSignedRequest(checkReq, fetchImpl);
+          if (checkRes.ok) {
+            const exStatus = String(checkRes.data?.status ?? '').toUpperCase();
+            if (exStatus === 'FILLED') {
+              return {
+                ok: true,
+                alreadyClosed: true,
+                resolvedStatus: 'FILLED',
+                message: `交易所确认委托 #${params.exchangeOrderId} 已成交，已自动更新本地委托状态。`,
+              };
+            }
+            if (
+              exStatus === 'CANCELED' ||
+              exStatus === 'EXPIRED' ||
+              exStatus === 'EXPIRED_IN_MATCH' ||
+              exStatus === 'REJECTED'
+            ) {
+              return {
+                ok: true,
+                alreadyClosed: true,
+                resolvedStatus: exStatus === 'REJECTED' ? 'REJECTED' : 'CANCELED',
+                message: `交易所确认委托 #${params.exchangeOrderId} 已结束 (${exStatus})，已自动清理本地陈旧挂单。`,
+              };
+            }
+          } else {
+            const checkCode = Number(checkRes.data?.code ?? 0);
+            if (checkCode === -2013) {
+              return {
+                ok: true,
+                alreadyClosed: true,
+                resolvedStatus: 'CANCELED',
+                message: `该委托 #${params.exchangeOrderId} 在交易所已不存在（已撤单或已归档），已自动清理本地挂单。`,
+              };
+            }
+          }
+        } catch {
+          // Fall through to safe stale cleanup if -2011 explicitly said unknown order
+        }
+        return {
+          ok: true,
+          alreadyClosed: true,
+          resolvedStatus: 'CANCELED',
+          message: `该委托 #${params.exchangeOrderId} 在 Binance 已非挂单状态（已成交或已撤销），已自动清理本地陈旧挂单。`,
+        };
+      }
+
+      return {
+        ok: false,
+        message: extractExchangeError(res.data, res.status, 'Binance 撤单失败'),
+      };
     }
 
     if (params.venueId === 'okx') {
@@ -3735,9 +3824,20 @@ export async function cancelUnifiedOrder(
         useDemo: env.OKX_USE_DEMO !== 'false',
       });
       const res = await sendSignedRequest(req, fetchImpl);
-      return res.ok && String(res.data.code) === '0'
-        ? { ok: true, message: `OKX 委托 #${params.exchangeOrderId} 已撤销。` }
-        : { ok: false, message: extractExchangeError(res.data, res.status, 'OKX 撤单失败') };
+      const firstRow = Array.isArray(res.data?.data) ? (res.data.data[0] as Record<string, unknown> | undefined) : undefined;
+      const sCode = String(firstRow?.sCode ?? '');
+      if (res.ok && String(res.data.code) === '0') {
+        return { ok: true, resolvedStatus: 'CANCELED', message: `OKX 委托 #${params.exchangeOrderId} 已撤销。` };
+      }
+      if (sCode === '51400' || sCode === '51401') {
+        return {
+          ok: true,
+          alreadyClosed: true,
+          resolvedStatus: 'CANCELED',
+          message: `OKX 委托 #${params.exchangeOrderId} 已成交或已撤销，已自动清理本地挂单。`,
+        };
+      }
+      return { ok: false, message: extractExchangeError(res.data, res.status, 'OKX 撤单失败') };
     }
 
     if (params.venueId === 'bybit') {

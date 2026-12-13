@@ -72,6 +72,7 @@ interface StrategyBacktestViewProps {
   onSelectSymbol: (s: SymbolId) => void;
   onSelectTimeframe: (tf: Timeframe) => void;
   onApplyStrategyConfig: (cfg: MaStrategyConfig) => void;
+  onOpenGlobalAgent?: (prompt?: string, autoSend?: boolean) => void;
 }
 
 const TIMEFRAMES: Timeframe[] = ALL_TIMEFRAMES;
@@ -95,6 +96,7 @@ export function StrategyBacktestView({
   onSelectSymbol,
   onSelectTimeframe,
   onApplyStrategyConfig,
+  onOpenGlobalAgent,
 }: StrategyBacktestViewProps) {
   const [localStore, setLocalStore] = useState<StrategyDeploymentStore>(() =>
     createDefaultDeploymentStore()
@@ -482,6 +484,22 @@ export function StrategyBacktestView({
         {/* Symbol, Timeframe & History Depth (hidden in Paper Sandbox since Terminal has its own controls) */}
         {subTab !== 'paper-sandbox' && (
         <div className="flex flex-wrap items-center gap-2">
+          {onOpenGlobalAgent && (
+            <button
+              type="button"
+              data-testid="backtest-ai-diagnose-btn"
+              onClick={() =>
+                onOpenGlobalAgent(
+                  `请针对 ${activeSymbol} ${activeTimeframe} 调用 benchmark_strategies 诊断我当前策略（${draft.strategyMode}）的胜率、盈亏比 PF 与最大回撤，给出针对性的参数优化或策略切换建议。`,
+                  true
+                )
+              }
+              className="h-9 px-3 rounded-xl bg-[var(--qd-accent-soft)] hover:opacity-90 border border-[var(--qd-accent)]/30 text-[12.5px] font-medium text-[var(--qd-accent-text)] inline-flex items-center gap-1.5 cursor-pointer transition-opacity whitespace-nowrap"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>AI 诊断</span>
+            </button>
+          )}
           <select
             value={activeSymbol}
             onChange={(e) => onSelectSymbol(e.target.value as SymbolId)}

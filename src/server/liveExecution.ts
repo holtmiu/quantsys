@@ -497,6 +497,7 @@ export function buildBinanceSignedRequest(params: {
     | '/sapi/v1/asset/transfer'
     | '/sapi/v1/asset/wallet/balance'
     | '/sapi/v1/portfolio/account'
+    | '/sapi/v1/account/apiRestrictions'
     | '/fapi/v1/order'
     | '/fapi/v1/leverage'
     | '/fapi/v1/marginType'
@@ -668,6 +669,8 @@ async function sendSignedRequest(
   data: Record<string, unknown>;
   text: string;
   serverHeader?: string;
+  redirected?: boolean;
+  finalHost?: string;
 }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -680,6 +683,12 @@ async function sendSignedRequest(
     });
     const text = await res.text();
     const serverHeader = res.headers?.get('server') ?? undefined;
+    let finalHost: string | undefined;
+    try {
+      if (res.url) finalHost = new URL(res.url).host;
+    } catch {
+      // ignore malformed URL
+    }
     let data: Record<string, unknown> = {};
     try {
       const parsed = JSON.parse(text);
@@ -689,7 +698,15 @@ async function sendSignedRequest(
     } catch {
       // Non-JSON error body
     }
-    return { status: res.status, ok: res.ok, data, text, serverHeader };
+    return {
+      status: res.status,
+      ok: res.ok,
+      data,
+      text,
+      serverHeader,
+      redirected: Boolean(res.redirected),
+      finalHost,
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -2116,15 +2133,66 @@ export async function fetchLiveAccountSnapshot(
         }
 
         if (papiProbe.acctRes.status === 'fulfilled' && !papiProbe.acctRes.value.ok) {
+          const val = papiProbe.acctRes.value;
           const rawMsg =
-            typeof papiProbe.acctRes.value.data.msg === 'string'
-              ? papiProbe.acctRes.value.data.msg
-              : papiProbe.acctRes.value.text.slice(0, 120);
+            typeof val.data.msg === 'string' ? val.data.msg : val.text.slice(0, 120);
           const rawCode =
-            papiProbe.acctRes.value.data.code !== undefined
-              ? ` code=${String(papiProbe.acctRes.value.data.code)}`
-              : '';
-          papiDiagDetail = `[PAPI 通道: ${papiCfg.hostLabel} · HTTP ${papiProbe.acctRes.value.status}${rawCode}${rawMsg ? ` · ${rawMsg}` : ''}]`;
+            val.data.code !== undefined ? ` code=${String(val.data.code)}` : '';
+          const isMisroutedToSpotHost =
+            val.status === 403 &&
+            val.data.code === undefined &&
+            Boolean(val.serverHeader && val.serverHeader.toLowerCase().includes('awselb'));
+          const isPapiProxyOwn403 =
+            papiCfg.usingStaticProxy &&
+            val.status === 403 &&
+            val.data.code === undefined &&
+            !isMisroutedToSpotHost &&
+            val.text.trim().length < 200;
+
+          let extraAuthDiag = '';
+          if (val.data.code === -2015 || val.status === 401) {
+            const redirectNote =
+              val.redirected && val.finalHost
+                ? ` · 检测到反代触发了 HTTP 重定向直连 ${val.finalHost}（绕过了反代出口 IP）`
+                : papiCfg.usingStaticProxy && /request ip:/i.test(rawMsg)
+                  ? ` · 检测到币安收到的来源 IP 与反代出口不一致（Caddy 默认透传了 X-Forwarded-For，请在 /papi/* 的 reverse_proxy 中添加 header_up -X-Forwarded-For 与 header_up -X-Real-IP）`
+                  : '';
+            let permSummary = '';
+            try {
+              const restrRes = await sendSignedRequest(
+                buildBinanceSignedRequest({
+                  method: 'GET',
+                  path: '/sapi/v1/account/apiRestrictions',
+                  queryParams: {},
+                  apiKey: binanceApiKey,
+                  apiSecret: binanceApiSecret,
+                  useTestnet: false,
+                  baseUrlOverride: binanceCfg.baseUrl,
+                  proxyToken: binanceCfg.proxyToken,
+                }),
+                fetchImpl
+              );
+              if (restrRes.ok && restrRes.data) {
+                const r = restrRes.data;
+                const flags = [
+                  `IP白名单=${r.ipRestrict ? '开' : '关'}`,
+                  `现货杠杆=${r.enableSpotAndMarginTrading ? '开' : '关'}`,
+                  `合约=${r.enableFutures ? '开' : '关'}`,
+                  `统一账户=${r.enablePortfolioMarginTrading ? '开' : '关'}`,
+                ];
+                permSummary = ` · 币安 API 实测权限(${flags.join(' / ')})`;
+              }
+            } catch {
+              // Ignore optional apiRestrictions probe failures
+            }
+            extraAuthDiag = `${redirectNote}${permSummary}`;
+          }
+
+          papiDiagDetail = isMisroutedToSpotHost
+            ? `[PAPI 通道: ${papiCfg.hostLabel} · HTTP 403 (awselb/2.0) · 你的反代把 /papi/* 错转发到了现货域名 api.binance.com，请单独将 /papi/* 转发至 https://papi.binance.com]`
+            : isPapiProxyOwn403
+              ? `[PAPI 通道: ${papiCfg.hostLabel} · HTTP 403${val.serverHeader ? ` (由反代 ${val.serverHeader} 直接拦截，未转发到 papi.binance.com)` : ' (被反代层拦截)'} · 请在反代配置中放行 /papi/* 并转发至 https://papi.binance.com]`
+              : `[PAPI 通道: ${papiCfg.hostLabel} · HTTP ${val.status}${rawCode}${rawMsg ? ` · ${rawMsg}` : ''}${extraAuthDiag}]`;
         } else if (papiProbe.acctRes.status === 'rejected') {
           const reasonMsg =
             papiProbe.acctRes.reason instanceof Error
@@ -2543,7 +2611,9 @@ export async function fetchLiveAccountSnapshot(
           equityAcc += pmEquityFromSapi;
           futuresSyncNote =
             futuresAccountMode === 'PORTFOLIO_MARGIN'
-              ? `已通过币安主站 SAPI 同步统一账户权益 $${futuresWalletBalanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}；${papiDiagDetail ? `${papiDiagDetail}。` : ''}如需实时读取统一账户合约逐笔持仓并直接发合约单，请在 Secrets 配置 BINANCE_PAPI_BASE_URL 指向 papi.binance.com 固定 IP 反代（并在 API 管理勾选统一账户权限）。`
+              ? papiCfg.usingStaticProxy
+                ? `已通过币安主站 SAPI 同步统一账户权益 $${futuresWalletBalanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}；${papiDiagDetail ? `${papiDiagDetail}。` : ''}已读取到 BINANCE_PAPI_BASE_URL，请检查你的反代配置是否放行了 /papi/* 并转发至 https://papi.binance.com（同时透传 Host: papi.binance.com）。`
+                : `已通过币安主站 SAPI 同步统一账户权益 $${futuresWalletBalanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}；${papiDiagDetail ? `${papiDiagDetail}。` : ''}如需实时读取统一账户合约逐笔持仓并直接发合约单，请在 Secrets 配置 BINANCE_PAPI_BASE_URL 指向 papi.binance.com 固定 IP 反代（并在 API 管理勾选统一账户权限）。`
               : `已通过币安主站 SAPI 同步合约钱包余额 $${futuresWalletBalanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}；如需直接发合约单与同步持仓明细，请配置 BINANCE_FUTURES_BASE_URL。`;
         }
       }
@@ -3045,10 +3115,30 @@ export async function executeUnifiedOrder(
         if (!res.ok) {
           const code = res.data.code !== undefined ? Number(res.data.code) : null;
           const rawMsg = String(res.data.msg ?? '').toLowerCase();
-          const hint =
-            code === -2015 || res.status === 401 || res.status === 403
+          const isMisroutedToSpotHost =
+            usedPapi &&
+            res.status === 403 &&
+            code === null &&
+            Boolean(res.serverHeader && res.serverHeader.toLowerCase().includes('awselb'));
+          const isProxyOwn403 =
+            activeFuturesCfg.usingStaticProxy &&
+            res.status === 403 &&
+            code === null &&
+            !isMisroutedToSpotHost &&
+            res.text.trim().length < 200;
+          const targetUpstream = usedPapi ? 'https://papi.binance.com' : 'https://fapi.binance.com';
+          const targetPathPrefix = usedPapi ? '/papi/*' : '/fapi/*';
+          const hint = isMisroutedToSpotHost
+            ? `（已精准定位：你的反代 ${activeFuturesCfg.hostLabel} 把 /papi/* 错转发到了现货服务器 api.binance.com（返回 awselb/2.0 空体 403）！请在 Caddyfile / Nginx 中把 /papi/* 单独转发到 https://papi.binance.com 并设置 header_up Host papi.binance.com）`
+            : isProxyOwn403
+              ? `（已识别到你配置的反代 ${activeFuturesCfg.hostLabel}，但请求在反代层${res.serverHeader ? ` (${res.serverHeader})` : ''} 就被直接拦截返回空体 403，尚未到达币安！请检查你的反代配置（如 Caddyfile / Nginx），新增 ${targetPathPrefix} 路径规则并反向代理到 ${targetUpstream}，同时校验 X-Proxy-Token 与透传 Host）`
+            : code === -2015 || res.status === 401 || res.status === 403
               ? usedPapi
-                ? '（统一账户 PAPI 鉴权受阻：请在币安 API 管理中勾选「允许统一账户 / 允许合约」权限；若开启了 IP 白名单，请在 Secrets 配置 BINANCE_PAPI_BASE_URL 指向 papi.binance.com 的固定 IP 反代）'
+                ? activeFuturesCfg.usingStaticProxy
+                  ? /request ip:/i.test(rawMsg)
+                    ? `（统一账户 PAPI 通道 ${activeFuturesCfg.hostLabel} 鉴权被拒：币安识别到了上游容器 IP 而非你的反代固定 IP！请在 Caddy 的 /papi/* reverse_proxy 中增加 header_up -X-Forwarded-For 与 header_up -X-Real-IP（勿用 301/302 重定向），同时确认币安 API 已勾选「允许统一账户 / 允许合约」）`
+                    : `（统一账户 PAPI 通道 ${activeFuturesCfg.hostLabel} 返回鉴权拒绝：请确认币安 API 管理已勾选「允许统一账户交易 (Enable Portfolio Margin) / 允许合约」，且反代确已将 /papi/* 转发到 https://papi.binance.com）`
+                  : '（统一账户 PAPI 鉴权受阻：请在币安 API 管理中勾选「允许统一账户 / 允许合约」权限；若开启了 IP 白名单，请在 Secrets 配置 BINANCE_PAPI_BASE_URL 指向 papi.binance.com 的固定 IP 反代）'
                 : '（请确认币安 API 已勾选「允许合约 / 统一账户」权限；若开启了 IP 白名单，请在 Secrets 配置 BINANCE_PAPI_BASE_URL（统一账户）或 BINANCE_FUTURES_BASE_URL（普通合约）指向固定 IP 反代）'
               : code === -2019 || rawMsg.includes('margin is insufficient') || rawMsg.includes('insufficient')
                 ? '（合约可用保证金不足：请调小数量/调高杠杆，或在「账户资产」页将现货资金划转至统一账户/合约钱包）'

@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertOctagon, RotateCcw, Save, ShieldCheck } from 'lucide-react';
+import { RISK_CONFIG_PRESETS } from '../quant/risk';
 import type { PositionRecord, RiskAuditEvent, RiskConfig, SymbolId } from '../quant/types';
 
 interface RiskControlViewProps {
@@ -32,6 +33,10 @@ export function RiskControlView({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setDraft({ ...riskConfig });
+  }, [riskConfig]);
+
   const totalNotional = positions.reduce(
     (sum, p) => sum + p.quantity * (prices[p.symbol] ?? p.avgEntryPrice),
     0
@@ -45,18 +50,30 @@ export function RiskControlView({
     return e.severity === 'INFO';
   });
 
+  const handleApplyPreset = (key: keyof typeof RISK_CONFIG_PRESETS, label: string) => {
+    const next: RiskConfig = {
+      ...RISK_CONFIG_PRESETS[key],
+      defaultStopLossPct: draft.defaultStopLossPct,
+      defaultTakeProfitPct: draft.defaultTakeProfitPct,
+    };
+    setDraft(next);
+    setError(null);
+    onSaveRiskConfig(next);
+    setNotice(`已切换为「${label}」并立即生效。`);
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (draft.maxOrderNotionalUsdt < 100) {
-      setError('单笔下单金额上限不能低于 100 USDT。');
+    if (draft.maxOrderNotionalUsdt < 0) {
+      setError('单笔下单金额上限不能为负数（设为 0 表示不限制）。');
       return;
     }
-    if (draft.maxPositionPct <= 0 || draft.maxPositionPct > 100) {
-      setError('单标的仓位上限必须在 1% - 100% 之间。');
+    if (draft.maxPositionPct < 0 || draft.maxPositionPct > 500) {
+      setError('单标的仓位上限必须在 0% - 500% 之间（设为 0 表示不限制）。');
       return;
     }
-    if (draft.maxDailyDrawdownPct <= 0 || draft.maxDailyDrawdownPct > 50) {
-      setError('单日最大回撤熔断阈值必须在 0.5% - 50% 之间。');
+    if (draft.maxDailyDrawdownPct < 0 || draft.maxDailyDrawdownPct > 100) {
+      setError('单日最大回撤熔断阈值必须在 0% - 100% 之间（设为 0 表示关闭）。');
       return;
     }
     setError(null);
@@ -123,7 +140,9 @@ export function RiskControlView({
               {dailyPnlPct.toFixed(2)}%
             </div>
             <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-1">
-              日内熔断线 -{riskConfig.maxDailyDrawdownPct.toFixed(1)}%
+              {riskConfig.maxDailyDrawdownPct > 0
+                ? `日内熔断线 -${riskConfig.maxDailyDrawdownPct.toFixed(1)}%`
+                : '日内熔断：已关闭'}
             </div>
           </div>
 
@@ -132,7 +151,10 @@ export function RiskControlView({
             <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
               {positions.length} / {riskConfig.maxOpenPositions > 0 ? riskConfig.maxOpenPositions : '不限'}
             </div>
-            <div className="text-[11px] text-slate-500 mt-1">单标的上限 {riskConfig.maxPositionPct}%</div>
+            <div className="text-[11px] text-slate-500 mt-1">
+              单标的上限 {riskConfig.maxPositionPct > 0 ? `${riskConfig.maxPositionPct}%` : '不限'} · 总杠杆{' '}
+              {(riskConfig.maxEffectiveLeverage ?? 3) > 0 ? `${riskConfig.maxEffectiveLeverage ?? 3}x` : '不限'}
+            </div>
           </div>
 
           <div className="p-4">
@@ -155,7 +177,7 @@ export function RiskControlView({
               )}
             </div>
             <div className="text-[11px] text-slate-500 mt-1">
-              单笔上限 ${riskConfig.maxOrderNotionalUsdt.toLocaleString('en-US')}
+              单笔上限 {riskConfig.maxOrderNotionalUsdt > 0 ? `$${riskConfig.maxOrderNotionalUsdt.toLocaleString('en-US')}` : '不限制'}
             </div>
           </div>
         </div>
@@ -166,21 +188,87 @@ export function RiskControlView({
             onSubmit={handleSubmit}
             className="border border-[#1E2636] rounded bg-[#0F1522] p-5 space-y-4 h-fit"
           >
-            <h2 className="text-sm font-semibold text-white">事前风控规则参数</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-white">事前风控规则参数</h2>
+              <span className="text-[10px] text-slate-500">0 = 不限制</span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleApplyPreset('STANDARD', '保守稳健 (3x)')}
+                className="px-2 py-1.5 rounded bg-[#0B0F17] border border-[#232E42] hover:border-blue-500/60 text-[11px] text-slate-200 cursor-pointer transition-colors"
+              >
+                稳健 3x
+              </button>
+              <button
+                type="button"
+                onClick={() => handleApplyPreset('LEVERAGED', '进取杠杆 (10x)')}
+                className="px-2 py-1.5 rounded bg-[#0B0F17] border border-[#232E42] hover:border-blue-500/60 text-[11px] text-amber-300 cursor-pointer transition-colors"
+              >
+                进取 10x
+              </button>
+              <button
+                type="button"
+                onClick={() => handleApplyPreset('UNRESTRICTED', '自由不限')}
+                className="px-2 py-1.5 rounded bg-[#0B0F17] border border-[#232E42] hover:border-blue-500/60 text-[11px] text-emerald-300 cursor-pointer transition-colors"
+              >
+                自由不限
+              </button>
+            </div>
 
             <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label htmlFor="risk-max-eff-lev" className="block text-xs text-slate-400">
+                    合约总杠杆 (x · 0=不限)
+                  </label>
+                  <input
+                    id="risk-max-eff-lev"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={0.5}
+                    value={draft.maxEffectiveLeverage ?? 3}
+                    onChange={(e) => {
+                      setDraft((d) => ({ ...d, maxEffectiveLeverage: Math.max(0, Number(e.target.value) || 0) }));
+                      setNotice(null);
+                    }}
+                    className="w-full px-3 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="risk-max-single-sl" className="block text-xs text-slate-400">
+                    单笔止损风险 % (0=不限)
+                  </label>
+                  <input
+                    id="risk-max-single-sl"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={0.5}
+                    value={draft.maxSingleTradeRiskPct ?? 1.5}
+                    onChange={(e) => {
+                      setDraft((d) => ({ ...d, maxSingleTradeRiskPct: Math.max(0, Number(e.target.value) || 0) }));
+                      setNotice(null);
+                    }}
+                    className="w-full px-3 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
               <div className="space-y-1">
                 <label htmlFor="risk-max-notional" className="block text-xs text-slate-400">
-                  单笔下单金额上限 (USDT)
+                  单笔下单金额上限 (USDT · 0=不限)
                 </label>
                 <input
                   id="risk-max-notional"
                   type="number"
-                  min={100}
-                  step={100}
+                  min={0}
+                  step={500}
                   value={draft.maxOrderNotionalUsdt}
                   onChange={(e) => {
-                    setDraft((d) => ({ ...d, maxOrderNotionalUsdt: Number(e.target.value) }));
+                    setDraft((d) => ({ ...d, maxOrderNotionalUsdt: Math.max(0, Number(e.target.value) || 0) }));
                     setNotice(null);
                   }}
                   className="w-full px-3 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-blue-500"
@@ -189,16 +277,16 @@ export function RiskControlView({
 
               <div className="space-y-1">
                 <label htmlFor="risk-max-pos-pct" className="block text-xs text-slate-400">
-                  单标的最高仓位占比 (%)
+                  单标的最高仓位占比 (% · 0=不限)
                 </label>
                 <input
                   id="risk-max-pos-pct"
                   type="number"
-                  min={1}
-                  max={100}
+                  min={0}
+                  max={500}
                   value={draft.maxPositionPct}
                   onChange={(e) => {
-                    setDraft((d) => ({ ...d, maxPositionPct: Number(e.target.value) }));
+                    setDraft((d) => ({ ...d, maxPositionPct: Math.max(0, Number(e.target.value) || 0) }));
                     setNotice(null);
                   }}
                   className="w-full px-3 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-blue-500"
@@ -207,17 +295,17 @@ export function RiskControlView({
 
               <div className="space-y-1">
                 <label htmlFor="risk-max-dd" className="block text-xs text-slate-400">
-                  单日最大回撤熔断阈值 (%)
+                  单日最大回撤熔断阈值 (% · 0=关闭)
                 </label>
                 <input
                   id="risk-max-dd"
                   type="number"
                   step="0.5"
-                  min={0.5}
-                  max={50}
+                  min={0}
+                  max={100}
                   value={draft.maxDailyDrawdownPct}
                   onChange={(e) => {
-                    setDraft((d) => ({ ...d, maxDailyDrawdownPct: Number(e.target.value) }));
+                    setDraft((d) => ({ ...d, maxDailyDrawdownPct: Math.max(0, Number(e.target.value) || 0) }));
                     setNotice(null);
                   }}
                   className="w-full px-3 py-2 rounded bg-[#0B0F17] border border-[#232E42] text-sm font-mono tabular-nums text-white focus:outline-none focus:border-blue-500"

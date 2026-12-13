@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { calculateSMA, calculateEMA, calculateATR } from './indicators.ts';
 import { runMaTrendBacktest, DEFAULT_MA_STRATEGY, detectLatestMaSignal } from './backtest.ts';
 import { evaluateAlphaFactors } from './factors.ts';
-import { validateOrderRisk, DEFAULT_RISK_CONFIG } from './risk.ts';
+import { validateOrderRisk, DEFAULT_RISK_CONFIG, RISK_CONFIG_PRESETS } from './risk.ts';
+import { computeExecutableOrderPlan } from './orderSizing.ts';
 import { generateDeterministicCandles } from './marketGenerator.ts';
 import { buildVenueCatalog, mapToNativeSymbol, normalizeVenueOrder } from './venues.ts';
 import type { Candle, PositionRecord } from './types.ts';
@@ -370,4 +371,77 @@ test('validateOrderRisk approves FUTURES OPEN_SHORT with zero existing position 
   assert.equal(spotSellWithoutPos.code, 'INSUFFICIENT_POSITION_TO_SELL');
 });
 
+test('validateOrderRisk supports configurable leverage/SL caps and 0=unlimited presets without breaking order sizing', () => {
+  // 5x effective leverage ($21,000 notional on $4,242 equity) with 3.2% SL risk:
+  // blocked under STANDARD (3x / 1.5%), approved under LEVERAGED (10x / 5%)
+  const levOrder = {
+    symbol: 'BTC/USDT:PERP',
+    exchange: 'binance' as const,
+    side: 'BUY' as const,
+    type: 'MARKET' as const,
+    quantity: 0.43,
+    price: 48500,
+    stopLossPrice: 48190, // ~$133.3 loss = 3.14% of $4,242
+    source: 'MANUAL' as const,
+    marketType: 'FUTURES' as const,
+    futuresAction: 'OPEN_LONG' as const,
+    leverage: 10,
+    executionMode: 'LIVE' as const,
+  };
 
+  const stdRes = validateOrderRisk({
+    order: levOrder,
+    accountEquityUsdt: 4242,
+    positions: [],
+    dailyPnlPct: 0,
+    riskConfig: RISK_CONFIG_PRESETS.STANDARD,
+    circuitBreakerTripped: false,
+  });
+  assert.equal(stdRes.approved, false);
+
+  const levRes = validateOrderRisk({
+    order: levOrder,
+    accountEquityUsdt: 4242,
+    positions: [],
+    dailyPnlPct: 0,
+    riskConfig: RISK_CONFIG_PRESETS.LEVERAGED,
+    circuitBreakerTripped: false,
+  });
+  assert.equal(levRes.approved, true, `Expected LEVERAGED preset to approve 5x/3.1%SL order, got: ${levRes.reason}`);
+
+  // UNRESTRICTED (all 0s) approves even 15x effective leverage and -25% daily drawdown
+  const freeRes = validateOrderRisk({
+    order: { ...levOrder, quantity: 1.3, leverage: 20 },
+    accountEquityUsdt: 4242,
+    positions: [],
+    dailyPnlPct: -25,
+    riskConfig: RISK_CONFIG_PRESETS.UNRESTRICTED,
+    circuitBreakerTripped: false,
+  });
+  assert.equal(freeRes.approved, true, `Expected UNRESTRICTED preset to approve, got: ${freeRes.reason}`);
+
+  // computeExecutableOrderPlan must treat maxOrderNotionalUsd=0 as unlimited (never zero out quantity)
+  const plan = computeExecutableOrderPlan({
+    wallet: {
+      executionMode: 'LIVE',
+      paperCashUsd: 0,
+      liveSpotAvailableUsd: 0.01,
+      liveFuturesAvailableUsd: 3673.34,
+      liveEarnUsd: 309.75,
+      liveAccountSynced: true,
+    },
+    requestedMarketType: 'FUTURES',
+    currentMarketType: 'FUTURES',
+    supportsFutures: true,
+    side: 'BUY',
+    requestedFuturesAction: 'OPEN_LONG',
+    entryPrice: 48500,
+    leverage: 5,
+    lotSize: 0.001,
+    qtyPrecision: 3,
+    allocationPct: 0.25,
+    maxOrderNotionalUsd: 0,
+    minNotionalUsd: 10,
+  });
+  assert.ok(plan.quantity > 0, `Expected non-zero quantity when maxOrderNotionalUsd=0, got ${plan.quantity}`);
+});

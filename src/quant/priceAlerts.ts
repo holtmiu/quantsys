@@ -272,6 +272,7 @@ export function buildProjectionFromRadarSignal(
     const ts = signal.tradeSetup;
     const direction: 'LONG' | 'SHORT' = ts.direction === 'SELL' ? 'SHORT' : 'LONG';
     const tags: string[] = [];
+    if (ts.entryMode === 'MOMENTUM_BREAKOUT') tags.push('放量突破');
     if (ts.acceptanceState === 'HIGH_ACCEPTANCE') tags.push('以横代跌');
     else if (ts.acceptanceState === 'HIGH_REJECTION') tags.push('高位拒绝');
     if (ts.vpvrContext?.steppingAnchorActive) tags.push('锚点上移');

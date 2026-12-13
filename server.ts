@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -48,6 +49,21 @@ import {
 } from './src/server/marketData.ts';
 import { fetchBinanceDerivativesSentiment } from './src/server/derivativesData.ts';
 import { explainChartWithAi } from './src/server/chartAi.ts';
+import { getAgentProviderCatalog } from './src/server/agentProviders.ts';
+import { runAgentChatStream } from './src/server/agentHarness.ts';
+import {
+  createMcpExpressHandler,
+  updateMcpWorkspaceSnapshot,
+} from './src/server/mcpServer.ts';
+import {
+  executeQuantTool,
+  type QuantToolExecutionDeps,
+} from './src/quant/agentKit/executor.ts';
+import type {
+  AgentProviderId,
+  AmbientWorkspaceContext,
+} from './src/quant/agentKit/types.ts';
+import { getSymbolMeta } from './src/quant/marketGenerator.ts';
 import type {
   AssetClass,
   Candle,
@@ -99,6 +115,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const VALID_TIMEFRAMES = new Set<Timeframe>(['1m', '5m', '15m', '1h', '4h', '1d', '1w', '1M']);
+const radarLiveTradeHistoryCache = new Map<
+  string,
+  { ts: number; fills: Array<{ side: OrderSide; price: number; qty: number; timeSec: number }> }
+>();
 const VALID_ASSET_CLASSES = new Set<AssetClass>(['CRYPTO', 'US_HK_EQUITY', 'CN_ASHARE_FUTURES']);
 const VALID_EXCHANGES = new Set<ExchangeId>([
   'paper',
@@ -891,6 +911,14 @@ async function startServer() {
               h?.avgCostPrice !== null && h?.avgCostPrice !== undefined
                 ? Number(h.avgCostPrice)
                 : null;
+            const numOrUndef = (v: unknown): number | undefined => {
+              const n = Number(v);
+              return v !== null && v !== undefined && Number.isFinite(n) && n > 0 ? n : undefined;
+            };
+            const numOrNull = (v: unknown): number | null => {
+              const n = Number(v);
+              return v !== null && v !== undefined && Number.isFinite(n) && n > 0 ? n : null;
+            };
             return {
               symbol: sym,
               side: h?.side === 'SHORT' ? 'SHORT' : 'LONG',
@@ -900,6 +928,14 @@ async function startServer() {
                 ? Number(h.marketValueUsd)
                 : undefined,
               source: h?.source === 'LIVE' ? 'LIVE' : 'PAPER',
+              accountEquityUsd: numOrUndef(h?.accountEquityUsd),
+              recentTrimCount72h: numOrUndef(h?.recentTrimCount72h),
+              lastTrimTimeSec: numOrNull(h?.lastTrimTimeSec),
+              lastTrimPrice: numOrNull(h?.lastTrimPrice),
+              lastTrimQty: numOrNull(h?.lastTrimQty),
+              recentAddCount72h: numOrUndef(h?.recentAddCount72h),
+              lastAddTimeSec: numOrNull(h?.lastAddTimeSec),
+              openExitOrderQty: numOrUndef(h?.openExitOrderQty),
             } as RadarHoldingInput;
           })
           .filter(
@@ -909,6 +945,60 @@ async function startServer() {
               h.quantity > 0
           )
       : [];
+
+    // Best-effort 90s-cached live trade history enrichment for LIVE Binance holdings
+    // that didn't already carry recent fill history from the active chart tab.
+    const liveHoldingsNeedingHistory = holdings
+      .filter((h) => h.source === 'LIVE' && !h.lastTrimTimeSec && !h.recentTrimCount72h)
+      .slice(0, 6);
+    if (liveHoldingsNeedingHistory.length > 0 && Boolean(process.env.BINANCE_API_KEY)) {
+      const nowMs = Date.now();
+      const nowUnixSec = Math.floor(nowMs / 1000);
+      const win72hSec = 72 * 3600;
+      const toSec = (ts: number) => (ts > 1e11 ? Math.floor(ts / 1000) : Math.floor(ts));
+      await Promise.allSettled(
+        liveHoldingsNeedingHistory.map(async (h) => {
+          const cacheKey = `binance:${h.symbol}`;
+          const cached = radarLiveTradeHistoryCache.get(cacheKey);
+          let fills = cached && nowMs - cached.ts < 90_000 ? cached.fills : null;
+          if (!fills) {
+            const tradeRes = await fetchVenueSymbolTrades({
+              venueId: 'binance',
+              symbol: h.symbol,
+              env: process.env,
+            });
+            if (tradeRes.ok && Array.isArray(tradeRes.fills)) {
+              fills = tradeRes.fills.map((f) => ({
+                side: f.side,
+                price: f.price,
+                qty: f.quantity,
+                timeSec: toSec(f.timestamp),
+              }));
+              radarLiveTradeHistoryCache.set(cacheKey, { ts: nowMs, fills });
+            }
+          }
+          if (!fills || fills.length === 0) return;
+          const exitSide: OrderSide = h.side === 'SHORT' ? 'BUY' : 'SELL';
+          const addSide: OrderSide = h.side === 'SHORT' ? 'SELL' : 'BUY';
+          const recentTrims = fills
+            .filter((f) => f.side === exitSide && nowUnixSec - f.timeSec <= win72hSec)
+            .sort((a, b) => b.timeSec - a.timeSec);
+          const recentAdds = fills
+            .filter((f) => f.side === addSide && nowUnixSec - f.timeSec <= win72hSec)
+            .sort((a, b) => b.timeSec - a.timeSec);
+          if (recentTrims.length > 0) {
+            h.recentTrimCount72h = recentTrims.length;
+            h.lastTrimTimeSec = recentTrims[0].timeSec;
+            h.lastTrimPrice = recentTrims[0].price;
+            h.lastTrimQty = recentTrims[0].qty;
+          }
+          if (recentAdds.length > 0) {
+            h.recentAddCount72h = recentAdds.length;
+            h.lastAddTimeSec = recentAdds[0].timeSec;
+          }
+        })
+      );
+    }
 
     const macroBlackoutActive = Boolean(body.macroBlackoutActive);
     const macroEventLabel =
@@ -1080,11 +1170,144 @@ async function startServer() {
     res.json({ ok: true, scanResult });
   });
 
+  // ── QuantDesk Agent Harness & Standard MCP Server (/mcp) ─────────────────
+  const createLiveAgentToolDeps = (
+    ambientContext?: AmbientWorkspaceContext | null
+  ): QuantToolExecutionDeps => ({
+    ambientContext: ambientContext ?? null,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    fetchCandles: async (symbol, timeframe, limit) => {
+      const targetLimit = limit ?? DEFAULT_KLINE_LIMIT_BY_TIMEFRAME[timeframe] ?? 600;
+      const res = await fetchRealKlines(symbol, timeframe, targetLimit);
+      return res.candles;
+    },
+    fetchDerivatives: async (symbol) => {
+      return fetchBinanceDerivativesSentiment(symbol);
+    },
+    fetchSentiment: async (symbol) => {
+      return fetchUnifiedSentimentFeed({
+        symbol,
+        enabledProviders: ALL_SENTIMENT_PROVIDER_IDS,
+        env: process.env,
+      });
+    },
+    cancelExchangeOrder: async ({ orderId, symbol, exchangeOrderId }) => {
+      const meta = getSymbolMeta(symbol);
+      const matched = ambientContext?.portfolio.openOrders.find(
+        (o) => o.id === orderId || (exchangeOrderId && o.exchangeOrderId === exchangeOrderId)
+      );
+      if (ambientContext?.workspaceMode === 'PAPER' || !exchangeOrderId) {
+        return {
+          ok: true,
+          message: `已确认撤销 ${symbol} 委托单 #${orderId}`,
+        };
+      }
+      const res = await cancelUnifiedOrder({
+        venueId: meta.assetClass === 'CRYPTO' ? 'binance' : 'alpaca',
+        symbol,
+        exchangeOrderId,
+        marketType: matched?.marketType,
+        env: process.env,
+      });
+      return {
+        ok: res.ok,
+        message: res.message,
+      };
+    },
+  });
+
+  app.get('/api/agent/providers', (_req, res) => {
+    const providers = getAgentProviderCatalog();
+    const defaultProvider =
+      providers.find((p) => p.id === 'gemini' && p.configured)?.id ??
+      providers.find((p) => p.configured && !p.isLocal)?.id ??
+      'gemini';
+    res.json({
+      ok: true,
+      defaultProvider,
+      mcpAuthConfigured: Boolean(String(process.env.MCP_AUTH_TOKEN || '').trim()),
+      mcpEndpointPath: '/mcp',
+      providers,
+    });
+  });
+
+  app.post('/api/agent/context-sync', (req, res) => {
+    const body = (req.body ?? {}) as { ambientContext?: AmbientWorkspaceContext };
+    if (body.ambientContext && typeof body.ambientContext === 'object') {
+      updateMcpWorkspaceSnapshot(body.ambientContext);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/agent/chat', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      messages?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      ambientContext?: AmbientWorkspaceContext | null;
+      provider?: AgentProviderId;
+      modelId?: string;
+      ollamaBaseUrl?: string;
+    };
+
+    if (!Array.isArray(body.messages) || body.messages.length === 0) {
+      res.status(400).json({ ok: false, message: '缺少有效对话消息。' });
+      return;
+    }
+
+    if (body.ambientContext) {
+      updateMcpWorkspaceSnapshot(body.ambientContext);
+    }
+
+    await runAgentChatStream({
+      messages: body.messages,
+      ambientContext: body.ambientContext ?? null,
+      provider: body.provider,
+      modelId: body.modelId,
+      ollamaBaseUrl: body.ollamaBaseUrl,
+      deps: createLiveAgentToolDeps(body.ambientContext ?? null),
+      res,
+    });
+  });
+
+  app.post('/api/agent/approve-tool', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      toolName?: string;
+      args?: Record<string, unknown>;
+      ambientContext?: AmbientWorkspaceContext | null;
+      approved?: boolean;
+    };
+
+    if (body.toolName !== 'exchange_cancel_open_order') {
+      res.status(400).json({ ok: false, message: '仅支持 Tier-3 审批工具 exchange_cancel_open_order。' });
+      return;
+    }
+    if (body.approved !== true) {
+      res.json({ ok: true, status: 'REJECTED', message: '用户已拒绝撤单请求，未执行任何操作。' });
+      return;
+    }
+
+    const result = await executeQuantTool('exchange_cancel_open_order', body.args ?? {}, {
+      ...createLiveAgentToolDeps(body.ambientContext ?? null),
+      approvalGranted: true,
+    });
+    res.json({
+      ok: result.ok,
+      summary: result.summary,
+      data: result.data,
+    });
+  });
+
+  app.all('/mcp', createMcpExpressHandler(() => createLiveAgentToolDeps()));
+
+  const httpServer = http.createServer(app);
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1097,7 +1320,7 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT ?? 3000);
-  app.listen(port, '0.0.0.0', () => {
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`QuantDesk server listening on http://0.0.0.0:${port}`);
   });
 }

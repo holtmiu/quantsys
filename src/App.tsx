@@ -7,6 +7,7 @@ import {
   Plug,
   RotateCcw,
   ShieldAlert,
+  Sparkles,
   Wallet,
 } from 'lucide-react';
 import { MarketTerminalView } from './components/MarketTerminalView';
@@ -16,6 +17,10 @@ import { PaperSandboxHeader } from './components/PaperSandboxHeader';
 import { ExchangeGatewayView } from './components/ExchangeGatewayView';
 import { RiskControlView } from './components/RiskControlView';
 import { ArchitectureView } from './components/ArchitectureView';
+import {
+  GlobalAgentCopilotDrawer,
+  type AgentSeedPromptRequest,
+} from './components/GlobalAgentCopilotDrawer';
 import { motion } from 'motion/react';
 import { ThemeSwitcher } from './components/ui/theme-switcher';
 import {
@@ -58,11 +63,20 @@ import {
   type PersistedTradingState,
 } from './state/tradingStore';
 import {
+  bindPresetToSlot,
   loadStrategyDeploymentStore,
   resolveDeployedStrategyForScan,
   saveStrategyDeploymentStore,
+  upsertPresetAndBindSlot,
   type StrategyDeploymentStore,
 } from './quant/strategies/deploymentStore';
+import { getActiveStrategyBenchmark } from './quant/strategies/benchmark';
+import { getDefaultConfigForMode, getStrategyPlugin } from './quant/strategies/registry';
+import type {
+  AgentUiDirective,
+  AmbientTicketDraft,
+  AmbientWorkspaceContext,
+} from './quant/agentKit/types';
 import { buildPaperSandboxResetPatch } from './quant/workspaceIsolation';
 import type {
   AnchoredSentimentEvent,
@@ -88,6 +102,7 @@ import type {
   SentimentEvent,
   SentimentProviderId,
   SentimentProviderInfo,
+  StrategyMode,
   StrategyStudyAlert,
   SymbolId,
   UnifiedSentimentFeedPayload,
@@ -2093,10 +2108,11 @@ export default function App() {
         });
         return;
       }
-      const targetNotional = Math.min(
-        totalEquityUsdt * 0.06,
-        state.riskConfig.maxOrderNotionalUsdt * 0.6
-      );
+      const notionalCap =
+        state.riskConfig.maxOrderNotionalUsdt > 0
+          ? state.riskConfig.maxOrderNotionalUsdt * 0.6
+          : Number.POSITIVE_INFINITY;
+      const targetNotional = Math.min(totalEquityUsdt * 0.06, notionalCap);
       const rawQty = price > 0 ? targetNotional / price : meta.lotSize;
       const qty =
         meta.lotSize >= 1
@@ -2222,6 +2238,231 @@ export default function App() {
     });
   }, []);
 
+  // ── Global AI Agent Copilot State & Tier-2 UI Collaboration ──────────────
+  const [agentDrawerOpen, setAgentDrawerOpen] = useState(false);
+  const [agentSeedRequest, setAgentSeedRequest] = useState<AgentSeedPromptRequest | null>(null);
+  const [agentDirectiveEnvelope, setAgentDirectiveEnvelope] = useState<{
+    id: string;
+    directive: AgentUiDirective;
+  } | null>(null);
+  const [terminalAmbientPatch, setTerminalAmbientPatch] = useState<{
+    selectedRegion?: AmbientWorkspaceContext['selectedRegion'];
+    ticketDraft?: AmbientTicketDraft | null;
+    activeRadarSignal?: AmbientWorkspaceContext['activeRadarSignal'];
+  }>({});
+
+  const openGlobalAgent = useCallback((prompt?: string, autoSend = true) => {
+    setAgentDrawerOpen(true);
+    if (prompt && prompt.trim()) {
+      setAgentSeedRequest({
+        id: `seed-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        prompt: prompt.trim(),
+        autoSend,
+      });
+    }
+  }, []);
+
+  // Global Cmd/Ctrl + J shortcut to toggle QuantDesk Agent Copilot Drawer
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'j') {
+        ev.preventDefault();
+        setAgentDrawerOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleQuickSwitchStrategyMode = useCallback(
+    (mode: StrategyMode, optionalFast?: number, optionalSlow?: number) => {
+      const nextCfg = {
+        ...getDefaultConfigForMode(mode),
+        ...(optionalFast ? { fastPeriod: optionalFast } : {}),
+        ...(optionalSlow ? { slowPeriod: optionalSlow } : {}),
+      };
+      setState((prev) => ({
+        ...prev,
+        strategyConfig: nextCfg,
+      }));
+    },
+    []
+  );
+
+  const handleApplyAgentUiDirective = useCallback(
+    (directive: AgentUiDirective) => {
+      if (directive.type === 'SWITCH_ACTIVE_STRATEGY') {
+        const { strategyMode, timeframe, fastPeriod, slowPeriod } = directive.payload;
+        const targetTf = timeframe ?? state.activeTimeframe;
+        const slot =
+          targetTf === '4h' || targetTf === '1d' || targetTf === '1w'
+            ? 'LONG_TERM'
+            : 'SHORT_TERM';
+        setDeploymentStore((prev) => {
+          const plugin = getStrategyPlugin(strategyMode);
+          const existing = prev.presets.find((p) => p.config.strategyMode === strategyMode);
+          if (existing) {
+            return bindPresetToSlot(prev, slot, existing.id);
+          }
+          const created = upsertPresetAndBindSlot(prev, {
+            name: `${plugin.shortName} · ${targetTf}`,
+            strategyMode,
+            config: getDefaultConfigForMode(strategyMode),
+            bindSlot: slot,
+          });
+          return created.store;
+        });
+        handleQuickSwitchStrategyMode(strategyMode, fastPeriod, slowPeriod);
+        return;
+      }
+
+      if (activeTab !== 'terminal' && !(activeTab === 'strategy' && strategySubTab === 'paper-sandbox')) {
+        setActiveTab('terminal');
+      }
+      setAgentDirectiveEnvelope({
+        id: `dir-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        directive,
+      });
+    },
+    [activeTab, strategySubTab, state.activeTimeframe, handleQuickSwitchStrategyMode]
+  );
+
+  const ambientWorkspaceContext = useMemo<AmbientWorkspaceContext>(() => {
+    const isPaperSandbox = activeTab === 'strategy' && strategySubTab === 'paper-sandbox';
+    const wsMode: 'LIVE' | 'PAPER' = isPaperSandbox ? 'PAPER' : 'LIVE';
+    const activeTicker = tickers[state.activeSymbol];
+    const currentPrice =
+      activeTicker?.price ?? candles[candles.length - 1]?.close ?? 0;
+    const change24hPct = activeTicker?.change24hPct ?? 0;
+
+    const resolvedScan = resolveDeployedStrategyForScan(
+      deploymentStore,
+      state.activeSymbol,
+      state.activeTimeframe
+    );
+    const activeStrategyCfg = resolvedScan?.preset?.config ?? state.strategyConfig;
+    const activeMode: StrategyMode = activeStrategyCfg.strategyMode ?? 'MA_ICT_CONFLUENCE';
+    const activePlugin = getStrategyPlugin(activeMode);
+    const liveBench =
+      candles.length >= 40
+        ? getActiveStrategyBenchmark(
+            state.activeSymbol,
+            state.activeTimeframe,
+            candles,
+            activeMode,
+            activeStrategyCfg
+          )
+        : null;
+
+    const liveEq =
+      wsMode === 'LIVE' && liveAccountSnapshot?.ok
+        ? liveAccountSnapshot.totalEquityUsd ?? 0
+        : totalEquityUsdt;
+    const liveSpotCash =
+      wsMode === 'LIVE' && liveAccountSnapshot?.ok
+        ? liveAccountSnapshot.balances
+            .filter((b) => b.category === 'CASH' || b.asset === 'USDT' || b.asset === 'USD')
+            .reduce((s, b) => s + (b.usdValue ?? b.free), 0)
+        : state.cashUsdt;
+    const liveFutCash =
+      wsMode === 'LIVE' && liveAccountSnapshot?.ok
+        ? liveAccountSnapshot.futuresAvailableUsd ?? 0
+        : state.futuresCashUsdt;
+
+    const positionsSummary =
+      wsMode === 'LIVE' && liveAccountSnapshot?.ok
+        ? (liveAccountSnapshot.positions ?? []).slice(0, 6).map((p) => ({
+            symbol: p.symbol,
+            side: (p.side === 'SHORT' ? 'SHORT' : 'LONG') as 'LONG' | 'SHORT',
+            quantity: p.quantity,
+            avgEntryPrice: p.avgEntryPrice,
+            unrealizedPnlUsd: p.unrealizedPnl,
+            unrealizedPnlPct: p.unrealizedPnlPct,
+          }))
+        : state.positions.slice(0, 6).map((p) => {
+            const mark = tickers[p.symbol]?.price ?? p.avgEntryPrice;
+            const sign = p.side === 'SHORT' ? -1 : 1;
+            const pnlUsd = Number(((mark - p.avgEntryPrice) * p.quantity * sign).toFixed(2));
+            const pnlPct =
+              p.avgEntryPrice > 0
+                ? Number((((mark - p.avgEntryPrice) / p.avgEntryPrice) * 100 * sign).toFixed(2))
+                : 0;
+            return {
+              symbol: p.symbol,
+              side: p.side,
+              quantity: p.quantity,
+              avgEntryPrice: p.avgEntryPrice,
+              unrealizedPnlUsd: pnlUsd,
+              unrealizedPnlPct: pnlPct,
+            };
+          });
+
+    const openOrdersSummary = state.orders
+      .filter((o) => {
+        if (o.status !== 'OPEN') return false;
+        const isLiveOrd =
+          o.executionChannel === 'LIVE_API' || o.executionChannel === 'TESTNET_API' || o.executionMode === 'LIVE';
+        return wsMode === 'LIVE' ? isLiveOrd : !isLiveOrd;
+      })
+      .slice(0, 8)
+      .map((o) => ({
+        id: o.id,
+        exchangeOrderId: o.exchangeOrderId,
+        symbol: o.symbol,
+        side: o.side,
+        price: o.price,
+        quantity: o.quantity,
+        marketType: o.marketType,
+        executionChannel: o.executionChannel,
+      }));
+
+    return {
+      workspaceMode: wsMode,
+      executionMode: wsMode,
+      activeSymbol: state.activeSymbol,
+      activeTimeframe: state.activeTimeframe,
+      currentPrice,
+      change24hPct,
+      activeStrategy: {
+        mode: activeMode,
+        name: activePlugin.shortName,
+        presetName: resolvedScan?.preset?.name,
+        fastPeriod: activeStrategyCfg.fastPeriod,
+        slowPeriod: activeStrategyCfg.slowPeriod,
+        maType: activeStrategyCfg.maType,
+        winRatePct: liveBench?.winRatePct,
+        profitFactor: liveBench?.profitFactor,
+        totalTrades: liveBench?.totalTrades,
+      },
+      selectedRegion: terminalAmbientPatch.selectedRegion ?? null,
+      ticketDraft: terminalAmbientPatch.ticketDraft ?? null,
+      activeRadarSignal: terminalAmbientPatch.activeRadarSignal ?? null,
+      portfolio: {
+        totalEquityUsd: liveEq,
+        availableCashUsd: liveSpotCash,
+        futuresCashUsd: liveFutCash,
+        positions: positionsSummary,
+        openOrders: openOrdersSummary,
+      },
+    };
+  }, [
+    activeTab,
+    strategySubTab,
+    tickers,
+    state.activeSymbol,
+    state.activeTimeframe,
+    state.strategyConfig,
+    state.cashUsdt,
+    state.futuresCashUsdt,
+    state.positions,
+    state.orders,
+    candles,
+    deploymentStore,
+    liveAccountSnapshot,
+    totalEquityUsdt,
+    terminalAmbientPatch,
+  ]);
+
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? '实时盯盘';
 
   return (
@@ -2270,7 +2511,27 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <motion.button
+              type="button"
+              data-testid="global-agent-trigger"
+              whileHover={{ y: -0.5 }}
+              whileTap={{ scale: 0.96 }}
+              transition={SPRING_TACTILE}
+              onClick={() => setAgentDrawerOpen((v) => !v)}
+              title="打开 QuantDesk AI Agent 副驾 (Cmd/Ctrl + J)"
+              className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                agentDrawerOpen
+                  ? 'border-[var(--qd-accent)] bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)]'
+                  : 'qd-card-surface text-[var(--qd-text)] hover:border-[var(--qd-accent)]/50'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[var(--qd-accent-text)]" />
+              <span>Agent</span>
+              <span className="hidden lg:inline text-[10px] font-mono text-[var(--qd-text-muted)]">
+                ⌘J
+              </span>
+            </motion.button>
             <ThemeSwitcher />
             {state.circuitBreakerTripped ? (
               <motion.button
@@ -2438,6 +2699,11 @@ export default function App() {
             onOpenPaperSandbox={openPaperSandbox}
             deploymentStore={deploymentStore}
             onChangeDeploymentStore={setDeploymentStore}
+            onOpenGlobalAgent={openGlobalAgent}
+            onQuickSwitchStrategyMode={handleQuickSwitchStrategyMode}
+            agentDirectiveEnvelope={agentDirectiveEnvelope}
+            onConsumeAgentDirective={() => setAgentDirectiveEnvelope(null)}
+            onSyncAgentTerminalPatch={setTerminalAmbientPatch}
             onOpenBacktestWithPreset={(presetId?: string) => {
               setFocusBacktestPresetId(presetId ?? null);
               setStrategySubTab('ma-backtest');
@@ -2507,6 +2773,7 @@ export default function App() {
             onApplyStrategyConfig={(cfg: MaStrategyConfig) =>
               setState((prev) => ({ ...prev, strategyConfig: cfg }))
             }
+            onOpenGlobalAgent={openGlobalAgent}
             paperSandboxNode={
               <div className="flex-1 flex flex-col min-h-0">
                 <PaperSandboxHeader
@@ -2603,6 +2870,11 @@ export default function App() {
                   }}
                   deploymentStore={deploymentStore}
                   onChangeDeploymentStore={setDeploymentStore}
+                  onOpenGlobalAgent={openGlobalAgent}
+                  onQuickSwitchStrategyMode={handleQuickSwitchStrategyMode}
+                  agentDirectiveEnvelope={agentDirectiveEnvelope}
+                  onConsumeAgentDirective={() => setAgentDirectiveEnvelope(null)}
+                  onSyncAgentTerminalPatch={setTerminalAmbientPatch}
                   onOpenBacktestWithPreset={(presetId?: string) => {
                     setFocusBacktestPresetId(presetId ?? null);
                     setStrategySubTab('ma-backtest');
@@ -2652,6 +2924,21 @@ export default function App() {
         {activeTab === 'architecture' && <ArchitectureView />}
         </WorkbenchViewTransition>
       </main>
+
+      <GlobalAgentCopilotDrawer
+        open={agentDrawerOpen}
+        onClose={() => setAgentDrawerOpen(false)}
+        ambientContext={ambientWorkspaceContext}
+        seedRequest={agentSeedRequest}
+        onConsumeSeedRequest={() => setAgentSeedRequest(null)}
+        onApplyUiDirective={handleApplyAgentUiDirective}
+        onCancelOrderApproved={({ orderId }) => {
+          const target = state.orders.find((o) => o.id === orderId || o.exchangeOrderId === orderId);
+          if (target) {
+            void handleCancelOrder(target);
+          }
+        }}
+      />
     </div>
   );
 }

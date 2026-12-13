@@ -347,6 +347,70 @@ test('truncated 5m Saturday window does not false-negative fridayDropPct and upg
   assert.ok((withHtf.fridayDropPct ?? 0) <= -4.5);
 });
 
+test('SA priced-in filter matches signed price direction vs polarity and ignores stale (>24 bars) events', () => {
+  // 1) Bearish SA headline followed by a +2.2x ATR RALLY (利空不跌反涨): must show +2.2xATR above event price, NEVER "低于 / 地板追空"!
+  const bearishRally = evaluateDerivativesAndNewsOverlay({
+    timeframe: '1h',
+    currentPrice: 1486,
+    atr: 10,
+    latestBarIndex: 105,
+    latestAnchoredEvent: makeEvent({
+      anchoredCandleIndex: 100,
+      eventBarPrice: 1464,
+      baselinePolarity: 'BEARISH',
+    }),
+    derivatives: makeDeriv(),
+  });
+  assert.equal(bearishRally.pricedInStatus, 'PRICED_IN_LOCK');
+  assert.equal(bearishRally.vetoChaseLong, true);
+  assert.ok(
+    bearishRally.pricedInNote?.includes('利空不跌反涨') &&
+      bearishRally.pricedInNote?.includes('+2.2×ATR') &&
+      !bearishRally.pricedInNote?.includes('低于') &&
+      !bearishRally.pricedInNote?.includes('地板追空'),
+    `Unexpected bearishRally pricedInNote: ${bearishRally.pricedInNote}`
+  );
+
+  // 2) Bullish SA headline followed by a -2.2x ATR DROP (利好见光死): must show -2.2xATR below event price
+  const bullishSelloff = evaluateDerivativesAndNewsOverlay({
+    timeframe: '1h',
+    currentPrice: 1442,
+    atr: 10,
+    latestBarIndex: 105,
+    latestAnchoredEvent: makeEvent({
+      anchoredCandleIndex: 100,
+      eventBarPrice: 1464,
+      baselinePolarity: 'BULLISH',
+    }),
+    derivatives: makeDeriv(),
+  });
+  assert.equal(bullishSelloff.pricedInStatus, 'PRICED_IN_LOCK');
+  assert.equal(bullishSelloff.vetoShort, true);
+  assert.ok(
+    bullishSelloff.pricedInNote?.includes('利好见光死') &&
+      bullishSelloff.pricedInNote?.includes('-2.2×ATR'),
+    `Unexpected bullishSelloff pricedInNote: ${bullishSelloff.pricedInNote}`
+  );
+
+  // 3) Stale SA event from 36 bars ago must NOT slap PRICED_IN_LOCK onto a brand-new intraday trend
+  const staleEvent = evaluateDerivativesAndNewsOverlay({
+    timeframe: '1h',
+    currentPrice: 1486,
+    atr: 10,
+    latestBarIndex: 136,
+    latestAnchoredEvent: makeEvent({
+      anchoredCandleIndex: 100,
+      eventBarPrice: 1510,
+      baselinePolarity: 'BEARISH',
+    }),
+    derivatives: makeDeriv(),
+  });
+  assert.equal(staleEvent.pricedInStatus, 'EVENT_ACTIVE');
+  assert.equal(staleEvent.vetoShort, false);
+  assert.ok(staleEvent.pricedInNote?.includes('不拦截新趋势'));
+});
+
+
 
 
 

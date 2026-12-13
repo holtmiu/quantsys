@@ -2,6 +2,7 @@ import { evaluateDerivativesAndNewsOverlay } from './derivativesOverlay.ts';
 import { analyzeIctPriceAction } from './ict.ts';
 import {
   calculateATR,
+  calculateBollingerBands,
   calculateEMA,
   calculateRSI,
   calculateSMA,
@@ -16,6 +17,10 @@ import type {
   GlobalOverlayConfig,
   IctAnalysisResult,
   MaStrategyConfig,
+  RadarAggressiveEntryTier,
+  RadarBreakoutContext,
+  RadarChecklistItem,
+  RadarEntryMode,
   RadarHoldingInput,
   RadarMtfConstraint,
   RadarRotationCandidate,
@@ -24,9 +29,11 @@ import type {
   RadarSignalItem,
   RadarThresholds,
   RadarVpvrContext,
+  StrategyMode,
   SymbolId,
   Timeframe,
 } from './types.ts';
+import { getActiveStrategyBenchmark } from './strategies/benchmark.ts';
 import { computeVisibleVolumeProfile, type VisibleVolumeProfile } from './volumeProfile.ts';
 
 /**
@@ -224,6 +231,172 @@ interface SupportCandidate {
   price: number;
   basis: string;
   weight: number;
+}
+
+export interface DetectedMomentumBreakout {
+  breakoutContext: RadarBreakoutContext;
+  stopLossPrice: number;
+  stopBasis: string;
+  riskDist: number;
+}
+
+/**
+ * Detects a genuine post-squeeze volume breakout (MOMENTUM_BREAKOUT) that exempts
+ * the >=65% ICT premium chase lock ONLY on the first 1–2 ignition bars:
+ * 1. Pre-breakout 12-bar Bollinger Band width squeeze (tight launchpad, not a 3-day climax)
+ * 2. Volume ignition >= 1.6x prior 20-bar average breaking the 12-bar box high / VAH neckline
+ * 3. Current price still within <= 0.8 * ATR of the broken neckline (anti-tailgate guard)
+ * 4. Tight stop below ignition candle low AND >= 1.3R clean headroom to next unbroken overhead obstacle
+ */
+export function detectMomentumBreakoutLong(params: {
+  candles: Candle[];
+  currentPrice: number;
+  atr: number;
+  precision: number;
+  isIntradayFast: boolean;
+  vpvr?: VisibleVolumeProfile | null;
+  nearestOverheadPrice?: number | null;
+}): DetectedMomentumBreakout | null {
+  const {
+    candles,
+    currentPrice,
+    atr,
+    precision,
+    isIntradayFast,
+    vpvr = null,
+    nearestOverheadPrice = null,
+  } = params;
+
+  if (candles.length < 36 || !Number.isFinite(currentPrice) || currentPrice <= 0) {
+    return null;
+  }
+  const safeAtr = Number.isFinite(atr) && atr > 0 ? atr : currentPrice * (isIntradayFast ? 0.005 : 0.012);
+  const closes = candles.map((c) => c.close);
+  const bb = calculateBollingerBands(closes, 20, 2);
+  const bbwSeries: (number | null)[] = closes.map((_, idx) => {
+    const u = bb.upper[idx];
+    const l = bb.lower[idx];
+    const m = bb.middle[idx];
+    if (u === null || l === null || m === null || m <= 0) return null;
+    return (u - l) / m;
+  });
+
+  const lastIdx = candles.length - 1;
+  // Strictly evaluate only the first 2 bars of ignition (offset 0 = current bar, offset 1 = previous bar)
+  const offsets: Array<0 | 1> = [0, 1];
+
+  for (const offset of offsets) {
+    const bIdx = lastIdx - offset;
+    if (bIdx < 24) continue;
+
+    const bar = candles[bIdx];
+    const barRange = Math.max(bar.high - bar.low, 1e-8);
+    const body = bar.close - bar.open;
+    // Must be a clean bullish ignition candle (not a doji / upper-wick rejection)
+    if (body <= 0 || body / barRange < 0.42) continue;
+
+    // 1. Pre-breakout 12-bar consolidation box & Bollinger Squeeze check
+    const preStart = bIdx - 12;
+    const preBars = candles.slice(preStart, bIdx);
+    const boxHigh = Math.max(...preBars.map((c) => c.high));
+    const preBbws = bbwSeries
+      .slice(preStart, bIdx)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const histStart = Math.max(0, bIdx - 52);
+    const histBbws = bbwSeries
+      .slice(histStart, bIdx)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+
+    if (preBbws.length < 6 || histBbws.length < 14) continue;
+
+    const minPreBbw = Math.min(...preBbws);
+    const avgPreBbw = preBbws.reduce((s, v) => s + v, 0) / preBbws.length;
+    const sortedHist = [...histBbws].sort((a, b) => a - b);
+    const medianHist = sortedHist[Math.floor(sortedHist.length * 0.5)] || avgPreBbw;
+    const squeezeRatio = medianHist > 0 ? Number((minPreBbw / medianHist).toFixed(2)) : 1;
+    const absTightThreshold = isIntradayFast ? 0.018 : 0.042;
+    const isSqueezed =
+      squeezeRatio <= 0.88 ||
+      (medianHist > 0 && avgPreBbw / medianHist <= 0.92) ||
+      minPreBbw <= absTightThreshold;
+    if (!isSqueezed) continue;
+
+    // Determine neckline: 12-bar box high, enriched when VAH sits right at the squeeze box top
+    const vahAligned = Boolean(
+      vpvr &&
+        Number.isFinite(vpvr.vahPrice) &&
+        vpvr.vahPrice >= boxHigh * 0.992 &&
+        vpvr.vahPrice <= boxHigh * 1.002
+    );
+    const necklinePrice = roundPrice(
+      vahAligned ? Math.max(boxHigh, vpvr!.vahPrice) : boxHigh,
+      precision
+    );
+    const necklineBasis = vahAligned ? 'VAH + 12根蓄力箱体上沿' : '12根布林收口箱体上沿';
+
+    // Ignition candle must close strictly above neckline, and live price must still hold above it
+    if (bar.close <= necklinePrice * 1.0004 || currentPrice <= necklinePrice * 1.0002) {
+      continue;
+    }
+
+    // 2. Volume ignition >= 1.6x prior 20-bar mean volume
+    const volWindow = candles.slice(Math.max(0, bIdx - 20), bIdx);
+    const preAvgVol =
+      volWindow.reduce((sum, c) => sum + c.volume, 0) / Math.max(1, volWindow.length);
+    if (preAvgVol <= 0) continue;
+    const breakoutVolumeRatio = Number((bar.volume / preAvgVol).toFixed(2));
+    if (breakoutVolumeRatio < 1.6) continue;
+
+    // 3. Anti-tailgate guard: current price must remain <= 0.8 * ATR above broken neckline.
+    // Note: a 12-bar tight Bollinger Squeeze also compresses Wilder ATR14; blend with the
+    // ignition bar's own expansion range (0.78x) so the very first breakout candle isn't
+    // rejected solely due to compressed pre-squeeze ATR, while extended moves (>0.8 ATR) still block.
+    const refAtr = Math.max(safeAtr, barRange * 0.78);
+    const distanceFromNecklineAtr = Number(
+      ((currentPrice - necklinePrice) / Math.max(refAtr, 1e-8)).toFixed(2)
+    );
+    if (distanceFromNecklineAtr < 0 || distanceFromNecklineAtr > 0.8) {
+      continue;
+    }
+
+    // 4. Tight stop just below the breakout ignition bar's low + >= 1.3R overhead headroom
+    const stopBuffer = isIntradayFast ? 0.999 : 0.9985;
+    const stopLossPrice = roundPrice(bar.low * stopBuffer, precision);
+    const riskDist = currentPrice - stopLossPrice;
+    if (riskDist <= currentPrice * 0.0018 || riskDist > refAtr * 2.6) {
+      continue;
+    }
+
+    let headroomR = 2.5;
+    if (
+      nearestOverheadPrice !== null &&
+      nearestOverheadPrice !== undefined &&
+      Number.isFinite(nearestOverheadPrice) &&
+      nearestOverheadPrice > currentPrice * 1.0004
+    ) {
+      headroomR = Number(((nearestOverheadPrice - currentPrice) / riskDist).toFixed(2));
+      if (headroomR < 1.3) {
+        continue;
+      }
+    }
+
+    return {
+      breakoutContext: {
+        necklinePrice,
+        necklineBasis,
+        squeezeRatio,
+        breakoutVolumeRatio,
+        distanceFromNecklineAtr,
+        breakoutBarIndexOffset: offset,
+        headroomR,
+      },
+      stopLossPrice,
+      stopBasis: '起爆阳线底部窄止损',
+      riskDist,
+    };
+  }
+
+  return null;
 }
 
 export function buildAddPositionPlan(params: {
@@ -575,6 +748,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     strategyConfig.maType === 'SMA'
       ? calculateSMA(closes, strategyConfig.slowPeriod)
       : calculateEMA(closes, strategyConfig.slowPeriod);
+  const ema9Arr = calculateEMA(closes, 9);
   const ema50Arr = calculateEMA(closes, 50);
   const ema200Arr = calculateEMA(closes, 200);
   const rsiArr = calculateRSI(closes, 14);
@@ -585,6 +759,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
   const slowNow = slowArr[lastIdx];
   const fastPrev = fastArr[lastIdx - 1];
   const slowPrev = slowArr[lastIdx - 1];
+  const ema9Now = ema9Arr[lastIdx];
   const ema50Now = ema50Arr[lastIdx];
   const ema200Now = ema200Arr[lastIdx];
   const rsiNow = rsiArr[lastIdx];
@@ -850,7 +1025,78 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       : null;
 
   // 1) Holding Drawdown / Sharp-Adverse-Move Trim Signal (REDUCE_RISK) — supports BOTH LONG & SHORT holdings
+  //    Gated by portfolio weight, historical trim cooldown, open exit orders, and dynamic target position sizing.
   if (isHeld && holding) {
+    const holdingMarketValueUsd = Number(
+      (
+        holding.marketValueUsd && holding.marketValueUsd > 0
+          ? holding.marketValueUsd
+          : holding.quantity * currentPrice
+      ).toFixed(2)
+    );
+    const accountEquityUsd =
+      holding.accountEquityUsd && Number.isFinite(holding.accountEquityUsd) && holding.accountEquityUsd > 0
+        ? holding.accountEquityUsd
+        : null;
+    const positionWeightPct =
+      accountEquityUsd !== null
+        ? Number(((holdingMarketValueUsd / accountEquityUsd) * 100).toFixed(1))
+        : null;
+    const unrealizedPnlUsd =
+      avgCost !== null
+        ? Number(
+            (
+              (holdingSide === 'SHORT' ? avgCost - currentPrice : currentPrice - avgCost) *
+              holding.quantity
+            ).toFixed(2)
+          )
+        : null;
+    const equityImpactPct =
+      accountEquityUsd !== null && unrealizedPnlUsd !== null
+        ? Number(((unrealizedPnlUsd / accountEquityUsd) * 100).toFixed(2))
+        : null;
+
+    const openExitOrderQty = Math.max(0, Number(holding.openExitOrderQty ?? 0));
+    const openExitCoverageRatio = holding.quantity > 0 ? openExitOrderQty / holding.quantity : 0;
+    const alreadyCoveredByOpenExit = openExitCoverageRatio >= 0.4;
+
+    const lastTrimTimeSec =
+      holding.lastTrimTimeSec && Number.isFinite(holding.lastTrimTimeSec) && holding.lastTrimTimeSec > 0
+        ? holding.lastTrimTimeSec
+        : null;
+    const lastTrimPrice =
+      holding.lastTrimPrice && Number.isFinite(holding.lastTrimPrice) && holding.lastTrimPrice > 0
+        ? holding.lastTrimPrice
+        : null;
+    const lastTrimQty =
+      holding.lastTrimQty && Number.isFinite(holding.lastTrimQty) && holding.lastTrimQty > 0
+        ? holding.lastTrimQty
+        : null;
+    const recentTrimCount72h = Math.max(0, Math.floor(Number(holding.recentTrimCount72h ?? 0)));
+    const recentAddCount72h = Math.max(0, Math.floor(Number(holding.recentAddCount72h ?? 0)));
+
+    const trimCooldownHours =
+      timeframe === '1d' || timeframe === '1w' ? 72 : timeframe === '4h' ? 36 : 12;
+    const hoursSinceLastTrim =
+      lastTrimTimeSec !== null && nowSec >= lastTrimTimeSec
+        ? (nowSec - lastTrimTimeSec) / 3600
+        : null;
+    const withinTrimCooldown =
+      hoursSinceLastTrim !== null && hoursSinceLastTrim <= trimCooldownHours;
+
+    const adverseMoveSinceLastTrimPct =
+      lastTrimPrice !== null && lastTrimPrice > 0
+        ? Number(
+            (
+              ((holdingSide === 'SHORT'
+                ? currentPrice - lastTrimPrice
+                : lastTrimPrice - currentPrice) /
+                lastTrimPrice) *
+              100
+            ).toFixed(2)
+          )
+        : null;
+
     const costDrawdownBreached =
       unrealizedPnlPct !== null && unrealizedPnlPct <= -thresholds.costDrawdownAlertPct;
     const adverse24hPct = holdingSide === 'SHORT' ? -change24hPct : change24hPct;
@@ -864,16 +1110,67 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         ? maBullish && (ict.bias === 'BULLISH' || aboveSlowMa)
         : maBearish && (ict.bias === 'BEARISH' || belowSlowMa));
 
-    if (costDrawdownBreached || sharpAdverseBreached || structureAgainstHolding) {
+    const isLightPosition =
+      positionWeightPct !== null &&
+      positionWeightPct <= 8.0 &&
+      (equityImpactPct === null || Math.abs(equityImpactPct) < 0.9);
+
+    // Gate 1: Fresh breakdown required if user ALREADY trimmed within the cooldown window
+    const freshBreakdownAfterTrim =
+      (adverseMoveSinceLastTrimPct !== null && adverseMoveSinceLastTrimPct >= 3.5) ||
+      adverse24hPct <= -thresholds.dropAlertPct * 1.4;
+    const blockedByTrimCooldown = withinTrimCooldown && !freshBreakdownAfterTrim;
+
+    // Gate 2: Light residual positions (<8% weight & <0.9% equity loss) require stronger confirmation
+    const lightPositionGatePass =
+      !isLightPosition ||
+      sharpAdverseBreached ||
+      (withinTrimCooldown && freshBreakdownAfterTrim) ||
+      (unrealizedPnlPct !== null &&
+        unrealizedPnlPct <= -(thresholds.costDrawdownAlertPct + 2.5) &&
+        (holdingSide === 'SHORT'
+          ? maBullish || ict.bias === 'BULLISH'
+          : maBearish || ict.bias === 'BEARISH'));
+
+    const shouldEmitReduceRisk =
+      (costDrawdownBreached || sharpAdverseBreached || structureAgainstHolding) &&
+      !alreadyCoveredByOpenExit &&
+      !blockedByTrimCooldown &&
+      lightPositionGatePass;
+
+    if (shouldEmitReduceRisk) {
       const reasons: string[] = [];
-      let score = 55;
+      let score = isLightPosition ? 48 : 55;
       if (unrealizedPnlPct !== null && unrealizedPnlPct < 0) {
+        const pnlUsdLabel =
+          unrealizedPnlUsd !== null
+            ? ` / ${unrealizedPnlUsd >= 0 ? '+' : '-'}$${Math.abs(unrealizedPnlUsd).toFixed(2)}`
+            : '';
         reasons.push(
           holdingSide === 'SHORT'
-            ? `现价 ${currentPrice.toFixed(precision)} 已高于空单开仓均价 ${avgCost!.toFixed(precision)}（空单浮亏 ${unrealizedPnlPct.toFixed(2)}%）`
-            : `现价 ${currentPrice.toFixed(precision)} 低于持仓成本 ${avgCost!.toFixed(precision)}（浮亏 ${unrealizedPnlPct.toFixed(2)}%）`
+            ? `现价 ${currentPrice.toFixed(precision)} 已高于空单均价 ${avgCost!.toFixed(precision)}（空单浮亏 ${unrealizedPnlPct.toFixed(2)}%${pnlUsdLabel}）`
+            : `现价 ${currentPrice.toFixed(precision)} 低于持仓成本 ${avgCost!.toFixed(precision)}（浮亏 ${unrealizedPnlPct.toFixed(2)}%${pnlUsdLabel}）`
         );
-        score += Math.min(25, Math.abs(unrealizedPnlPct) * 2.5);
+        score += Math.min(isLightPosition ? 15 : 25, Math.abs(unrealizedPnlPct) * (isLightPosition ? 1.8 : 2.5));
+      }
+      if (positionWeightPct !== null) {
+        const eqImpactLabel =
+          equityImpactPct !== null ? `，当前影响总权益 ${equityImpactPct.toFixed(2)}%` : '';
+        reasons.push(
+          `当前持仓市值 $${holdingMarketValueUsd.toLocaleString('en-US')}（占总权益 ${positionWeightPct.toFixed(1)}%${eqImpactLabel}）`
+        );
+        if (positionWeightPct >= 25) score += 10;
+        else if (positionWeightPct >= 15) score += 5;
+      }
+      if (withinTrimCooldown && lastTrimPrice !== null && adverseMoveSinceLastTrimPct !== null) {
+        reasons.push(
+          `历史减仓复核：近 ${Math.round(hoursSinceLastTrim ?? 0)}h 曾于 ${lastTrimPrice.toFixed(precision)} 减仓${lastTrimQty ? ` ${lastTrimQty}` : ''}，但现价较上次减仓位再恶化 ${adverseMoveSinceLastTrimPct.toFixed(1)}%，触发二段减仓`
+        );
+      } else if (recentAddCount72h >= 2) {
+        reasons.push(
+          `历史加仓警示：近 72h 已逆势加仓 ${recentAddCount72h} 次且仍处浮亏，严禁继续左侧补仓摊平`
+        );
+        score += 6;
       }
       if (adverse24hPct <= -thresholds.dropAlertPct) {
         reasons.push(
@@ -922,20 +1219,66 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         score += 8;
       }
 
-      const severity: RadarSeverity =
+      const rawSeverity: RadarSeverity =
         (unrealizedPnlPct !== null && unrealizedPnlPct <= -7.5) ||
         adverse24hPct <= -5.5 ||
         score >= 82
           ? 'CRITICAL'
           : 'HIGH';
+      // Never escalate a lightweight (<8% equity, <0.9% equity risk) position to CRITICAL panic
+      const severity: RadarSeverity = isLightPosition ? 'HIGH' : rawSeverity;
+      const finalScore = isLightPosition
+        ? Math.min(78, Math.round(score))
+        : Math.min(98, Math.round(score));
 
-      const suggestedTrimPct = severity === 'CRITICAL' ? 40 : 30;
-      const suggestedTrimQty = roundQty(
+      // Portfolio-weight-aware dynamic recommended trim sizing
+      let suggestedTrimPct = severity === 'CRITICAL' ? 40 : 30;
+      if (positionWeightPct !== null) {
+        if (positionWeightPct >= 25) {
+          suggestedTrimPct = severity === 'CRITICAL' ? 45 : 35;
+        } else if (positionWeightPct >= 12) {
+          suggestedTrimPct = severity === 'CRITICAL' ? 35 : 30;
+        } else {
+          suggestedTrimPct = withinTrimCooldown ? 25 : 25;
+        }
+      }
+
+      let suggestedTrimQty = roundQty(
         holding.quantity * (suggestedTrimPct / 100),
         meta.lotSize,
         meta.qtyPrecision
       );
+      // Avoid tiny sub-$10 dust orders on small residual holdings
+      if (suggestedTrimQty * currentPrice < 10 && holdingMarketValueUsd >= 10) {
+        const minQtyFor12Usd = roundQty(12 / Math.max(currentPrice, 1e-8), meta.lotSize, meta.qtyPrecision);
+        if (minQtyFor12Usd > 0 && minQtyFor12Usd < holding.quantity * 0.85) {
+          suggestedTrimQty = minQtyFor12Usd;
+          suggestedTrimPct = Math.round((suggestedTrimQty / holding.quantity) * 100);
+        } else {
+          suggestedTrimQty = holding.quantity;
+          suggestedTrimPct = 100;
+        }
+      }
+      const remainingQty = Math.max(
+        0,
+        Number((holding.quantity - suggestedTrimQty).toFixed(Math.max(4, meta.qtyPrecision)))
+      );
+      const remainingValueUsd = Number((remainingQty * currentPrice).toFixed(2));
+      const targetWeightPct =
+        accountEquityUsd !== null
+          ? Number(((remainingValueUsd / accountEquityUsd) * 100).toFixed(1))
+          : null;
       const releasedCapitalUsd = Number((suggestedTrimQty * currentPrice).toFixed(2));
+      const estimatedRealizedPnlUsd =
+        avgCost !== null
+          ? Number(
+              (
+                (holdingSide === 'SHORT' ? avgCost - currentPrice : currentPrice - avgCost) *
+                suggestedTrimQty
+              ).toFixed(2)
+            )
+          : null;
+
       const recoveryLevel = roundPrice(
         holdingSide === 'SHORT'
           ? Math.min(
@@ -950,6 +1293,18 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
             ),
         precision
       );
+      const hardExitPrice = roundPrice(
+        holdingSide === 'SHORT'
+          ? Math.max(recoveryLevel, currentPrice * 1.055)
+          : Math.min(addPlan.invalidationPrice, currentPrice * 0.945),
+        precision
+      );
+
+      const triggerGateSummary = withinTrimCooldown
+        ? `二段风控：距上次减仓(${lastTrimPrice?.toFixed(precision)})再恶化 ${adverseMoveSinceLastTrimPct?.toFixed(1)}%`
+        : positionWeightPct !== null
+          ? `仓位占比 ${positionWeightPct.toFixed(1)}% · 近 ${trimCooldownHours}h 首次触发`
+          : `浮亏 ${unrealizedPnlPct !== null ? `${unrealizedPnlPct.toFixed(1)}%` : '超阈值'} · 首次触发`;
 
       signals.push({
         id: `radar-reduce-${symbol}-${timeframe}`,
@@ -958,7 +1313,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         timeframe,
         kind: 'REDUCE_RISK',
         severity,
-        score: Math.min(98, Math.round(score)),
+        score: finalScore,
         timestamp: nowSec,
         currentPrice: roundPrice(currentPrice, precision),
         precision,
@@ -969,12 +1324,12 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         rsi14: rsiNow !== null ? Number(rsiNow.toFixed(1)) : null,
         headline:
           holdingSide === 'SHORT'
-            ? `${symbol} 空单逆势浮亏 · 建议分批平空减仓 ${suggestedTrimPct}%`
-            : `${symbol} 走弱回撤 · 建议分批减仓 ${suggestedTrimPct}% 控制回撤`,
+            ? `${symbol} 空单逆势浮亏 · 建议平空 ${suggestedTrimQty} (${suggestedTrimPct}%)`
+            : `${symbol} 走弱回撤 · 建议减仓 ${suggestedTrimQty} (${suggestedTrimPct}%)，留仓 ${remainingQty}`,
         summary:
           holdingSide === 'SHORT'
-            ? `平掉 ${suggestedTrimPct}% 空单可释放约 $${releasedCapitalUsd.toLocaleString('en-US')} 保证金，严防慢逼空扩大亏损；待跌回 ${recoveryLevel.toFixed(precision)} 以下再评估。`
-            : `减仓后预计可释放约 $${releasedCapitalUsd.toLocaleString('en-US')} 资金，可先观望等回踩 ${addPlan.tiers[0].price.toFixed(precision)} 支撑再接回，或将部分资金切换至主流标的做短线对冲。`,
+            ? `平掉 ${suggestedTrimQty} (${suggestedTrimPct}%) 空单可释放约 $${releasedCapitalUsd.toLocaleString('en-US')} 保证金，保留 ${remainingQty} 份观察，待跌回 ${recoveryLevel.toFixed(precision)} 以下再评估。`
+            : `建议卖出 ${suggestedTrimQty} 份 (${suggestedTrimPct}%) 释放约 $${releasedCapitalUsd.toLocaleString('en-US')} 现金，保留 ${remainingQty} 份${targetWeightPct !== null ? `（仓位占比降至 ${targetWeightPct.toFixed(1)}%）` : ''}；若有效跌破 ${hardExitPrice.toFixed(precision)} 则清仓止损。`,
         reasons,
         actionLabel:
           holdingSide === 'SHORT'
@@ -984,16 +1339,32 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
           side: holdingSide,
           quantity: holding.quantity,
           avgCostPrice: avgCost !== null ? roundPrice(avgCost, precision) : null,
+          marketValueUsd: holdingMarketValueUsd,
+          unrealizedPnlUsd,
           unrealizedPnlPct,
+          positionWeightPct,
+          targetWeightPct,
+          equityImpactPct,
           suggestedTrimPct,
           suggestedTrimQty,
+          remainingQty,
+          remainingValueUsd,
           releasedCapitalUsd,
+          estimatedRealizedPnlUsd,
+          recommendedTrimPrice: roundPrice(currentPrice, precision),
+          hardExitPrice,
           recoveryLevel,
+          lastTrimTimeSec,
+          lastTrimPrice,
+          lastTrimQty,
+          recentTrimCount72h,
+          openExitOrderQty,
+          triggerGateSummary,
         },
         tradeSetup: {
           direction: holdingSide === 'SHORT' ? 'BUY' : 'SELL',
           entryPrice: roundPrice(currentPrice, precision),
-          stopLossPrice: recoveryLevel,
+          stopLossPrice: hardExitPrice,
           targetPrice: holdingSide === 'SHORT' ? recoveryLevel : addPlan.tiers[0].price,
           riskRewardRatio: Number(
             (
@@ -1114,11 +1485,39 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
             side: holdingSide,
             quantity: holding.quantity,
             avgCostPrice: roundPrice(avgCost, precision),
+            marketValueUsd: holdingMarketValueUsd,
+            unrealizedPnlUsd,
             unrealizedPnlPct,
+            positionWeightPct,
+            targetWeightPct:
+              accountEquityUsd !== null
+                ? Number((((Math.max(0, holding.quantity - suggestedTrimQty) * currentPrice) / accountEquityUsd) * 100).toFixed(1))
+                : null,
+            equityImpactPct,
             suggestedTrimPct,
             suggestedTrimQty,
+            remainingQty: Math.max(
+              0,
+              Number((holding.quantity - suggestedTrimQty).toFixed(Math.max(4, meta.qtyPrecision)))
+            ),
+            remainingValueUsd: Number(
+              (Math.max(0, holding.quantity - suggestedTrimQty) * currentPrice).toFixed(2)
+            ),
             releasedCapitalUsd,
+            estimatedRealizedPnlUsd: Number(
+              (
+                (holdingSide === 'SHORT' ? avgCost - currentPrice : currentPrice - avgCost) *
+                suggestedTrimQty
+              ).toFixed(2)
+            ),
+            recommendedTrimPrice: roundPrice(currentPrice, precision),
+            hardExitPrice: breakevenStopPrice,
             breakevenStopPrice,
+            lastTrimTimeSec,
+            lastTrimPrice,
+            lastTrimQty,
+            recentTrimCount72h,
+            openExitOrderQty,
           },
           tradeSetup: {
             direction: holdingSide === 'SHORT' ? 'BUY' : 'SELL',
@@ -1190,23 +1589,61 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     hasBottomRejection;
   const chaseLongTopTrap = overboughtRsi && (inPremiumZone || overextendedAboveMa);
 
-  // Hard trend guards: never recommend counter-trend shorting in a live bull uptrend,
-  // and never recommend counter-trend longing in a live bear breakdown.
-  const strongBullTrend = maBullish && aboveSlowMa && ict.bias !== 'BEARISH' && !recentBearStruct;
-  const strongBearTrend = maBearish && belowSlowMa && ict.bias !== 'BULLISH' && !recentBullStruct;
+  const activeMode: StrategyMode = strategyConfig.strategyMode ?? 'MA_ICT_CONFLUENCE';
+  const useMaScoring = activeMode !== 'ICT_PRICE_ACTION';
+  const useIctScoring = activeMode !== 'MA_ONLY';
+  const isSniperMode = activeMode === 'INTRADAY_ICT_SNIPER';
+  const isSwingVolMode = activeMode === 'SWING_VOL_TREND';
+
+  // Keltner Channel (EMA20 ± 1.5*ATR14) & Chandelier reference for SWING_VOL_TREND
+  const keltnerMidArr = calculateEMA(closes, 20);
+  const keltnerMid = keltnerMidArr[lastIdx] ?? slowNow ?? currentPrice;
+  const keltnerUpper = keltnerMid + atrNow * 1.5;
+  const keltnerLower = keltnerMid - atrNow * 1.5;
+  const keltnerBullBreak = currentPrice > keltnerUpper && lastCandle.close > lastCandle.open;
+  const keltnerBearBreak = currentPrice < keltnerLower && lastCandle.close < lastCandle.open;
+
+  // Hard trend guards aligned to the active strategy mode
+  const strongBullTrend =
+    activeMode === 'ICT_PRICE_ACTION'
+      ? ict.bias === 'BULLISH' && !recentBearStruct
+      : activeMode === 'MA_ONLY'
+        ? maBullish && aboveSlowMa
+        : maBullish && aboveSlowMa && ict.bias !== 'BEARISH' && !recentBearStruct;
+  const strongBearTrend =
+    activeMode === 'ICT_PRICE_ACTION'
+      ? ict.bias === 'BEARISH' && !recentBullStruct
+      : activeMode === 'MA_ONLY'
+        ? maBearish && belowSlowMa
+        : maBearish && belowSlowMa && ict.bias !== 'BULLISH' && !recentBullStruct;
+
   const bearishTrendConfirmed =
-    (maBearish && belowSlowMa) ||
-    freshDeathCross ||
-    (ict.bias === 'BEARISH' && !maBullish) ||
-    (Boolean(recentBearStruct) && belowFastMa && !aboveSlowMa);
+    activeMode === 'ICT_PRICE_ACTION'
+      ? ict.bias === 'BEARISH' || Boolean(recentBearStruct) || Boolean(recentBslSweep)
+      : activeMode === 'MA_ONLY'
+        ? (maBearish && belowSlowMa) || freshDeathCross
+        : isSwingVolMode
+          ? (maBearish && belowSlowMa) || keltnerBearBreak
+          : (maBearish && belowSlowMa) ||
+            freshDeathCross ||
+            (ict.bias === 'BEARISH' && !maBullish) ||
+            (Boolean(recentBearStruct) && belowFastMa && !aboveSlowMa);
+
   const bullishTrendConfirmed =
-    (maBullish && aboveSlowMa) ||
-    freshGoldenCross ||
-    (ict.bias === 'BULLISH' && !maBearish) ||
-    (Boolean(recentBullStruct) && aboveFastMa && !belowSlowMa);
+    activeMode === 'ICT_PRICE_ACTION'
+      ? ict.bias === 'BULLISH' || Boolean(recentBullStruct) || Boolean(recentSslSweep)
+      : activeMode === 'MA_ONLY'
+        ? (maBullish && aboveSlowMa) || freshGoldenCross
+        : isSwingVolMode
+          ? (maBullish && aboveSlowMa) || keltnerBullBreak
+          : (maBullish && aboveSlowMa) ||
+            freshGoldenCross ||
+            (ict.bias === 'BULLISH' && !maBearish) ||
+            (Boolean(recentBullStruct) && aboveFastMa && !belowSlowMa);
 
   // Check if price has rebounded back near EMA / resistance band (high-R:R pullback short zone)
   const nearMaResistance =
+    useMaScoring &&
     maBearish &&
     fastNow !== null &&
     slowNow !== null &&
@@ -1225,47 +1662,59 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
 
   let shortScore = 20;
   const shortReasons: string[] = [];
-  if (htfEma200Bearish) {
-    shortScore += 8;
-    shortReasons.push(`价格位于下行 EMA(200) (${ema200Now!.toFixed(precision)}) 下方，符合大级别空头顺势锁`);
-  } else if (htfEma200Bullish) {
-    shortScore -= 18;
-    shortReasons.push(`⚠ 逆大势约束：价格仍在上升 EMA(200) (${ema200Now!.toFixed(precision)}) 上方，做空需严控仓位`);
+  if (useMaScoring) {
+    if (htfEma200Bearish) {
+      shortScore += isSniperMode ? 14 : 8;
+      shortReasons.push(`价格位于下行 EMA(200) (${ema200Now!.toFixed(precision)}) 下方，符合大级别空头顺势锁`);
+    } else if (htfEma200Bullish) {
+      shortScore -= isSniperMode ? 28 : 18;
+      shortReasons.push(`⚠ 逆大势约束：价格仍在上升 EMA(200) (${ema200Now!.toFixed(precision)}) 上方，做空需严控仓位`);
+    }
+    if (maBearish) {
+      shortScore += activeMode === 'MA_ONLY' ? 28 : 18;
+      shortReasons.push(`${strategyConfig.maType}(${strategyConfig.fastPeriod}/${strategyConfig.slowPeriod}) 空头排列压制`);
+    } else if (maBullish && aboveSlowMa) {
+      shortScore -= 24;
+    }
+    if (freshDeathCross) {
+      shortScore += activeMode === 'MA_ONLY' ? 22 : 14;
+      shortReasons.push('均线刚刚触发死叉，短线动能转弱');
+    }
+    if (belowSlowMa) {
+      shortScore += activeMode === 'MA_ONLY' ? 12 : 8;
+    }
+    if (nearMaResistance) {
+      shortScore += 10;
+      shortReasons.push('价格反抽贴近均线阻力带，止损距离窄、避免低位地板追空');
+    }
+    if (isSwingVolMode && keltnerBearBreak) {
+      shortScore += 18;
+      shortReasons.push(`跌破肯特纳下轨 (${keltnerLower.toFixed(precision)})，触发波动率空头趋势加速`);
+    }
   }
-  if (maBearish) {
-    shortScore += 18;
-    shortReasons.push(`${strategyConfig.maType}(${strategyConfig.fastPeriod}/${strategyConfig.slowPeriod}) 空头排列压制`);
-  } else if (maBullish && aboveSlowMa) {
-    shortScore -= 24;
+  if (useIctScoring) {
+    if (ict.bias === 'BEARISH') {
+      shortScore += activeMode === 'ICT_PRICE_ACTION' ? 26 : 14;
+      shortReasons.push('ICT 结构偏向空头，反弹承压明显');
+    }
+    if (recentBearStruct) {
+      shortScore += activeMode === 'ICT_PRICE_ACTION' ? 18 : 10;
+      shortReasons.push(`近期触发看跌 ${latestStruct!.type} 结构跌破`);
+    }
+    if (recentBslSweep && !strongBullTrend) {
+      shortScore += activeMode === 'ICT_PRICE_ACTION' || isSniperMode ? 16 : 10;
+      shortReasons.push('上方买方流动性(BSL)被扫荡后走弱，出现假突破回落信号');
+    }
+    if (ict.dealingRange && dealingPct >= 48 && !strongBullTrend) {
+      shortScore += activeMode === 'ICT_PRICE_ACTION' ? 14 : 10;
+      shortReasons.push(`价格位于区间均衡/溢价区 (${dealingPct.toFixed(0)}%)，拒绝折价区盲目追空`);
+    }
+    if (activeMode === 'ICT_PRICE_ACTION' && (ict.activeBearishObs.length > 0 || ict.activeBearishFvgs.length > 0)) {
+      shortScore += 10;
+      shortReasons.push(`上方存在 ${ict.activeBearishObs.length} 个未消耗空OB / ${ict.activeBearishFvgs.length} 个空FVG 供给区`);
+    }
   }
-  if (freshDeathCross) {
-    shortScore += 14;
-    shortReasons.push('均线刚刚触发死叉，短线动能转弱');
-  }
-  if (belowSlowMa) {
-    shortScore += 8;
-  }
-  if (nearMaResistance) {
-    shortScore += 10;
-    shortReasons.push('价格反抽贴近均线阻力带，止损距离窄、避免低位地板追空');
-  }
-  if (ict.bias === 'BEARISH') {
-    shortScore += 14;
-    shortReasons.push('ICT 结构偏向空头，反弹承压明显');
-  }
-  if (recentBearStruct) {
-    shortScore += 10;
-    shortReasons.push(`近期触发看跌 ${latestStruct!.type} 结构跌破`);
-  }
-  if (recentBslSweep && !strongBullTrend) {
-    shortScore += 10;
-    shortReasons.push('上方买方流动性(BSL)被扫荡后走弱，出现假突破回落信号');
-  }
-  if (ict.dealingRange && dealingPct >= 48 && !strongBullTrend) {
-    shortScore += 10;
-    shortReasons.push(`价格位于区间均衡/溢价区 (${dealingPct.toFixed(0)}%)，拒绝折价区盲目追空`);
-  }
-  if (rsiNow !== null && rsiNow >= 46 && rsiNow <= 68 && maBearish) {
+  if (rsiNow !== null && rsiNow >= 46 && rsiNow <= 68 && (maBearish || activeMode === 'ICT_PRICE_ACTION')) {
     shortScore += 8;
     shortReasons.push(`RSI(14)=${rsiNow.toFixed(1)} 处于反弹承压带（非超卖区），短空盈亏比更佳`);
   } else if (rsiNow !== null && rsiNow > 68 && !strongBullTrend) {
@@ -1276,12 +1725,14 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     shortScore += 6;
     shortReasons.push(`阻力位放量受阻回落 (${volumeSpikeRatio.toFixed(1)}x 均量)`);
   }
-  if (isHighAcceptance) {
-    shortScore -= 18;
-    shortReasons.push('⚠ 高位贴 EMA9 缩量蓄力（以横代跌），未触及大级别空OB前严禁摸顶做空');
-  } else if (isHighRejection && ict.acceptanceNote) {
-    shortScore += 8;
-    shortReasons.push(ict.acceptanceNote);
+  if (useIctScoring) {
+    if (isHighAcceptance) {
+      shortScore -= 18;
+      shortReasons.push('⚠ 高位缩量蓄力（以横代跌），未触及大级别空OB前严禁摸顶做空');
+    } else if (isHighRejection && ict.acceptanceNote) {
+      shortScore += 8;
+      shortReasons.push(ict.acceptanceNote);
+    }
   }
   if (overlayVerdict.shortScoreDelta !== 0) {
     shortScore += overlayVerdict.shortScoreDelta;
@@ -1299,53 +1750,65 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
 
   let longScore = 20;
   const longReasons: string[] = [];
-  if (htfEma200Bullish) {
-    longScore += 8;
-    longReasons.push(`价格站稳上升 EMA(200) (${ema200Now!.toFixed(precision)}) 上方，大级别多头顺势`);
-  } else if (htfEma200Bearish) {
-    longScore -= 18;
-    longReasons.push(`⚠ 逆大势警告：仍处于下行 EMA(200) (${ema200Now!.toFixed(precision)}) 下方，谨防熊市死猫跳`);
+  if (useMaScoring) {
+    if (htfEma200Bullish) {
+      longScore += isSniperMode ? 14 : 8;
+      longReasons.push(`价格站稳上升 EMA(200) (${ema200Now!.toFixed(precision)}) 上方，大级别多头顺势`);
+    } else if (htfEma200Bearish) {
+      longScore -= isSniperMode ? 28 : 18;
+      longReasons.push(`⚠ 逆大势警告：仍处于下行 EMA(200) (${ema200Now!.toFixed(precision)}) 下方，谨防熊市死猫跳`);
+    }
+    if (maBullish) {
+      longScore += activeMode === 'MA_ONLY' ? 28 : 20;
+      longReasons.push(`${strategyConfig.maType}(${strategyConfig.fastPeriod}/${strategyConfig.slowPeriod}) 多头排列顺势`);
+    } else if (maBearish && belowSlowMa) {
+      longScore -= 20;
+    }
+    if (freshGoldenCross) {
+      longScore += activeMode === 'MA_ONLY' ? 22 : 14;
+      longReasons.push('均线刚刚触发金叉，多头动能启动');
+    }
+    if (aboveSlowMa) {
+      longScore += activeMode === 'MA_ONLY' ? 14 : 10;
+    }
+    if (maBullish && aboveFastMa) {
+      longScore += 6;
+    }
+    if (maBullish && change24hPct >= 2.5 && !chaseLongTopTrap) {
+      longScore += 8;
+      longReasons.push(`24H 持续走强 (+${change24hPct.toFixed(2)}%) 且价格稳居均线上方`);
+    }
+    if (isSwingVolMode && keltnerBullBreak) {
+      longScore += 18;
+      longReasons.push(`突破肯特纳上轨 (${keltnerUpper.toFixed(precision)})，触发波动率多头趋势启动（吊灯止盈跟踪）`);
+    }
   }
-  if (maBullish) {
-    longScore += 20;
-    longReasons.push(`${strategyConfig.maType}(${strategyConfig.fastPeriod}/${strategyConfig.slowPeriod}) 多头排列顺势`);
-  } else if (maBearish && belowSlowMa) {
-    longScore -= 20;
-  }
-  if (freshGoldenCross) {
-    longScore += 14;
-    longReasons.push('均线刚刚触发金叉，多头动能启动');
-  }
-  if (aboveSlowMa) {
-    longScore += 10;
-  }
-  if (maBullish && aboveFastMa) {
-    longScore += 6;
-  }
-  if (maBullish && change24hPct >= 2.5 && !chaseLongTopTrap) {
-    longScore += 8;
-    longReasons.push(`24H 持续走强 (+${change24hPct.toFixed(2)}%) 且价格稳居均线上方`);
-  }
-  if (ict.bias === 'BULLISH') {
-    longScore += 14;
-    longReasons.push('ICT 市场结构看涨，回踩承接力强');
-  }
-  if (recentBullStruct) {
-    longScore += 12;
-    longReasons.push(`近期触发看涨 ${latestStruct!.type} 结构突破`);
-  }
-  if (recentSslSweep && !strongBearTrend) {
-    longScore += 10;
-    longReasons.push('下方卖方流动性(SSL)扫荡收回，疑似主力洗盘企稳');
-  }
-  if (ict.dealingRange?.zone === 'DISCOUNT' && !strongBearTrend) {
-    longScore += 8;
-    longReasons.push(`价格位于 ICT 折价区 (${ict.dealingRange.currentPricePct.toFixed(0)}%)，低吸盈亏比佳`);
+  if (useIctScoring) {
+    if (ict.bias === 'BULLISH') {
+      longScore += activeMode === 'ICT_PRICE_ACTION' ? 26 : 14;
+      longReasons.push('ICT 市场结构看涨，回踩承接力强');
+    }
+    if (recentBullStruct) {
+      longScore += activeMode === 'ICT_PRICE_ACTION' ? 18 : 12;
+      longReasons.push(`近期触发看涨 ${latestStruct!.type} 结构突破`);
+    }
+    if (recentSslSweep && !strongBearTrend) {
+      longScore += activeMode === 'ICT_PRICE_ACTION' || isSniperMode ? 16 : 10;
+      longReasons.push('下方卖方流动性(SSL)扫荡收回，疑似主力洗盘企稳');
+    }
+    if (ict.dealingRange?.zone === 'DISCOUNT' && !strongBearTrend) {
+      longScore += activeMode === 'ICT_PRICE_ACTION' ? 14 : 8;
+      longReasons.push(`价格位于 ICT 折价区 (${ict.dealingRange.currentPricePct.toFixed(0)}%)，低吸盈亏比佳`);
+    }
+    if (activeMode === 'ICT_PRICE_ACTION' && (ict.activeBullishObs.length > 0 || ict.activeBullishFvgs.length > 0)) {
+      longScore += 10;
+      longReasons.push(`下方存在 ${ict.activeBullishObs.length} 个未消耗多OB / ${ict.activeBullishFvgs.length} 个多FVG 需求支撑区`);
+    }
   }
   if (rsiNow !== null && rsiNow <= 38 && !strongBearTrend) {
     longScore += 8;
     longReasons.push(`RSI(14)=${rsiNow.toFixed(1)} 进入超卖修复区`);
-  } else if (rsiNow !== null && rsiNow >= 55 && rsiNow <= 72 && maBullish && lastBarMovePct > 0.3) {
+  } else if (rsiNow !== null && rsiNow >= 55 && rsiNow <= 72 && (maBullish || activeMode === 'ICT_PRICE_ACTION') && lastBarMovePct > 0.3) {
     longScore += 8;
     longReasons.push(`多头动能延续（RSI=${rsiNow.toFixed(1)}），顺势上攻结构清晰`);
   }
@@ -1383,9 +1846,14 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     }
   }
 
+  // Sniper mode enforces strict EMA200 trend lock (no counter-EMA200 shorts or longs)
+  const sniperShortAllowed = !isSniperMode || !htfEma200Bullish;
+  const sniperLongAllowed = !isSniperMode || !htfEma200Bearish;
+
   let shortCandidate: RadarRotationCandidate | null = null;
   if (
     bearishTrendConfirmed &&
+    sniperShortAllowed &&
     !strongBullTrend &&
     !chaseShortFloorTrap &&
     !isHighAcceptance &&
@@ -1614,28 +2082,130 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
   }
 
   const hasReduceRisk = signals.some((s) => s.kind === 'REDUCE_RISK');
-  let longCandidate: RadarRotationCandidate | null = null;
-  if (
-    bullishTrendConfirmed &&
+  const isIntradayFast = timeframe === '1m' || timeframe === '5m' || timeframe === '15m';
+
+  // Pre-compute nearest unbroken overhead resistance strictly above currentPrice so MOMENTUM_BREAKOUT
+  // can validate the >= 1.3R overhead headroom rule before exempting the >=65% premium chase lock.
+  // Strictly measure prior 24-bar high from completed bars BEFORE the current live candle so a live
+  // breakout candle's own upper wick never masquerades as a fake 0.1R overhead resistance ceiling!
+  const tp1FrontRun = isIntradayFast ? 0.9997 : 0.999;
+  const recent24High =
+    candles.length >= 13 ? Math.max(...candles.slice(-25, -1).map((c) => c.high)) : null;
+  const unbrokenSwingHighs = ict.swings
+    .filter((s) => s.kind === 'HIGH' && s.index < lastIdx)
+    .slice(-6)
+    .filter((s) => {
+      if (s.price <= currentPrice * 1.0005) return false;
+      const maxAfter = candles.slice(s.index + 1).reduce((mx, c) => Math.max(mx, c.high), 0);
+      return maxAfter <= s.price * 1.0015;
+    })
+    .map((s) => s.price);
+
+  interface OverheadObstacle {
+    rawPrice: number;
+    bufferedPrice: number;
+    shortLabel: string;
+    basis: string;
+  }
+  const unbrokenOverheadObstacles: OverheadObstacle[] = [];
+  const pushUnbrokenObstacle = (
+    raw: number | null | undefined,
+    shortLabel: string,
+    basis: string
+  ) => {
+    if (raw === null || raw === undefined || !Number.isFinite(raw)) return;
+    if (raw <= currentPrice * (isIntradayFast ? 1.0004 : 1.001)) return;
+    const buffered = raw * tp1FrontRun;
+    if (buffered <= currentPrice * 1.0001) return;
+    unbrokenOverheadObstacles.push({
+      rawPrice: raw,
+      bufferedPrice: buffered,
+      shortLabel,
+      basis,
+    });
+  };
+
+  for (const ob of ict.activeBearishObs) {
+    pushUnbrokenObstacle(ob.low, '空OB', '上方空头订单块(空OB)下沿前落袋（止盈 50% 推保本）');
+  }
+  for (const fvg of ict.activeBearishFvgs) {
+    pushUnbrokenObstacle(fvg.bottom, '空FVG', '上方看跌 FVG 缺口前落袋（止盈 50% 推保本）');
+  }
+  const rangeHighIsPriorResistance = Boolean(
+    ict.dealingRange &&
+      recent24High !== null &&
+      ict.dealingRange.rangeHigh >= recent24High * 0.9985 &&
+      ict.dealingRange.rangeHigh <= recent24High * 1.00005 &&
+      ict.dealingRange.rangeHigh > lastCandle.high * 1.0001
+  );
+  if (ict.dealingRange && rangeHighIsPriorResistance) {
+    pushUnbrokenObstacle(
+      ict.dealingRange.rangeHigh,
+      '前高/BSL阻力',
+      '前高 / BSL 强压位前落袋（止盈 50% 推保本）'
+    );
+  }
+  if (recent24High !== null) {
+    pushUnbrokenObstacle(recent24High, '波段前高', '近期波段前高阻力前落袋（止盈 50% 推保本）');
+  }
+  for (const sh of unbrokenSwingHighs) {
+    pushUnbrokenObstacle(sh, '结构高点', '近期结构高点阻力前落袋（止盈 50% 推保本）');
+  }
+  unbrokenOverheadObstacles.sort((a, b) => a.bufferedPrice - b.bufferedPrice);
+
+  // Detect fresh post-squeeze volume ignition breakout (exempts >=65% premium chase lock when all 4 rules pass)
+  const canEvaluateBreakout =
+    !overlayVerdict.pauseShortTermLimits &&
+    overlayVerdict.regime !== 'LONG_OVERHEAT_RISK' &&
+    overlayVerdict.pricedInStatus !== 'PRICED_IN_LOCK' &&
     !strongBearTrend &&
-    !hasReduceRisk &&
-    (!maBearish || freshGoldenCross) &&
-    longScore >= 58 &&
-    longScore >= shortScore + 8
+    !hasReduceRisk;
+  const detectedBreakout = canEvaluateBreakout
+    ? detectMomentumBreakoutLong({
+        candles,
+        currentPrice,
+        atr: atrNow,
+        precision,
+        isIntradayFast,
+        vpvr,
+        nearestOverheadPrice: unbrokenOverheadObstacles[0]?.bufferedPrice ?? null,
+      })
+    : null;
+
+  if (detectedBreakout) {
+    longScore += 14;
+    longReasons.unshift(
+      `🚀 蓄力点火突破：布林收口压缩 (${Math.round(detectedBreakout.breakoutContext.squeezeRatio * 100)}%) 后放量 ${detectedBreakout.breakoutContext.breakoutVolumeRatio.toFixed(1)}x 突破${detectedBreakout.breakoutContext.necklineBasis} (${detectedBreakout.breakoutContext.necklinePrice.toFixed(precision)})，偏离仅 ${detectedBreakout.breakoutContext.distanceFromNecklineAtr.toFixed(2)}×ATR`
+    );
+  }
+
+  let longCandidate: RadarRotationCandidate | null = null;
+  const breakoutQualifiesLong = Boolean(
+    detectedBreakout && sniperLongAllowed && !strongBearTrend && !hasReduceRisk && longScore >= 52
+  );
+  if (
+    breakoutQualifiesLong ||
+    (bullishTrendConfirmed &&
+      sniperLongAllowed &&
+      !strongBearTrend &&
+      !hasReduceRisk &&
+      (activeMode === 'ICT_PRICE_ACTION' || !maBearish || freshGoldenCross) &&
+      longScore >= 58 &&
+      longScore >= shortScore + 8)
   ) {
     // Location Filter: separate "trend is bullish" from "location is chasing high"
-    const isIntradayFast = timeframe === '1m' || timeframe === '5m' || timeframe === '15m';
     const maDeviationPct =
       slowNow !== null && slowNow > 0 ? ((currentPrice - slowNow) / slowNow) * 100 : 0;
     const stretchedAboveFastMa =
       fastNow !== null && currentPrice > fastNow * (isIntradayFast ? 1.004 : 1.012);
     const isChasingHighLocation =
-      dealingPct >= 65 ||
-      stretchedAboveFastMa ||
-      maDeviationPct >= (isIntradayFast ? 0.8 : 2.2) ||
-      chaseLongTopTrap ||
-      overboughtRsi ||
-      overlayVerdict.vetoChaseLong;
+      !detectedBreakout &&
+      (dealingPct >= 65 ||
+        stretchedAboveFastMa ||
+        maDeviationPct >= (isIntradayFast ? 0.8 : 2.2) ||
+        chaseLongTopTrap ||
+        overboughtRsi ||
+        overlayVerdict.vetoChaseLong);
 
     // Helper: Build ranked structural pullback limit candidates strictly below current price
     // Stepping Anchor: When price holds >= 4 bars above VPVR POC & EMA200, elevate proximal
@@ -1788,10 +2358,16 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
 
     const pullbackPool = buildLongPullbackCandidates();
     let entryPrice = roundPrice(currentPrice, precision);
-    let entryMode: 'DIRECT' | 'PULLBACK_LIMIT' = 'DIRECT';
+    let entryMode: RadarEntryMode = 'DIRECT';
     let entryBasis = '折价/均衡顺势支撑位';
+    let breakoutContext: RadarBreakoutContext | undefined;
 
-    if (isChasingHighLocation) {
+    if (detectedBreakout) {
+      entryMode = 'MOMENTUM_BREAKOUT';
+      entryPrice = roundPrice(currentPrice, precision);
+      entryBasis = `放量突破${detectedBreakout.breakoutContext.necklineBasis}（豁免溢价禁追）`;
+      breakoutContext = detectedBreakout.breakoutContext;
+    } else if (isChasingHighLocation) {
       entryMode = 'PULLBACK_LIMIT';
       const bestPullback = pullbackPool[0];
       if (bestPullback) {
@@ -1806,77 +2382,19 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       }
     }
 
-    let { stopLossPrice, stopBasis, riskDist } = computeStructuralStopForEntry(entryPrice);
-
-    // Build UNBROKEN overhead resistance pool strictly above currentPrice:
-    // Any historical swing high / OB / FVG that price has ALREADY broken past is invalidated and excluded!
-    const tp1FrontRun = isIntradayFast ? 0.9997 : 0.999;
-    const recent24High =
-      candles.length >= 12 ? Math.max(...candles.slice(-24).map((c) => c.high)) : null;
-
-    // Only keep swing highs that have NOT been breached by subsequent bars and remain above currentPrice
-    const unbrokenSwingHighs = ict.swings
-      .filter((s) => s.kind === 'HIGH')
-      .slice(-6)
-      .filter((s) => {
-        if (s.price <= currentPrice * 1.0005) return false;
-        const maxAfter = candles
-          .slice(s.index + 1)
-          .reduce((mx, c) => Math.max(mx, c.high), 0);
-        return maxAfter <= s.price * 1.0015;
-      })
-      .map((s) => s.price);
-
-    interface OverheadObstacle {
-      rawPrice: number;
-      bufferedPrice: number;
-      shortLabel: string;
-      basis: string;
-    }
-    const unbrokenOverheadObstacles: OverheadObstacle[] = [];
-    const pushUnbrokenObstacle = (
-      raw: number | null | undefined,
-      shortLabel: string,
-      basis: string
-    ) => {
-      if (raw === null || raw === undefined || !Number.isFinite(raw)) return;
-      // Strict unbroken filter: must sit strictly above live price (never below current price!)
-      if (raw <= currentPrice * (isIntradayFast ? 1.0004 : 1.001)) return;
-      const buffered = raw * tp1FrontRun;
-      if (buffered <= currentPrice * 1.0001) return;
-      unbrokenOverheadObstacles.push({
-        rawPrice: raw,
-        bufferedPrice: buffered,
-        shortLabel,
-        basis,
-      });
-    };
-
-    for (const ob of ict.activeBearishObs) {
-      pushUnbrokenObstacle(ob.low, '空OB', '上方空头订单块(空OB)下沿前落袋（止盈 50% 推保本）');
-    }
-    for (const fvg of ict.activeBearishFvgs) {
-      pushUnbrokenObstacle(fvg.bottom, '空FVG', '上方看跌 FVG 缺口前落袋（止盈 50% 推保本）');
-    }
-    if (ict.dealingRange && ict.dealingRange.rangeHigh >= (recent24High ?? 0) * 0.9985) {
-      pushUnbrokenObstacle(
-        ict.dealingRange.rangeHigh,
-        '前高/BSL阻力',
-        '前高 / BSL 强压位前落袋（止盈 50% 推保本）'
-      );
-    }
-    if (recent24High !== null) {
-      pushUnbrokenObstacle(recent24High, '波段前高', '近期波段前高阻力前落袋（止盈 50% 推保本）');
-    }
-    for (const sh of unbrokenSwingHighs) {
-      pushUnbrokenObstacle(sh, '结构高点', '近期结构高点阻力前落袋（止盈 50% 推保本）');
-    }
-    unbrokenOverheadObstacles.sort((a, b) => a.bufferedPrice - b.bufferedPrice);
+    let { stopLossPrice, stopBasis, riskDist } = detectedBreakout
+      ? {
+          stopLossPrice: detectedBreakout.stopLossPrice,
+          stopBasis: detectedBreakout.stopBasis,
+          riskDist: detectedBreakout.riskDist,
+        }
+      : computeStructuralStopForEntry(entryPrice);
 
     // HEADROOM FILTER (头顶近压拦截):
     // Even if higher-timeframe location isn't in extreme premium, NEVER emit a DIRECT market-buy
     // when an unbroken overhead 空OB / 空FVG / resistance caps first-target space to < 0.85R!
     // Automatically convert to PULLBACK_LIMIT (pulling entry back to open >= 0.85R room) and penalize score.
+    // (MOMENTUM_BREAKOUT already enforces >= 1.3R overhead headroom directly.)
     let headroomBlocked = false;
     let headroomWarning: string | undefined;
     let headroomPenalty = 0;
@@ -1921,7 +2439,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     // NEVER emit a shallow entry whose first structural target (TP1) yields < 1.0R!
     // Automatically degrade to the highest deeper 2nd-tier support where TP1 >= 1.0R.
     let shallowDegradeWarning: string | undefined;
-    if (nearestObstacle) {
+    if (entryMode !== 'MOMENTUM_BREAKOUT' && nearestObstacle) {
       const currentTp1R =
         (nearestObstacle.bufferedPrice - entryPrice) / Math.max(1e-8, riskDist);
       if (currentTp1R < 1.0) {
@@ -2143,6 +2661,72 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       }
     }
 
+    // Dual-Tier Aggressive Trend Entry (激进顺势档 · 贴 EMA9 浅接):
+    // During strong unilateral climbs (HIGH_ACCEPTANCE / 以横代跌, stepping anchor, or post-breakout pullbacks),
+    // offer an optional EMA9 shallow-catch tier alongside the conservative structural OB/FVG pullback tier
+    // so traders who fear missing strong grinds can choose between shallow EMA9 entry vs deep structural entry.
+    let aggressiveEntryTier: RadarAggressiveEntryTier | undefined;
+    const isStrongClimbContext =
+      isHighAcceptance ||
+      steppingAnchorActive ||
+      (maBullish && recentBullStruct && dealingPct >= 65);
+    if (entryMode === 'PULLBACK_LIMIT' && isStrongClimbContext && ema9Now !== null && Number.isFinite(ema9Now)) {
+      const ema9Candidate = roundPrice(
+        Math.min(ema9Now, currentPrice * (isIntradayFast ? 0.999 : 0.998)),
+        precision
+      );
+      if (
+        ema9Candidate > entryPrice * (isIntradayFast ? 1.0006 : 1.0012) &&
+        ema9Candidate < currentPrice * (isIntradayFast ? 0.9996 : 0.9985)
+      ) {
+        const recent8ShelfLow =
+          candles.length >= 8 ? Math.min(...candles.slice(-8).map((c) => c.low)) : null;
+        const aggBaseStop = computeStructuralStopForEntry(ema9Candidate).stopLossPrice;
+        const shelfStopBuffer = isIntradayFast ? 0.999 : 0.998;
+        const shelfStop =
+          recent8ShelfLow !== null &&
+          recent8ShelfLow * shelfStopBuffer < ema9Candidate * (isIntradayFast ? 0.9988 : 0.995) &&
+          recent8ShelfLow * shelfStopBuffer > aggBaseStop
+            ? roundPrice(recent8ShelfLow * shelfStopBuffer, precision)
+            : aggBaseStop;
+        const aggRisk = Math.max(
+          ema9Candidate * (isIntradayFast ? 0.0015 : 0.005),
+          ema9Candidate - shelfStop
+        );
+        const rawAggTp1 = Math.max(tp1Price, ema9Candidate + aggRisk * 1.25);
+        const aggTp1Price = roundPrice(
+          nearestObstacle && nearestObstacle.bufferedPrice > ema9Candidate * 1.001
+            ? Math.min(rawAggTp1, nearestObstacle.bufferedPrice)
+            : rawAggTp1,
+          precision
+        );
+        const aggTp2Price = roundPrice(
+          Math.max(tp2Price, aggTp1Price + aggRisk * 0.75, ema9Candidate + aggRisk * 2.15),
+          precision
+        );
+        const aggTp1Rr = Number(((aggTp1Price - ema9Candidate) / aggRisk).toFixed(2));
+        const aggTp2Rr = Number(((aggTp2Price - ema9Candidate) / aggRisk).toFixed(2));
+        const aggBlendedRr = Number((0.5 * aggTp1Rr + 0.5 * aggTp2Rr).toFixed(2));
+        if (aggTp1Price > ema9Candidate && aggTp1Rr >= 0.85 && aggBlendedRr >= 1.1) {
+          aggressiveEntryTier = {
+            label: '激进顺势档 (贴 EMA9 浅接)',
+            entryPrice: ema9Candidate,
+            stopLossPrice: shelfStop,
+            tp1Price: aggTp1Price,
+            tp2Price: aggTp2Price,
+            tp1Rr: aggTp1Rr,
+            riskRewardRatio: aggBlendedRr,
+            basis: isHighAcceptance
+              ? '高位以横代跌贴 EMA9 顺势浅接（跌破近8根横盘底即止损）'
+              : '强势突破运行期贴 EMA9 顺势浅接（窄止损防踏空）',
+            distanceFromSpotPct: Number(
+              (((currentPrice - ema9Candidate) / Math.max(currentPrice, 1e-8)) * 100).toFixed(2)
+            ),
+          };
+        }
+      }
+    }
+
     // Multi-Timeframe (MTF) Confluence Guardrail:
     // Prevent lower-timeframe direct longs (e.g. 5m at 48% EQ) from inflating to 80+ score
     // when the higher timeframe (e.g. 15m) is still in premium (> 70%) or structurally bearish.
@@ -2180,51 +2764,65 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
 
     // Penalize displayed conviction score when chasing high location, headroom-blocked, or constrained by HTF
     const baseLocationScore =
-      entryMode === 'PULLBACK_LIMIT'
-        ? Math.min(dealingPct >= 85 ? 76 : 80, Math.round(longScore - (dealingPct >= 85 ? 10 : 5)))
-        : Math.min(88, Math.round(longScore));
+      entryMode === 'MOMENTUM_BREAKOUT'
+        ? Math.min(90, Math.max(76, Math.round(longScore)))
+        : entryMode === 'PULLBACK_LIMIT'
+          ? Math.min(dealingPct >= 85 ? 76 : 80, Math.round(longScore - (dealingPct >= 85 ? 10 : 5)))
+          : Math.min(88, Math.round(longScore));
     const mtfScoreCap =
       headroomBlocked
         ? 68
-        : mtfConstraint && htfSummary?.bias === 'BEARISH'
-          ? 68
-          : mtfConstraint && entryMode === 'DIRECT'
-            ? 72
-            : mtfConstraint
-              ? 74
-              : 88;
+        : entryMode === 'MOMENTUM_BREAKOUT'
+          ? 90
+          : mtfConstraint && htfSummary?.bias === 'BEARISH'
+            ? 68
+            : mtfConstraint && entryMode === 'DIRECT'
+              ? 72
+              : mtfConstraint
+                ? 74
+                : 88;
     const locationAdjustedScore = Math.max(
       48,
-      Math.min(mtfScoreCap, baseLocationScore - mtfPenalty - headroomPenalty)
+      Math.min(mtfScoreCap, baseLocationScore - (entryMode === 'MOMENTUM_BREAKOUT' ? Math.round(mtfPenalty * 0.5) : mtfPenalty) - headroomPenalty)
     );
 
     const finalLongReasons =
-      entryMode === 'PULLBACK_LIMIT'
+      entryMode === 'MOMENTUM_BREAKOUT' && breakoutContext
         ? [
-            ...(isHighAcceptance && ict.acceptanceNote ? [`🔥 ${ict.acceptanceNote}`] : []),
-            ...(shallowDegradeWarning ? [`⚠ ${shallowDegradeWarning}`] : []),
-            ...(headroomWarning ? [`⚠ ${headroomWarning}`] : []),
+            `🚀 真突破豁免溢价锁：前12根布林收口蓄力 (${Math.round(breakoutContext.squeezeRatio * 100)}%)，放量 ${breakoutContext.breakoutVolumeRatio.toFixed(1)}x 突破${breakoutContext.necklineBasis} (${breakoutContext.necklinePrice.toFixed(precision)})，偏离仅 ${breakoutContext.distanceFromNecklineAtr.toFixed(2)}×ATR`,
+            `窄止损高净空：止损紧贴起爆阳线底部 ${stopLossPrice.toFixed(precision)} · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)`,
             ...(mtfConstraint ? [`⚠ ${mtfConstraint.warning}`] : []),
-            ...(vpvrContext?.overheadLvnVacuum && vpvrContext.vacuumNote
-              ? [`📈 ${vpvrContext.vacuumNote}`]
-              : []),
-            ...(!headroomWarning && !shallowDegradeWarning && !isHighAcceptance
-              ? [`⚠ 趋势多头但位置偏高（ICT 溢价 ${Math.round(dealingPct)}%），切忌现价追高；已自动切换为回踩挂单（${entryBasis}）`]
-              : []),
-            `结构防守：${stopBasis}（${stopLossPrice.toFixed(precision)}） · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)`,
-            ...(lowVolumeWarning ? [lowVolumeWarning] : []),
-            ...longReasons,
+            ...longReasons.filter((r) => !r.startsWith('🚀')),
           ]
-        : [
-            ...(shallowDegradeWarning ? [`⚠ ${shallowDegradeWarning}`] : []),
-            ...(mtfConstraint ? [`⚠ ${mtfConstraint.warning}`] : []),
-            ...(vpvrContext?.overheadLvnVacuum && vpvrContext.vacuumNote
-              ? [`📈 ${vpvrContext.vacuumNote}`]
-              : []),
-            `结构防守：${stopBasis}（${stopLossPrice.toFixed(precision)}） · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)`,
-            ...(lowVolumeWarning ? [lowVolumeWarning] : []),
-            ...longReasons,
-          ];
+        : entryMode === 'PULLBACK_LIMIT'
+          ? [
+              ...(isHighAcceptance && ict.acceptanceNote ? [`🔥 ${ict.acceptanceNote}`] : []),
+              ...(aggressiveEntryTier
+                ? [`⚡ 顺势双档可选：激进贴 EMA9 浅接 ${aggressiveEntryTier.entryPrice.toFixed(precision)} (${aggressiveEntryTier.riskRewardRatio}R) vs 稳健结构回踩 ${entryPrice.toFixed(precision)} (${blendedRr}R)`]
+                : []),
+              ...(shallowDegradeWarning ? [`⚠ ${shallowDegradeWarning}`] : []),
+              ...(headroomWarning ? [`⚠ ${headroomWarning}`] : []),
+              ...(mtfConstraint ? [`⚠ ${mtfConstraint.warning}`] : []),
+              ...(vpvrContext?.overheadLvnVacuum && vpvrContext.vacuumNote
+                ? [`📈 ${vpvrContext.vacuumNote}`]
+                : []),
+              ...(!headroomWarning && !shallowDegradeWarning && !isHighAcceptance
+                ? [`⚠ 趋势多头但位置偏高（ICT 溢价 ${Math.round(dealingPct)}%），切忌现价追高；已自动切换为回踩挂单（${entryBasis}）`]
+                : []),
+              `结构防守：${stopBasis}（${stopLossPrice.toFixed(precision)}） · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)`,
+              ...(lowVolumeWarning ? [lowVolumeWarning] : []),
+              ...longReasons,
+            ]
+          : [
+              ...(shallowDegradeWarning ? [`⚠ ${shallowDegradeWarning}`] : []),
+              ...(mtfConstraint ? [`⚠ ${mtfConstraint.warning}`] : []),
+              ...(vpvrContext?.overheadLvnVacuum && vpvrContext.vacuumNote
+                ? [`📈 ${vpvrContext.vacuumNote}`]
+                : []),
+              `结构防守：${stopBasis}（${stopLossPrice.toFixed(precision)}） · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)`,
+              ...(lowVolumeWarning ? [lowVolumeWarning] : []),
+              ...longReasons,
+            ];
 
     const defaultCapitalUsd = 1000;
     longCandidate = {
@@ -2249,26 +2847,30 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       suggestedCapitalUsd: defaultCapitalUsd,
       suggestedQty: roundQty(defaultCapitalUsd / Math.max(entryPrice, 1e-8), meta.lotSize, meta.qtyPrecision),
       headline:
-        headroomBlocked
-          ? `${symbol} 上方近压拦截 · 改挂回踩单 (${entryPrice.toFixed(precision)})`
-          : entryMode === 'PULLBACK_LIMIT' && isHighAcceptance
-            ? `${symbol} 高位强势蓄力（以横代跌 · 溢价 ${Math.round(dealingPct)}%）`
-            : entryMode === 'PULLBACK_LIMIT'
-              ? `${symbol} 强势回调挂单（溢价 ${Math.round(dealingPct)}% · 等回踩）`
-              : mtfConstraint
-                ? `${symbol} 短周期顺势观察（受 ${mtfConstraint.higherTimeframe} 溢价约束 · 评分 ${locationAdjustedScore}）`
-                : `${symbol} 强势轮动做多观察（评分 ${locationAdjustedScore}）`,
+        entryMode === 'MOMENTUM_BREAKOUT' && breakoutContext
+          ? `${symbol} 🚀 放量突破现价跟进（破 ${breakoutContext.necklinePrice.toFixed(precision)} · 量比 ${breakoutContext.breakoutVolumeRatio.toFixed(1)}x）`
+          : headroomBlocked
+            ? `${symbol} 上方近压拦截 · 改挂回踩单 (${entryPrice.toFixed(precision)})`
+            : entryMode === 'PULLBACK_LIMIT' && isHighAcceptance
+              ? `${symbol} 高位强势蓄力（以横代跌 · 溢价 ${Math.round(dealingPct)}%）`
+              : entryMode === 'PULLBACK_LIMIT'
+                ? `${symbol} 强势回调挂单（溢价 ${Math.round(dealingPct)}% · 等回踩）`
+                : mtfConstraint
+                  ? `${symbol} 短周期顺势观察（受 ${mtfConstraint.higherTimeframe} 溢价约束 · 评分 ${locationAdjustedScore}）`
+                  : `${symbol} 强势轮动做多观察（评分 ${locationAdjustedScore}）`,
       reasons: finalLongReasons.slice(0, 4),
       venueNote:
-        headroomBlocked && headroomWarning
-          ? headroomWarning
-          : entryMode === 'PULLBACK_LIMIT' && isHighAcceptance
-            ? `高位贴 EMA9 缩量蓄力不跌，已动态上移回踩买点至 ${entryPrice.toFixed(precision)}（${entryBasis}）；仍禁追高且未触及上方大级别空OB前严禁摸顶做空`
-            : entryMode === 'PULLBACK_LIMIT'
-              ? `方向偏多但现价偏高，请用限价挂单在 ${entryPrice.toFixed(precision)}（${entryBasis}）耐心等回踩，切勿市价追高`
-              : mtfConstraint
-                ? mtfConstraint.warning
-                : `适合作为弱势标的减仓后的强势轮动切换备选，止损参考${stopBasis}`,
+        entryMode === 'MOMENTUM_BREAKOUT' && breakoutContext
+          ? `窄幅布林收口蓄力后放量 ${breakoutContext.breakoutVolumeRatio.toFixed(1)}x 突破颈线 ${breakoutContext.necklinePrice.toFixed(precision)}，现价距颈线仅 ${breakoutContext.distanceFromNecklineAtr.toFixed(2)}×ATR，豁免溢价禁追锁；止损紧放起爆阳线底部 ${stopLossPrice.toFixed(precision)}`
+          : headroomBlocked && headroomWarning
+            ? headroomWarning
+            : entryMode === 'PULLBACK_LIMIT' && isHighAcceptance
+              ? `高位贴 EMA9 缩量蓄力不跌，已动态上移回踩买点至 ${entryPrice.toFixed(precision)}（${entryBasis}）；仍禁追高且未触及上方大级别空OB前严禁摸顶做空`
+              : entryMode === 'PULLBACK_LIMIT'
+                ? `方向偏多但现价偏高，请用限价挂单在 ${entryPrice.toFixed(precision)}（${entryBasis}）耐心等回踩，切勿市价追高`
+                : mtfConstraint
+                  ? mtfConstraint.warning
+                  : `适合作为弱势标的减仓后的强势轮动切换备选，止损参考${stopBasis}`,
       entryMode,
       entryBasis,
       stopBasis,
@@ -2280,6 +2882,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       lowVolumeWarning,
       mtfConstraint,
       vpvrContext,
+      breakoutContext,
+      aggressiveEntryTier,
       acceptanceState: ict.acceptanceState,
       acceptanceNote: ict.acceptanceNote,
       sessionTag,
@@ -2298,11 +2902,13 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       timeframe,
       kind: 'LONG_OPPORTUNITY',
       severity:
-        entryMode === 'PULLBACK_LIMIT' || mtfConstraint || headroomBlocked
-          ? 'MEDIUM'
-          : locationAdjustedScore >= 76
-            ? 'HIGH'
-            : 'MEDIUM',
+        entryMode === 'MOMENTUM_BREAKOUT'
+          ? 'HIGH'
+          : entryMode === 'PULLBACK_LIMIT' || mtfConstraint || headroomBlocked
+            ? 'MEDIUM'
+            : locationAdjustedScore >= 76
+              ? 'HIGH'
+              : 'MEDIUM',
       score: locationAdjustedScore,
       timestamp: nowSec,
       currentPrice: roundPrice(currentPrice, precision),
@@ -2313,34 +2919,40 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       volumeSpikeRatio,
       rsi14: rsiNow !== null ? Number(rsiNow.toFixed(1)) : null,
       headline:
-        headroomBlocked
-          ? `${symbol} 头顶近压拦截 · 禁止现价追多，建议等回踩挂单 ${entryPrice.toFixed(precision)}`
-          : isFarHighAcceptance
-            ? `${symbol} 高位强势蓄力（溢价 ${Math.round(dealingPct)}%）· 回踩位偏远 (-${pullbackDistFromSpotPct.toFixed(1)}%)，建议空仓观望`
-            : entryMode === 'PULLBACK_LIMIT' && isHighAcceptance
-              ? `${symbol} 高位强势蓄力（以横代跌 · 溢价 ${Math.round(dealingPct)}%）· 近端挂单 ${entryPrice.toFixed(precision)}`
-              : entryMode === 'PULLBACK_LIMIT'
-                ? `${symbol} 多头趋势但处溢价高位 (${Math.round(dealingPct)}%) · 建议等回踩挂单 ${entryPrice.toFixed(precision)}`
-                : mtfConstraint
-                  ? `${symbol} 短周期顺势观察（受 ${mtfConstraint.higherTimeframe} 约束）· 参考买点 ${entryPrice.toFixed(precision)}`
-                  : `${symbol} 出现顺势做多机会 · 参考买点 ${entryPrice.toFixed(precision)}`,
+        entryMode === 'MOMENTUM_BREAKOUT' && breakoutContext
+          ? `${symbol} 🚀 放量突破现价跟进 · 突破颈线 ${breakoutContext.necklinePrice.toFixed(precision)}`
+          : headroomBlocked
+            ? `${symbol} 头顶近压拦截 · 禁止现价追多，建议等回踩挂单 ${entryPrice.toFixed(precision)}`
+            : isFarHighAcceptance
+              ? `${symbol} 高位强势蓄力（溢价 ${Math.round(dealingPct)}%）· 回踩位偏远 (-${pullbackDistFromSpotPct.toFixed(1)}%)，建议空仓观望`
+              : entryMode === 'PULLBACK_LIMIT' && isHighAcceptance
+                ? `${symbol} 高位强势蓄力（以横代跌 · 溢价 ${Math.round(dealingPct)}%）· 近端挂单 ${entryPrice.toFixed(precision)}`
+                : entryMode === 'PULLBACK_LIMIT'
+                  ? `${symbol} 多头趋势但处溢价高位 (${Math.round(dealingPct)}%) · 建议等回踩挂单 ${entryPrice.toFixed(precision)}`
+                  : mtfConstraint
+                    ? `${symbol} 短周期顺势观察（受 ${mtfConstraint.higherTimeframe} 约束）· 参考买点 ${entryPrice.toFixed(precision)}`
+                    : `${symbol} 出现顺势做多机会 · 参考买点 ${entryPrice.toFixed(precision)}`,
       summary:
-        headroomBlocked && headroomWarning
-          ? `${headroomWarning}。${stopBasis} ${stopLossPrice.toFixed(precision)}，分批止盈 TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`
-          : isFarHighAcceptance
-            ? `${ict.acceptanceNote ?? '高位强势蓄力（以横代跌）'} 当前下方结构支撑 (${entryPrice.toFixed(precision)}) 距现价超 ${pullbackDistFromSpotPct.toFixed(1)}%，不构成近端买点；建议空仓观望或仅设触价提醒，严禁高位追多或摸顶做空。`
-            : entryMode === 'PULLBACK_LIMIT' && isHighAcceptance
-              ? `${ict.acceptanceNote ?? '高位强势蓄力（以横代跌）'} 近端限价买点 ${entryBasis}（${entryPrice.toFixed(precision)}），${stopBasis} ${stopLossPrice.toFixed(precision)}，分批止盈 TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`
-              : entryMode === 'PULLBACK_LIMIT'
-                ? `趋势转多但当前处于溢价高位（不宜追高），已自动将限价买点下移至 ${entryBasis}（${entryPrice.toFixed(precision)}），${stopBasis} ${stopLossPrice.toFixed(precision)}，分批止盈 TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)。`
-                : `多头结构共振（50/50 综合盈亏比 ${blendedRr}:1），${stopBasis} ${stopLossPrice.toFixed(precision)}，TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`,
+        entryMode === 'MOMENTUM_BREAKOUT' && breakoutContext
+          ? `【真突破豁免溢价锁】窄幅布林收口蓄力后放量 ${breakoutContext.breakoutVolumeRatio.toFixed(1)}x 突破${breakoutContext.necklineBasis} (${breakoutContext.necklinePrice.toFixed(precision)})，偏离仅 ${breakoutContext.distanceFromNecklineAtr.toFixed(2)}×ATR（起爆前两根允许现价跟进），止损紧贴阳线底部 ${stopLossPrice.toFixed(precision)}，TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`
+          : headroomBlocked && headroomWarning
+            ? `${headroomWarning}。${stopBasis} ${stopLossPrice.toFixed(precision)}，分批止盈 TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`
+            : isFarHighAcceptance
+              ? `${ict.acceptanceNote ?? '高位强势蓄力（以横代跌）'} 当前下方结构支撑 (${entryPrice.toFixed(precision)}) 距现价超 ${pullbackDistFromSpotPct.toFixed(1)}%，不构成近端买点；建议空仓观望或仅设触价提醒，严禁高位追多或摸顶做空。`
+              : entryMode === 'PULLBACK_LIMIT' && isHighAcceptance
+                ? `${ict.acceptanceNote ?? '高位强势蓄力（以横代跌）'} 近端限价买点 ${entryBasis}（${entryPrice.toFixed(precision)}），${stopBasis} ${stopLossPrice.toFixed(precision)}，分批止盈 TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`
+                : entryMode === 'PULLBACK_LIMIT'
+                  ? `趋势转多但当前处于溢价高位（不宜追高），已自动将限价买点下移至 ${entryBasis}（${entryPrice.toFixed(precision)}），${stopBasis} ${stopLossPrice.toFixed(precision)}，分批止盈 TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)。`
+                  : `多头结构共振（50/50 综合盈亏比 ${blendedRr}:1），${stopBasis} ${stopLossPrice.toFixed(precision)}，TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`,
       reasons: finalLongReasons.slice(0, 4),
       actionLabel:
-        isFarHighAcceptance
-          ? '空仓观望（或设回踩提醒）'
-          : entryMode === 'PULLBACK_LIMIT'
-            ? `预填回调限价单 (${entryPrice.toFixed(precision)})`
-            : '切换并预填限价买单',
+        entryMode === 'MOMENTUM_BREAKOUT'
+          ? '🚀 放量突破现价跟进'
+          : isFarHighAcceptance
+            ? '空仓观望（或设回踩提醒）'
+            : entryMode === 'PULLBACK_LIMIT'
+              ? `预填回调限价单 (${entryPrice.toFixed(precision)})`
+              : '切换并预填限价买单',
       tradeSetup: {
         direction: 'BUY',
         entryPrice,
@@ -2363,6 +2975,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         lowVolumeWarning,
         mtfConstraint,
         vpvrContext,
+        breakoutContext,
+        aggressiveEntryTier,
         acceptanceState: ict.acceptanceState,
         acceptanceNote: ict.acceptanceNote,
         sessionTag,
@@ -2472,10 +3086,274 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     });
   }
 
+  // Compute memoized live benchmark metrics for active strategy on current candles
+  const activeBench =
+    candles.length >= 40
+      ? getActiveStrategyBenchmark(symbol, timeframe, candles, activeMode, strategyConfig)
+      : null;
+
+  const buildChecklistAndPlainSummary = (
+    sig: RadarSignalItem
+  ): { plainSummary: string; checklist: RadarChecklistItem[] } => {
+    const setup = sig.tradeSetup;
+    const isLong = setup?.direction === 'BUY' || sig.kind === 'LONG_OPPORTUNITY' || sig.kind === 'ADD_ZONE_READY';
+    const isShort = setup?.direction === 'SELL' || sig.kind === 'SHORT_OPPORTUNITY';
+    const items: RadarChecklistItem[] = [];
+
+    // Dedicated Holding Management Checklist & Plain-Language Summary for REDUCE_RISK / PROFIT_PROTECT
+    // (Never show misleading new-entry R:R checks like "0.79R < 1.0R" on a holding trim card!)
+    if ((sig.kind === 'REDUCE_RISK' || sig.kind === 'PROFIT_PROTECT') && sig.holdingContext) {
+      const hc = sig.holdingContext;
+      const isShortHold = hc.side === 'SHORT';
+      const pnlPctText =
+        hc.unrealizedPnlPct !== null
+          ? `${hc.unrealizedPnlPct >= 0 ? '+' : ''}${hc.unrealizedPnlPct.toFixed(2)}%`
+          : '未知';
+      const pnlUsdText =
+        hc.unrealizedPnlUsd !== null && hc.unrealizedPnlUsd !== undefined
+          ? ` (${hc.unrealizedPnlUsd >= 0 ? '+' : '-'}$${Math.abs(hc.unrealizedPnlUsd).toFixed(2)})`
+          : '';
+      const weightText =
+        hc.positionWeightPct !== null && hc.positionWeightPct !== undefined
+          ? `占总权益 ${hc.positionWeightPct.toFixed(1)}%`
+          : `市值约 $${(hc.marketValueUsd ?? hc.quantity * currentPrice).toFixed(0)}`;
+      const eqImpactText =
+        hc.equityImpactPct !== null && hc.equityImpactPct !== undefined
+          ? `，影响总权益 ${hc.equityImpactPct >= 0 ? '+' : ''}${hc.equityImpactPct.toFixed(2)}%`
+          : '';
+
+      // 1. Holding & Exposure Weight Check
+      items.push({
+        status:
+          sig.kind === 'PROFIT_PROTECT'
+            ? 'PASS'
+            : hc.positionWeightPct !== null && hc.positionWeightPct !== undefined && hc.positionWeightPct >= 18
+              ? 'WARN'
+              : 'PASS',
+        label: '持仓与仓位占比',
+        detail: `当前${isShortHold ? '空仓' : '多仓'} ${hc.quantity} 份（${weightText}），均价 ${
+          hc.avgCostPrice !== null ? hc.avgCostPrice.toFixed(precision) : '—'
+        }，浮盈亏 ${pnlPctText}${pnlUsdText}${eqImpactText}`,
+      });
+
+      // 2. Historical Order & Trim Cooldown Audit
+      const hasHistoryTrim = Boolean(hc.lastTrimTimeSec && hc.lastTrimPrice);
+      const hrsAgo = hc.lastTrimTimeSec ? Math.max(1, Math.round((nowSec - hc.lastTrimTimeSec) / 3600)) : null;
+      items.push({
+        status: hasHistoryTrim ? 'WAIT' : 'PASS',
+        label: '历史加减仓核验',
+        detail: hasHistoryTrim
+          ? `近 ${hrsAgo}h 曾于 ${hc.lastTrimPrice!.toFixed(precision)} 减仓${hc.lastTrimQty ? ` ${hc.lastTrimQty} 份` : ''}（近72h共 ${hc.recentTrimCount72h ?? 1} 次），因价格再度破位触发二段减仓`
+          : `近期无重复减仓记录且无大额在途${isShortHold ? '平空' : '卖出'}挂单，符合首次触发条件`,
+      });
+
+      // 3. Technical / Risk Trigger Condition
+      items.push({
+        status: sig.kind === 'PROFIT_PROTECT' ? 'PASS' : 'WARN',
+        label: sig.kind === 'PROFIT_PROTECT' ? '阻力区锁利触发' : '破位 / 回撤触发条件',
+        detail: sig.reasons.slice(0, 2).join('；') || sig.headline,
+      });
+
+      // 4. Recommended Position Sizing Plan (Trim Qty + Remaining Qty + Hard Exit)
+      const trimQty = hc.suggestedTrimQty ?? 0;
+      const remQty = hc.remainingQty ?? Math.max(0, Number((hc.quantity - trimQty).toFixed(4)));
+      const targetWtText =
+        hc.targetWeightPct !== null && hc.targetWeightPct !== undefined
+          ? `（仓位降至 ${hc.targetWeightPct.toFixed(1)}%）`
+          : '';
+      const exitFloor = hc.hardExitPrice ?? hc.breakevenStopPrice ?? hc.recoveryLevel;
+      items.push({
+        status: 'PASS',
+        label: '推荐仓位调整方案',
+        detail:
+          sig.kind === 'PROFIT_PROTECT'
+            ? `先${isShortHold ? '平空' : '卖出'} ${trimQty} 份 (${hc.suggestedTrimPct ?? 50}%，落袋 ~$${(hc.releasedCapitalUsd ?? 0).toFixed(0)})，保留 ${remQty} 份${targetWtText}并推保本止损至 ${exitFloor ? exitFloor.toFixed(precision) : '成本位'}`
+            : `建议${isShortHold ? '平空' : '卖出'} ${trimQty} 份 (${hc.suggestedTrimPct ?? 30}%，释放 ~$${(hc.releasedCapitalUsd ?? 0).toFixed(0)})，留仓 ${remQty} 份${targetWtText}；${
+                exitFloor ? `${isShortHold ? '站上' : '跌破'} ${exitFloor.toFixed(precision)} 彻底离场` : '严控回撤'
+              }`,
+      });
+
+      const plainSummary =
+        sig.kind === 'PROFIT_PROTECT'
+          ? `当前${isShortHold ? '空单' : '多单'}浮盈 ${pnlPctText}${pnlUsdText}（${weightText}）且已进入强压力区，建议先止盈 ${trimQty} 份 (${hc.suggestedTrimPct ?? 50}%)，剩余 ${remQty} 份推保本至 ${exitFloor ? exitFloor.toFixed(precision) : '成本位'}。`
+          : `当前持仓 ${hc.quantity} 份（${weightText}，浮亏 ${pnlPctText}${pnlUsdText}），已核验历史订单未重复触发；建议先减仓 ${trimQty} 份 (${hc.suggestedTrimPct ?? 30}%，释放 ~$${(hc.releasedCapitalUsd ?? 0).toFixed(0)})，留仓 ${remQty} 份${targetWtText}，若${isShortHold ? '突破' : '跌破'} ${exitFloor ? exitFloor.toFixed(precision) : '风控线'} 则清仓止损。`;
+
+      return { plainSummary, checklist: items.slice(0, 5) };
+    }
+
+    // 1. Trend & Mode Core Rule Check
+    if (activeMode === 'ICT_PRICE_ACTION') {
+      const biasMatch = (isLong && ict.bias === 'BULLISH') || (isShort && ict.bias === 'BEARISH');
+      items.push({
+        status: biasMatch ? 'PASS' : 'WAIT',
+        label: '纯 ICT 结构方向',
+        detail:
+          ict.bias === 'BULLISH'
+            ? `结构看涨${recentBullStruct ? ' · 近期出现看涨突破' : ''}`
+            : ict.bias === 'BEARISH'
+              ? `结构看跌${recentBearStruct ? ' · 近期出现看跌跌破' : ''}`
+              : '结构震荡，等待明确 BOS/CHoCH 突破',
+      });
+    } else if (activeMode === 'MA_ONLY') {
+      const maAligned = (isLong && maBullish && aboveSlowMa) || (isShort && maBearish && belowSlowMa);
+      items.push({
+        status: maAligned ? 'PASS' : 'WAIT',
+        label: `双均线趋势 (${strategyConfig.maType}${strategyConfig.fastPeriod}/${strategyConfig.slowPeriod})`,
+        detail: maBullish
+          ? `快线在慢线上方${freshGoldenCross ? '（刚金叉）' : '，多头顺势'}`
+          : maBearish
+            ? `快线在慢线下方${freshDeathCross ? '（刚死叉）' : '，空头压制'}`
+            : '均线缠绕，等待金叉/死叉方向确认',
+      });
+    } else if (activeMode === 'SWING_VOL_TREND') {
+      const breakoutOk = (isLong && (keltnerBullBreak || (maBullish && aboveSlowMa))) || (isShort && (keltnerBearBreak || (maBearish && belowSlowMa)));
+      items.push({
+        status: breakoutOk ? 'PASS' : 'WAIT',
+        label: '波动率通道 & 趋势',
+        detail: keltnerBullBreak
+          ? `已放量突破上轨 ${keltnerUpper.toFixed(precision)}，启动吊灯跟踪`
+          : keltnerBearBreak
+            ? `跌破下轨 ${keltnerLower.toFixed(precision)}，趋势转弱`
+            : `仍在通道 (${keltnerLower.toFixed(precision)}–${keltnerUpper.toFixed(precision)}) 内蓄势`,
+      });
+    } else {
+      // INTRADAY_ICT_SNIPER or MA_ICT_CONFLUENCE
+      const emaAligned =
+        ema200Now === null
+          ? isLong
+            ? maBullish
+            : maBearish
+          : isLong
+            ? htfEma200Bullish
+            : htfEma200Bearish;
+      items.push({
+        status: emaAligned ? 'PASS' : isSniperMode ? 'WARN' : 'WAIT',
+        label: isSniperMode ? 'EMA200 顺势锁' : '趋势共振方向',
+        detail:
+          ema200Now !== null
+            ? currentPrice >= ema200Now
+              ? `现价站稳大周期均线 (${ema200Now.toFixed(precision)}) 上方，主趋势偏多`
+              : `现价处于大周期均线 (${ema200Now.toFixed(precision)}) 下方，主趋势偏空`
+            : maBullish
+              ? '短中均线多头排列，方向偏多'
+              : '短中均线偏空，注意反弹压力',
+      });
+    }
+
+    // 2. Entry Location & Patience Check
+    if (setup) {
+      const distPct = currentPrice > 0 ? (Math.abs(currentPrice - setup.entryPrice) / currentPrice) * 100 : 0;
+      if (setup.entryMode === 'MOMENTUM_BREAKOUT' && setup.breakoutContext) {
+        const bc = setup.breakoutContext;
+        items.push({
+          status: 'PASS',
+          label: '蓄力点火突破（豁免溢价锁）',
+          detail: `前12根布林收口蓄力 (${Math.round(bc.squeezeRatio * 100)}%)，放量 ${bc.breakoutVolumeRatio.toFixed(1)}x 突破 ${bc.necklinePrice.toFixed(precision)}，偏离仅 ${bc.distanceFromNecklineAtr.toFixed(2)}×ATR（≤0.8×ATR 允许现价跟进）`,
+        });
+      } else if (setup.entryMode === 'PULLBACK_LIMIT') {
+        items.push({
+          status: distPct <= 0.35 ? 'PASS' : 'WAIT',
+          label: distPct <= 0.35 ? '临近挂单击球区' : '入场位置（防追高）',
+          detail:
+            distPct <= 0.35
+              ? `已回踩至 ${setup.entryPrice.toFixed(precision)} 附近（偏离仅 ${distPct.toFixed(2)}%），可按计划分批挂单`
+              : setup.aggressiveEntryTier
+                ? `稳健档等回踩 ${setup.entryPrice.toFixed(precision)}（-${distPct.toFixed(2)}%）；怕踏空可切换激进顺势档贴 EMA9 (${setup.aggressiveEntryTier.entryPrice.toFixed(precision)}) 浅接`
+                : `现价偏离理想回踩位 ${distPct.toFixed(2)}%，耐心等跌到 ${setup.entryPrice.toFixed(precision)} 再接，不市价追单`,
+        });
+      } else {
+        items.push({
+          status: 'PASS',
+          label: '入场位置合理',
+          detail: `当前靠近参考位 ${setup.entryPrice.toFixed(precision)}（${setup.entryBasis ?? '结构支撑/阻力带'}）`,
+        });
+      }
+
+      // 3. TP1 Headroom & R:R Check
+      const tp1R = setup.tp1Rr ?? setup.riskRewardRatio;
+      items.push({
+        status: tp1R >= 1.0 ? 'PASS' : tp1R >= 0.8 ? 'WAIT' : 'WARN',
+        label: '第一止盈空间',
+        detail:
+          tp1R >= 1.0
+            ? `第一目标 ${setup.tp1Price ? setup.tp1Price.toFixed(precision) : setup.targetPrice.toFixed(precision)} 盈亏比 ${tp1R.toFixed(2)}R（综合 ${setup.riskRewardRatio.toFixed(2)}R），空间充足`
+            : `前方阻力偏近，第一目标仅 ${tp1R.toFixed(2)}R（< 1.0R），建议轻仓或等更深回踩`,
+      });
+    }
+
+    // 4. Risk / MTF / Orderbook / Macro Warning Check
+    if (overlayVerdict.pauseShortTermLimits) {
+      items.push({
+        status: 'WARN',
+        label: '宏观静默避险',
+        detail: `${macroEventLabel || '重大宏观事件'}临近，暂停新挂短线单，防双向扫止损`,
+      });
+    } else if (setup?.mtfConstraint) {
+      items.push({
+        status: 'WARN',
+        label: `${setup.mtfConstraint.higherTimeframe} 跨周期警戒`,
+        detail: `大周期处于${setup.mtfConstraint.higherPremiumPct >= 65 ? `高位 (${setup.mtfConstraint.higherPremiumPct}%)` : `低位 (${setup.mtfConstraint.higherPremiumPct}%)`}，谨防洗盘扫损`,
+      });
+    } else if (orderbookTag) {
+      const obThinWarning = orderbookTag.includes('偏薄') && isLong;
+      items.push({
+        status: obThinWarning ? 'WARN' : 'PASS',
+        label: '盘口流动性状态',
+        detail: orderbookTag,
+      });
+    } else if (sig.kind === 'REDUCE_RISK' || sig.kind === 'PROFIT_PROTECT') {
+      items.push({
+        status: 'WARN',
+        label: '持仓风控触发',
+        detail: sig.headline,
+      });
+    }
+
+    // Plain-Chinese 1-sentence summary (no raw jargon walls)
+    let plainSummary = sig.summary;
+    if (sig.kind === 'LONG_OPPORTUNITY' && setup) {
+      if (setup.entryMode === 'MOMENTUM_BREAKOUT' && setup.breakoutContext) {
+        const bc = setup.breakoutContext;
+        plainSummary = `窄幅布林收口蓄力后刚刚放量 ${bc.breakoutVolumeRatio.toFixed(1)}x 突破 ${bc.necklinePrice.toFixed(precision)} 颈线（偏离仅 ${bc.distanceFromNecklineAtr.toFixed(2)}×ATR），已豁免溢价禁追锁，可直接现价跟进；止损紧贴起爆阳线底部 ${setup.stopLossPrice.toFixed(precision)}，涨到 ${(setup.tp1Price ?? setup.targetPrice).toFixed(precision)} 先落袋一半。`;
+      } else {
+        const waitClause =
+          setup.entryMode === 'PULLBACK_LIMIT'
+            ? setup.aggressiveEntryTier
+              ? `但现在价格偏高，稳健可等回踩 ${setup.entryPrice.toFixed(precision)} 挂单，怕踏空也可切换激进贴 EMA9 (${setup.aggressiveEntryTier.entryPrice.toFixed(precision)}) 浅接`
+              : `但现在价格偏高，别追多，等回踩到 ${setup.entryPrice.toFixed(precision)} 附近再挂单低吸`
+            : `价格已靠近 ${setup.entryPrice.toFixed(precision)} 支撑带，可按计划分批参与`;
+        const riskClause = setup.mtfConstraint
+          ? `核心风险是上方 ${setup.mtfConstraint.higherTimeframe} 周期偏高易洗盘，跌破 ${setup.stopLossPrice.toFixed(precision)} 必须止损`
+          : `跌破 ${setup.stopLossPrice.toFixed(precision)} 严格止损，涨到 ${(setup.tp1Price ?? setup.targetPrice).toFixed(precision)} 先落袋一半`;
+        plainSummary = `大方向偏多，${waitClause}；${riskClause}。`;
+      }
+    } else if (sig.kind === 'SHORT_OPPORTUNITY' && setup) {
+      const waitClause =
+        setup.entryMode === 'PULLBACK_LIMIT'
+          ? `耐心等反抽到 ${setup.entryPrice.toFixed(precision)} 阻力位再轻仓试空`
+          : `当前处于反抽承压位 ${setup.entryPrice.toFixed(precision)}，避免低位追空`;
+      plainSummary = `短线转弱偏空，${waitClause}；站上 ${setup.stopLossPrice.toFixed(precision)} 立即止损，看 ${(setup.tp1Price ?? setup.targetPrice).toFixed(precision)} 分批落袋。`;
+    } else if (sig.kind === 'ADD_ZONE_READY' && setup) {
+      plainSummary = `已接近左侧分批低吸区 ${setup.entryPrice.toFixed(precision)}，适合现货或波段分批接货；若有效跌破 ${setup.stopLossPrice.toFixed(precision)} 则放弃补仓。`;
+    } else if (sig.kind === 'REDUCE_RISK') {
+      plainSummary = `当前持仓风险偏高且走势转弱，建议先按计划减仓降风险，保住本金优先。`;
+    } else if (sig.kind === 'PROFIT_PROTECT') {
+      plainSummary = `持仓已有可观浮盈且短线靠近压力区，建议先落袋一部分并把剩余仓位止损推到保本位。`;
+    } else if (sig.kind === 'ANOMALY_MOVE') {
+      plainSummary =
+        volumeSpikeRatio >= 1.35
+          ? `盘面突然放量异动（${volumeSpikeRatio.toFixed(1)}x 均量），先切图确认真假突破，不要情绪化追单。`
+          : `结构位置出现关键异动（当前量能 ${volumeSpikeRatio.toFixed(1)}x 均量），先切图核对支撑/阻力得失，耐心等放量确认再动手。`;
+    }
+
+    return { plainSummary, checklist: items.slice(0, 5) };
+  };
+
   // Finalize signal annotations:
   // 1) Equity closed-session tagging (休市复盘 -> excluded from active badge count)
   // 2) Proximity Strike-Zone Heating (<= 0.35% from PULLBACK_LIMIT entry -> 🔥 临近击球区)
   // 3) Macro blackout pause warning on intraday setups
+  // 4) Plain-Chinese summary + Pilot Checklist + Active Strategy Live Benchmark
   const finalizedSignals: RadarSignalItem[] = signals
     .filter((sig) => {
       if (
@@ -2504,12 +3382,23 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       const inStrikeZone = Boolean(
         isPullbackEntry && strikeDistPct !== undefined && strikeDistPct <= 0.35 && !equitySession.closed
       );
+      const { plainSummary, checklist } = buildChecklistAndPlainSummary(sig);
       return {
         ...sig,
         strategyProfileId: strategyProfile?.id,
         strategyProfileName: strategyProfile?.name,
         strategySlot: strategyProfile?.slot,
-        strategyMode: strategyConfig.strategyMode ?? 'MA_ICT_CONFLUENCE',
+        strategyMode: activeMode,
+        plainSummary,
+        checklist,
+        strategyBenchmark: activeBench
+          ? {
+              winRatePct: activeBench.winRatePct,
+              profitFactor: activeBench.profitFactor,
+              totalTrades: activeBench.totalTrades,
+              totalReturnPct: activeBench.totalReturnPct,
+            }
+          : undefined,
         marketClosed: equitySession.closed,
         marketSessionNote: equitySession.note,
         inStrikeZone,
@@ -2524,6 +3413,133 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     addPlan,
     shortCandidate,
     longCandidate,
+  };
+}
+
+export interface StrategyChecklistSnapshot {
+  symbol: SymbolId;
+  timeframe: Timeframe;
+  strategyMode: StrategyMode;
+  currentPrice: number;
+  signalFired: boolean;
+  signalKind: RadarSignalItem['kind'] | 'WAIT_OBSERVE';
+  score: number;
+  plainSummary: string;
+  checklist: RadarChecklistItem[];
+  tradeSetup?: RadarSignalItem['tradeSetup'];
+  strategyBenchmark?: RadarSignalItem['strategyBenchmark'];
+}
+
+/**
+ * Evaluates a symbol & timeframe under a specific strategyMode and ALWAYS returns
+ * a plain-Chinese summary + 3–5 item Pilot Checklist (even when no signal fires),
+ * powering the `explain_strategy_checklist` Agent/MCP tool and diagnostics UI.
+ */
+export function buildStrategyChecklistSnapshot(
+  input: EvaluateSymbolRadarInput
+): StrategyChecklistSnapshot {
+  const evalRes = evaluateSymbolRadar(input);
+  const topSignal =
+    evalRes.signals.find((s) => s.kind === 'LONG_OPPORTUNITY' || s.kind === 'SHORT_OPPORTUNITY') ??
+    evalRes.signals[0];
+
+  const strategyMode: StrategyMode = input.strategyConfig.strategyMode ?? 'MA_ICT_CONFLUENCE';
+  const lastCandle = input.candles[input.candles.length - 1];
+  const currentPrice = input.livePrice ?? lastCandle?.close ?? 0;
+
+  if (topSignal) {
+    return {
+      symbol: input.symbol,
+      timeframe: input.timeframe,
+      strategyMode,
+      currentPrice: topSignal.currentPrice,
+      signalFired: true,
+      signalKind: topSignal.kind,
+      score: topSignal.score,
+      plainSummary: topSignal.plainSummary ?? topSignal.summary,
+      checklist: topSignal.checklist ?? [],
+      tradeSetup: topSignal.tradeSetup,
+      strategyBenchmark: topSignal.strategyBenchmark,
+    };
+  }
+
+  const closes = input.candles.map((c) => c.close);
+  const fastMa = (input.strategyConfig.maType === 'SMA' ? calculateSMA : calculateEMA)(
+    closes,
+    input.strategyConfig.fastPeriod
+  );
+  const slowMa = (input.strategyConfig.maType === 'SMA' ? calculateSMA : calculateEMA)(
+    closes,
+    input.strategyConfig.slowPeriod
+  );
+  const ema200 = calculateEMA(closes, 200);
+  const ict = analyzeIctPriceAction(input.candles, {
+    swingLookback: input.strategyConfig.ictSwingLookback ?? 3,
+  });
+  const idx = closes.length - 1;
+  const f = fastMa[idx];
+  const s = slowMa[idx];
+  const e200 = ema200[idx];
+  const precision = getSymbolMeta(input.symbol).precision;
+  const bench =
+    input.candles.length >= 40
+      ? getActiveStrategyBenchmark(input.symbol, input.timeframe, input.candles, strategyMode, input.strategyConfig)
+      : null;
+
+  const checklist: RadarChecklistItem[] = [];
+  if (strategyMode === 'ICT_PRICE_ACTION') {
+    checklist.push({
+      status: ict.bias === 'RANGING' ? 'WAIT' : 'PASS',
+      label: 'ICT 市场结构',
+      detail: `当前结构偏向 ${ict.bias === 'BULLISH' ? '看涨' : ict.bias === 'BEARISH' ? '看跌' : '震荡中性'}`,
+    });
+    checklist.push({
+      status: ict.activeBullishObs.length + ict.activeBullishFvgs.length > 0 ? 'PASS' : 'WAIT',
+      label: '未消耗 OB / FVG 区域',
+      detail: `多头区 ${ict.activeBullishObs.length} OB / ${ict.activeBullishFvgs.length} FVG，空头区 ${ict.activeBearishObs.length} OB / ${ict.activeBearishFvgs.length} FVG`,
+    });
+  } else if (strategyMode === 'MA_ONLY') {
+    checklist.push({
+      status: f !== null && s !== null && Math.abs(f - s) / Math.max(s, 1e-8) > 0.002 ? 'PASS' : 'WAIT',
+      label: `双均线 (${input.strategyConfig.maType}${input.strategyConfig.fastPeriod}/${input.strategyConfig.slowPeriod})`,
+      detail: f !== null && s !== null ? `快线 ${f.toFixed(precision)} vs 慢线 ${s.toFixed(precision)}` : '均线数据不足',
+    });
+  } else {
+    checklist.push({
+      status: e200 !== null ? (currentPrice >= e200 ? 'PASS' : 'WARN') : 'WAIT',
+      label: 'EMA200 大趋势过滤',
+      detail: e200 !== null ? `现价 ${currentPrice.toFixed(precision)} vs EMA200 ${e200.toFixed(precision)}` : 'K线不足 200 根',
+    });
+    checklist.push({
+      status: ict.bias === 'RANGING' ? 'WAIT' : 'PASS',
+      label: 'ICT 结构与区间位置',
+      detail: `结构 ${ict.bias} · 当前位于交易区间 ${Math.round(ict.dealingRange?.currentPricePct ?? 50)}%`,
+    });
+  }
+  checklist.push({
+    status: 'WAIT',
+    label: '触发阈值检查',
+    detail: '尚未达到高胜率开仓共振或盈亏比条件，建议空仓耐心等待回踩或突破确认',
+  });
+
+  return {
+    symbol: input.symbol,
+    timeframe: input.timeframe,
+    strategyMode,
+    currentPrice,
+    signalFired: false,
+    signalKind: 'WAIT_OBSERVE',
+    score: 0,
+    plainSummary: `当前 ${input.symbol} (${input.timeframe}) 暂未满足「${strategyMode}」的高确定性触发条件，先空仓观察，等待更清晰的结构确认或回踩位置。`,
+    checklist,
+    strategyBenchmark: bench
+      ? {
+          winRatePct: bench.winRatePct,
+          profitFactor: bench.profitFactor,
+          totalTrades: bench.totalTrades,
+          totalReturnPct: bench.totalReturnPct,
+        }
+      : undefined,
   };
 }
 

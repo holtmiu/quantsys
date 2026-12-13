@@ -6,9 +6,38 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   maxDailyDrawdownPct: 5.0,
   /** 0 means unlimited concurrent open positions unless explicitly configured in account settings */
   maxOpenPositions: 0,
+  maxEffectiveLeverage: 3.0,
+  maxSingleTradeRiskPct: 1.5,
   defaultStopLossPct: 3.5,
   defaultTakeProfitPct: 8.0,
 };
+
+/** One-click risk presets for Account Settings & Risk Control panels */
+export const RISK_CONFIG_PRESETS = {
+  STANDARD: {
+    ...DEFAULT_RISK_CONFIG,
+  },
+  LEVERAGED: {
+    maxPositionPct: 100,
+    maxOrderNotionalUsdt: 0,
+    maxDailyDrawdownPct: 15,
+    maxOpenPositions: 0,
+    maxEffectiveLeverage: 10,
+    maxSingleTradeRiskPct: 5,
+    defaultStopLossPct: 3.5,
+    defaultTakeProfitPct: 8.0,
+  },
+  UNRESTRICTED: {
+    maxPositionPct: 0,
+    maxOrderNotionalUsdt: 0,
+    maxDailyDrawdownPct: 0,
+    maxOpenPositions: 0,
+    maxEffectiveLeverage: 0,
+    maxSingleTradeRiskPct: 0,
+    defaultStopLossPct: 3.5,
+    defaultTakeProfitPct: 8.0,
+  },
+} as const satisfies Record<'STANDARD' | 'LEVERAGED' | 'UNRESTRICTED', RiskConfig>;
 
 /**
  * Pre-trade Risk Gate — validates every manual and automated strategy order
@@ -114,7 +143,10 @@ export function validateOrderRisk(params: {
   }
 
   // Opening order checks (Spot BUY, Futures OPEN_LONG, Futures OPEN_SHORT)
-  if (dailyPnlPct <= -Math.abs(riskConfig.maxDailyDrawdownPct)) {
+  if (
+    riskConfig.maxDailyDrawdownPct > 0 &&
+    dailyPnlPct <= -Math.abs(riskConfig.maxDailyDrawdownPct)
+  ) {
     return {
       approved: false,
       code: 'MAX_DAILY_DRAWDOWN_BREACHED',
@@ -123,7 +155,10 @@ export function validateOrderRisk(params: {
     };
   }
 
-  if (orderNotional > riskConfig.maxOrderNotionalUsdt) {
+  if (
+    riskConfig.maxOrderNotionalUsdt > 0 &&
+    orderNotional > riskConfig.maxOrderNotionalUsdt
+  ) {
     return {
       approved: false,
       code: 'MAX_ORDER_NOTIONAL_EXCEEDED',
@@ -174,9 +209,11 @@ export function validateOrderRisk(params: {
     accountEquityUsdt > 0 ? (projectedSymbolNotional / accountEquityUsdt) * 100 : 100;
 
   if (isFutures) {
-    // 1. Single-trade max stop-loss risk check (<= 1.5% of total account equity) when SL is defined
-    const MAX_SINGLE_TRADE_RISK_PCT = 1.5;
+    // 1. Single-trade max stop-loss risk check (default <= 1.5% of total account equity; 0 = unlimited)
+    const maxSingleTradeRiskPct =
+      riskConfig.maxSingleTradeRiskPct === undefined ? 1.5 : riskConfig.maxSingleTradeRiskPct;
     if (
+      maxSingleTradeRiskPct > 0 &&
       typeof order.stopLossPrice === 'number' &&
       Number.isFinite(order.stopLossPrice) &&
       order.stopLossPrice > 0 &&
@@ -184,61 +221,66 @@ export function validateOrderRisk(params: {
     ) {
       const stopLossUsd = Math.abs(order.price - order.stopLossPrice) * order.quantity;
       const stopLossRiskPct = (stopLossUsd / accountEquityUsdt) * 100;
-      if (stopLossRiskPct > MAX_SINGLE_TRADE_RISK_PCT + 1e-6) {
+      if (stopLossRiskPct > maxSingleTradeRiskPct + 1e-6) {
         return {
           approved: false,
           code: 'MAX_SINGLE_TRADE_RISK_EXCEEDED',
-          reason: `${order.symbol} 合约单笔止损风险达 ${stopLossRiskPct.toFixed(2)}%（预计亏 -$${stopLossUsd.toFixed(2)}），超出单笔最大风险上限 ${MAX_SINGLE_TRADE_RISK_PCT.toFixed(1)}% 权益，请用「以损定仓」缩减下单数量。`,
+          reason: `${order.symbol} 合约单笔止损风险达 ${stopLossRiskPct.toFixed(2)}%（预计亏 -$${stopLossUsd.toFixed(2)}），超出单笔最大风险上限 ${maxSingleTradeRiskPct.toFixed(1)}% 权益，可在账号设置放宽或用「以损定仓」缩减数量。`,
           projectedExposurePct,
         };
       }
     }
 
-    // 2. Total effective futures leverage across the entire account (<= 3.0x total equity)
-    const MAX_EFFECTIVE_FUTURES_LEVERAGE = 3.0;
-    const existingAllFuturesNotional = positions.reduce((sum, p) => {
-      if (p.marketType !== 'FUTURES') return sum;
-      const markPx = p.symbol === order.symbol ? order.price : p.avgEntryPrice;
-      return sum + Math.max(0, Math.abs(p.quantity) * markPx);
-    }, 0);
-    const pendingAllFuturesNotional = openOrders.reduce((sum, o) => {
-      if (o.status !== 'OPEN' || o.marketType !== 'FUTURES') return sum;
-      const oAction = o.futuresAction ?? (o.side === 'BUY' ? 'OPEN_LONG' : 'OPEN_SHORT');
-      const oIsReducing =
-        oAction === 'CLOSE_LONG' || oAction === 'CLOSE_SHORT' || Boolean(o.reduceOnly);
-      if (oIsReducing) return sum;
-      const oNotional =
-        Number.isFinite(o.notionalUsdt) && o.notionalUsdt > 0
-          ? o.notionalUsdt
-          : Math.max(0, o.quantity * o.price);
-      return sum + oNotional;
-    }, 0);
-    const projectedAllFuturesNotional =
-      existingAllFuturesNotional + pendingAllFuturesNotional + orderNotional;
-    const effectiveLeverage =
-      accountEquityUsdt > 0 ? projectedAllFuturesNotional / accountEquityUsdt : 99;
-    if (effectiveLeverage > MAX_EFFECTIVE_FUTURES_LEVERAGE + 1e-6) {
-      return {
-        approved: false,
-        code: 'MAX_FUTURES_LEVERAGE_EXCEEDED',
-        reason: `下单后账户合约总有效杠杆将达 ${effectiveLeverage.toFixed(2)}x（名义 $${projectedAllFuturesNotional.toFixed(0)} / 总权益 $${accountEquityUsdt.toFixed(0)}），超出安全上限 ${MAX_EFFECTIVE_FUTURES_LEVERAGE.toFixed(1)}x。`,
-        projectedExposurePct,
-      };
+    // 2. Total effective futures leverage across the entire account (default <= 3.0x; 0 = unlimited)
+    const maxEffectiveLeverage =
+      riskConfig.maxEffectiveLeverage === undefined ? 3.0 : riskConfig.maxEffectiveLeverage;
+    if (maxEffectiveLeverage > 0) {
+      const existingAllFuturesNotional = positions.reduce((sum, p) => {
+        if (p.marketType !== 'FUTURES') return sum;
+        const markPx = p.symbol === order.symbol ? order.price : p.avgEntryPrice;
+        return sum + Math.max(0, Math.abs(p.quantity) * markPx);
+      }, 0);
+      const pendingAllFuturesNotional = openOrders.reduce((sum, o) => {
+        if (o.status !== 'OPEN' || o.marketType !== 'FUTURES') return sum;
+        const oAction = o.futuresAction ?? (o.side === 'BUY' ? 'OPEN_LONG' : 'OPEN_SHORT');
+        const oIsReducing =
+          oAction === 'CLOSE_LONG' || oAction === 'CLOSE_SHORT' || Boolean(o.reduceOnly);
+        if (oIsReducing) return sum;
+        const oNotional =
+          Number.isFinite(o.notionalUsdt) && o.notionalUsdt > 0
+            ? o.notionalUsdt
+            : Math.max(0, o.quantity * o.price);
+        return sum + oNotional;
+      }, 0);
+      const projectedAllFuturesNotional =
+        existingAllFuturesNotional + pendingAllFuturesNotional + orderNotional;
+      const effectiveLeverage =
+        accountEquityUsdt > 0 ? projectedAllFuturesNotional / accountEquityUsdt : 99;
+      if (effectiveLeverage > maxEffectiveLeverage + 1e-6) {
+        return {
+          approved: false,
+          code: 'MAX_FUTURES_LEVERAGE_EXCEEDED',
+          reason: `下单后账户合约总有效杠杆将达 ${effectiveLeverage.toFixed(2)}x（名义 $${projectedAllFuturesNotional.toFixed(0)} / 总权益 $${accountEquityUsdt.toFixed(0)}），超出当前上限 ${maxEffectiveLeverage.toFixed(1)}x（可在账号设置放宽或设为不限制）。`,
+          projectedExposurePct,
+        };
+      }
     }
 
-    // 3. Per-symbol margin utilization check (margin = notional / leverage <= max(maxPositionPct, 50%))
-    const orderLev = Math.max(1, Number.isFinite(order.leverage) ? Number(order.leverage) : 1);
-    const projectedMarginPct = projectedExposurePct / orderLev;
-    const maxMarginPct = Math.max(riskConfig.maxPositionPct, 50);
-    if (projectedMarginPct > maxMarginPct + 1e-6) {
-      return {
-        approved: false,
-        code: 'MAX_POSITION_PCT_EXCEEDED',
-        reason: `${order.symbol} 合约占用保证金将达账户权益 ${projectedMarginPct.toFixed(1)}%（${orderLev}x 杠杆），超出单标的保证金上限 ${maxMarginPct.toFixed(1)}%。`,
-        projectedExposurePct,
-      };
+    // 3. Per-symbol margin utilization check (margin = notional / leverage <= max(maxPositionPct, 50%); 0 = unlimited)
+    if (riskConfig.maxPositionPct > 0) {
+      const orderLev = Math.max(1, Number.isFinite(order.leverage) ? Number(order.leverage) : 1);
+      const projectedMarginPct = projectedExposurePct / orderLev;
+      const maxMarginPct = Math.max(riskConfig.maxPositionPct, 50);
+      if (projectedMarginPct > maxMarginPct + 1e-6) {
+        return {
+          approved: false,
+          code: 'MAX_POSITION_PCT_EXCEEDED',
+          reason: `${order.symbol} 合约占用保证金将达账户权益 ${projectedMarginPct.toFixed(1)}%（${orderLev}x 杠杆），超出单标的保证金上限 ${maxMarginPct.toFixed(1)}%。`,
+          projectedExposurePct,
+        };
+      }
     }
-  } else if (projectedExposurePct > riskConfig.maxPositionPct) {
+  } else if (riskConfig.maxPositionPct > 0 && projectedExposurePct > riskConfig.maxPositionPct) {
     const pendingSuffix =
       pendingOpenOrdersNotional > 0
         ? `（含未成交挂单 $${pendingOpenOrdersNotional.toFixed(0)}）`

@@ -19,6 +19,7 @@ import {
   validateWalletTransfer,
 } from '../quant/walletTransfer';
 import { getSymbolMeta } from '../quant/marketGenerator';
+import { RISK_CONFIG_PRESETS } from '../quant/risk';
 import { UnifiedPnlLedgerPanel } from './UnifiedPnlLedgerPanel';
 import { Button } from './ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
@@ -732,164 +733,405 @@ export function AccountAssetsView({
         />
       )}
 
-      {sectionTab === 'settings' && riskDraft && onSaveRiskConfig && (
-        <Card data-testid="account-risk-settings-panel" className="max-w-3xl">
-          <CardHeader>
-            <div>
-              <CardTitle className="text-sm">账号下单与仓位风控偏好</CardTitle>
-              <CardDescription className="mt-0.5">
-                默认不限制最大并发持仓数；如需自行约束仓位或单笔金额上限，可在此随时调整。
-              </CardDescription>
-            </div>
-            <span className="text-[11px] font-mono text-[var(--qd-text-muted)]">
-              当前并发上限：{riskDraft.maxOpenPositions > 0 ? `${riskDraft.maxOpenPositions} 个标的` : '不限制'}
-            </span>
-          </CardHeader>
-          <CardContent className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-[var(--qd-border)] bg-[var(--qd-surface-alt)] px-4 py-3">
-              <div className="space-y-0.5">
-                <div className="text-xs font-semibold text-[var(--qd-text)]">
-                  最大并发持仓标的数上限
-                </div>
-                <p className="text-[11px] text-[var(--qd-text-muted)]">
-                  设为 0 表示完全不限制同时持有的标的个数，不再拦截新开仓委托。
-                </p>
+      {sectionTab === 'settings' && riskDraft && onSaveRiskConfig && (() => {
+        const effLev = riskDraft.maxEffectiveLeverage === undefined ? 3 : riskDraft.maxEffectiveLeverage;
+        const singleRisk = riskDraft.maxSingleTradeRiskPct === undefined ? 1.5 : riskDraft.maxSingleTradeRiskPct;
+        const isUnrestrictedPreset =
+          riskDraft.maxPositionPct === 0 &&
+          riskDraft.maxOrderNotionalUsdt === 0 &&
+          riskDraft.maxDailyDrawdownPct === 0 &&
+          riskDraft.maxOpenPositions === 0 &&
+          effLev === 0 &&
+          singleRisk === 0;
+        const isLeveragedPreset =
+          !isUnrestrictedPreset &&
+          riskDraft.maxOrderNotionalUsdt === 0 &&
+          riskDraft.maxPositionPct === 100 &&
+          effLev === 10 &&
+          singleRisk === 5;
+        const isStandardPreset =
+          riskDraft.maxPositionPct === 30 &&
+          riskDraft.maxOrderNotionalUsdt === 35000 &&
+          effLev === 3 &&
+          singleRisk === 1.5;
+
+        const applyPreset = (key: keyof typeof RISK_CONFIG_PRESETS, label: string) => {
+          const next: RiskConfig = {
+            ...RISK_CONFIG_PRESETS[key],
+            defaultStopLossPct: riskDraft.defaultStopLossPct,
+            defaultTakeProfitPct: riskDraft.defaultTakeProfitPct,
+          };
+          setRiskDraft(next);
+          onSaveRiskConfig(next);
+          setRiskSavedMsg(`已切换为「${label}」并即时生效至所有下单面板。`);
+        };
+
+        return (
+          <Card data-testid="account-risk-settings-panel" className="max-w-3xl">
+            <CardHeader>
+              <div>
+                <CardTitle className="text-sm">账号下单与仓位风控偏好</CardTitle>
+                <CardDescription className="mt-0.5">
+                  所有风控上限均支持设为 <span className="font-mono">0</span>（不限制）；想适当加杠杆或放开限制，直接点上方快捷模式即可一键生效。
+                </CardDescription>
               </div>
-              <div className="flex items-center gap-2">
+              <span className="text-[11px] font-mono text-[var(--qd-text-muted)] shrink-0">
+                总杠杆上限：{effLev > 0 ? `${effLev}x` : '不限制'}
+              </span>
+            </CardHeader>
+            <CardContent className="space-y-5">
+              {/* One-Click Risk Presets */}
+              <div
+                data-testid="risk-preset-selector"
+                className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+              >
+                <button
+                  type="button"
+                  data-testid="risk-preset-standard"
+                  onClick={() => applyPreset('STANDARD', '保守稳健 (3x)')}
+                  className={`text-left rounded-lg border px-3.5 py-2.5 transition-colors cursor-pointer ${
+                    isStandardPreset
+                      ? 'border-[var(--qd-accent)] bg-[var(--qd-accent-soft)]'
+                      : 'border-[var(--qd-border)] bg-[var(--qd-surface-alt)] hover:border-[var(--qd-border-strong)]'
+                  }`}
+                >
+                  <div className="text-xs font-semibold text-[var(--qd-text)]">保守稳健 (3x)</div>
+                  <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
+                    单标的 30% · 杠杆 3x · 单笔止损 1.5%
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  data-testid="risk-preset-leveraged"
+                  onClick={() => applyPreset('LEVERAGED', '进取杠杆 (10x)')}
+                  className={`text-left rounded-lg border px-3.5 py-2.5 transition-colors cursor-pointer ${
+                    isLeveragedPreset
+                      ? 'border-[var(--qd-accent)] bg-[var(--qd-accent-soft)]'
+                      : 'border-[var(--qd-border)] bg-[var(--qd-surface-alt)] hover:border-[var(--qd-border-strong)]'
+                  }`}
+                >
+                  <div className="text-xs font-semibold text-[var(--qd-text)]">进取杠杆 (10x)</div>
+                  <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
+                    单笔不限 · 保证金 100% · 总杠杆 10x · 止损 5%
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  data-testid="risk-preset-unrestricted"
+                  onClick={() => applyPreset('UNRESTRICTED', '自由不限 (全放开)')}
+                  className={`text-left rounded-lg border px-3.5 py-2.5 transition-colors cursor-pointer ${
+                    isUnrestrictedPreset
+                      ? 'border-[var(--qd-accent)] bg-[var(--qd-accent-soft)]'
+                      : 'border-[var(--qd-border)] bg-[var(--qd-surface-alt)] hover:border-[var(--qd-border-strong)]'
+                  }`}
+                >
+                  <div className="text-xs font-semibold text-[var(--qd-text)]">自由不限 (全放开)</div>
+                  <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
+                    关闭全部本地限额，完全按交易所保证金执行
+                  </div>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <label htmlFor="acct-max-eff-lev" className="text-xs text-[var(--qd-text-secondary)]">
+                      合约总有效杠杆上限 (x)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRiskDraft((d) => (d ? { ...d, maxEffectiveLeverage: effLev === 0 ? 10 : 0 } : d));
+                        setRiskSavedMsg(null);
+                      }}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                        effLev === 0
+                          ? 'bg-[var(--qd-accent)] text-white'
+                          : 'bg-[var(--qd-surface-alt)] text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                      }`}
+                    >
+                      {effLev === 0 ? '已不限' : '不限制'}
+                    </button>
+                  </div>
+                  <input
+                    id="acct-max-eff-lev"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={0.5}
+                    value={effLev}
+                    onChange={(e) => {
+                      const val = Math.max(0, Number(e.target.value) || 0);
+                      setRiskDraft((d) => (d ? { ...d, maxEffectiveLeverage: val } : d));
+                      setRiskSavedMsg(null);
+                    }}
+                    className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                  />
+                  <div className="text-[10px] text-[var(--qd-text-muted)]">
+                    {effLev === 0 ? '0 = 不限制合约总杠杆倍数' : `名义持仓总和 ≤ 总权益 ${effLev}x`}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <label htmlFor="acct-max-single-risk" className="text-xs text-[var(--qd-text-secondary)]">
+                      合约单笔止损风险上限 (%)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRiskDraft((d) => (d ? { ...d, maxSingleTradeRiskPct: singleRisk === 0 ? 5 : 0 } : d));
+                        setRiskSavedMsg(null);
+                      }}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                        singleRisk === 0
+                          ? 'bg-[var(--qd-accent)] text-white'
+                          : 'bg-[var(--qd-surface-alt)] text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                      }`}
+                    >
+                      {singleRisk === 0 ? '已不限' : '不限制'}
+                    </button>
+                  </div>
+                  <input
+                    id="acct-max-single-risk"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={0.5}
+                    value={singleRisk}
+                    onChange={(e) => {
+                      const val = Math.max(0, Number(e.target.value) || 0);
+                      setRiskDraft((d) => (d ? { ...d, maxSingleTradeRiskPct: val } : d));
+                      setRiskSavedMsg(null);
+                    }}
+                    className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                  />
+                  <div className="text-[10px] text-[var(--qd-text-muted)]">
+                    {singleRisk === 0 ? '0 = 不拦截宽止损或重仓合约单' : `单笔触发止损最多亏总权益 ${singleRisk}%`}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <label htmlFor="acct-max-pos-pct" className="text-xs text-[var(--qd-text-secondary)]">
+                      单标的仓位/保证金上限 (%)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRiskDraft((d) =>
+                          d ? { ...d, maxPositionPct: d.maxPositionPct === 0 ? 100 : 0 } : d
+                        );
+                        setRiskSavedMsg(null);
+                      }}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                        riskDraft.maxPositionPct === 0
+                          ? 'bg-[var(--qd-accent)] text-white'
+                          : 'bg-[var(--qd-surface-alt)] text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                      }`}
+                    >
+                      {riskDraft.maxPositionPct === 0 ? '已不限' : '不限制'}
+                    </button>
+                  </div>
+                  <input
+                    id="acct-max-pos-pct"
+                    type="number"
+                    min={0}
+                    max={500}
+                    value={riskDraft.maxPositionPct}
+                    onChange={(e) => {
+                      setRiskDraft((d) =>
+                        d ? { ...d, maxPositionPct: Math.min(500, Math.max(0, Number(e.target.value) || 0)) } : d
+                      );
+                      setRiskSavedMsg(null);
+                    }}
+                    className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                  />
+                  <div className="text-[10px] text-[var(--qd-text-muted)]">
+                    {riskDraft.maxPositionPct === 0 ? '0 = 不限制单标的仓位占比' : '现货按仓位占比，合约按占用保证金'}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <label htmlFor="acct-max-notional" className="text-xs text-[var(--qd-text-secondary)]">
+                      单笔下单上限 (USDT)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRiskDraft((d) =>
+                          d ? { ...d, maxOrderNotionalUsdt: d.maxOrderNotionalUsdt === 0 ? 35000 : 0 } : d
+                        );
+                        setRiskSavedMsg(null);
+                      }}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                        riskDraft.maxOrderNotionalUsdt === 0
+                          ? 'bg-[var(--qd-accent)] text-white'
+                          : 'bg-[var(--qd-surface-alt)] text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                      }`}
+                    >
+                      {riskDraft.maxOrderNotionalUsdt === 0 ? '已不限' : '不限制'}
+                    </button>
+                  </div>
+                  <input
+                    id="acct-max-notional"
+                    type="number"
+                    min={0}
+                    step={500}
+                    value={riskDraft.maxOrderNotionalUsdt}
+                    onChange={(e) => {
+                      setRiskDraft((d) =>
+                        d ? { ...d, maxOrderNotionalUsdt: Math.max(0, Number(e.target.value) || 0) } : d
+                      );
+                      setRiskSavedMsg(null);
+                    }}
+                    className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                  />
+                  <div className="text-[10px] text-[var(--qd-text-muted)]">
+                    {riskDraft.maxOrderNotionalUsdt === 0 ? '0 = 不限制单笔名义金额' : '超过此名义金额将拦单'}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <label htmlFor="acct-max-dd" className="text-xs text-[var(--qd-text-secondary)]">
+                      单日回撤熔断阈值 (%)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRiskDraft((d) =>
+                          d ? { ...d, maxDailyDrawdownPct: d.maxDailyDrawdownPct === 0 ? 10 : 0 } : d
+                        );
+                        setRiskSavedMsg(null);
+                      }}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                        riskDraft.maxDailyDrawdownPct === 0
+                          ? 'bg-[var(--qd-accent)] text-white'
+                          : 'bg-[var(--qd-surface-alt)] text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                      }`}
+                    >
+                      {riskDraft.maxDailyDrawdownPct === 0 ? '已关闭' : '不限制'}
+                    </button>
+                  </div>
+                  <input
+                    id="acct-max-dd"
+                    type="number"
+                    step="0.5"
+                    min={0}
+                    max={100}
+                    value={riskDraft.maxDailyDrawdownPct}
+                    onChange={(e) => {
+                      setRiskDraft((d) =>
+                        d ? { ...d, maxDailyDrawdownPct: Math.max(0, Number(e.target.value) || 0) } : d
+                      );
+                      setRiskSavedMsg(null);
+                    }}
+                    className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                  />
+                  <div className="text-[10px] text-[var(--qd-text-muted)]">
+                    {riskDraft.maxDailyDrawdownPct === 0 ? '0 = 关闭自动日回撤锁仓' : `当日亏损达 -${riskDraft.maxDailyDrawdownPct}% 停开新仓`}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-1">
+                    <label htmlFor="acct-max-open-pos" className="text-xs text-[var(--qd-text-secondary)]">
+                      最大并发持仓标的数
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRiskDraft((d) =>
+                          d ? { ...d, maxOpenPositions: d.maxOpenPositions === 0 ? 5 : 0 } : d
+                        );
+                        setRiskSavedMsg(null);
+                      }}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                        riskDraft.maxOpenPositions === 0
+                          ? 'bg-[var(--qd-accent)] text-white'
+                          : 'bg-[var(--qd-surface-alt)] text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                      }`}
+                    >
+                      {riskDraft.maxOpenPositions === 0 ? '已不限' : '不限制'}
+                    </button>
+                  </div>
+                  <input
+                    id="acct-max-open-pos"
+                    type="number"
+                    min={0}
+                    max={100}
+                    aria-label="最大并发持仓上限"
+                    value={riskDraft.maxOpenPositions}
+                    onChange={(e) => {
+                      const val = Math.max(0, Math.floor(Number(e.target.value) || 0));
+                      setRiskDraft((d) => (d ? { ...d, maxOpenPositions: val } : d));
+                      setRiskSavedMsg(null);
+                    }}
+                    className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                  />
+                  <div className="text-[10px] text-[var(--qd-text-muted)]">
+                    {riskDraft.maxOpenPositions === 0 ? '0 = 不限制同时持仓个数' : `最多同时持有 ${riskDraft.maxOpenPositions} 个标的`}
+                  </div>
+                </div>
+
+                <label className="space-y-1.5">
+                  <span className="block text-xs text-[var(--qd-text-secondary)]">默认止损比例 (%)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0.5}
+                    max={50}
+                    value={riskDraft.defaultStopLossPct}
+                    onChange={(e) => {
+                      setRiskDraft((d) =>
+                        d ? { ...d, defaultStopLossPct: Math.max(0.5, Number(e.target.value) || 0.5) } : d
+                      );
+                      setRiskSavedMsg(null);
+                    }}
+                    className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                  />
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="block text-xs text-[var(--qd-text-secondary)]">默认止盈比例 (%)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={1}
+                    max={200}
+                    value={riskDraft.defaultTakeProfitPct}
+                    onChange={(e) => {
+                      setRiskDraft((d) =>
+                        d ? { ...d, defaultTakeProfitPct: Math.max(1, Number(e.target.value) || 1) } : d
+                      );
+                      setRiskSavedMsg(null);
+                    }}
+                    className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
+                  />
+                </label>
+              </div>
+
+              <div className="flex items-center justify-between pt-2 border-t border-[var(--qd-border)]">
+                <span className="text-xs text-[var(--qd-up)]">
+                  {riskSavedMsg ?? ''}
+                </span>
                 <Button
-                  variant={riskDraft.maxOpenPositions === 0 ? 'primary' : 'secondary'}
-                  size="sm"
+                  variant="primary"
+                  size="md"
                   onClick={() => {
-                    setRiskDraft((d) => (d ? { ...d, maxOpenPositions: 0 } : d));
-                    setRiskSavedMsg(null);
+                    onSaveRiskConfig({ ...riskDraft });
+                    setRiskSavedMsg('已保存并即时生效至所有下单面板。');
                   }}
                 >
-                  不限制
+                  保存账号下单设置
                 </Button>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  aria-label="最大并发持仓上限"
-                  value={riskDraft.maxOpenPositions}
-                  onChange={(e) => {
-                    const val = Math.max(0, Math.floor(Number(e.target.value) || 0));
-                    setRiskDraft((d) => (d ? { ...d, maxOpenPositions: val } : d));
-                    setRiskSavedMsg(null);
-                  }}
-                  className="w-24 px-2.5 py-1.5 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
-                />
               </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              <label className="space-y-1.5">
-                <span className="block text-xs text-[var(--qd-text-secondary)]">单笔下单上限 (USDT)</span>
-                <input
-                  type="number"
-                  min={100}
-                  step={100}
-                  value={riskDraft.maxOrderNotionalUsdt}
-                  onChange={(e) => {
-                    setRiskDraft((d) =>
-                      d ? { ...d, maxOrderNotionalUsdt: Math.max(100, Number(e.target.value) || 100) } : d
-                    );
-                    setRiskSavedMsg(null);
-                  }}
-                  className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
-                />
-              </label>
-
-              <label className="space-y-1.5">
-                <span className="block text-xs text-[var(--qd-text-secondary)]">单标的最高仓位占比 (%)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={100}
-                  value={riskDraft.maxPositionPct}
-                  onChange={(e) => {
-                    setRiskDraft((d) =>
-                      d ? { ...d, maxPositionPct: Math.min(100, Math.max(1, Number(e.target.value) || 1)) } : d
-                    );
-                    setRiskSavedMsg(null);
-                  }}
-                  className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
-                />
-              </label>
-
-              <label className="space-y-1.5">
-                <span className="block text-xs text-[var(--qd-text-secondary)]">单日回撤熔断阈值 (%)</span>
-                <input
-                  type="number"
-                  step="0.5"
-                  min={0.5}
-                  max={50}
-                  value={riskDraft.maxDailyDrawdownPct}
-                  onChange={(e) => {
-                    setRiskDraft((d) =>
-                      d ? { ...d, maxDailyDrawdownPct: Math.max(0.5, Number(e.target.value) || 0.5) } : d
-                    );
-                    setRiskSavedMsg(null);
-                  }}
-                  className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
-                />
-              </label>
-
-              <label className="space-y-1.5">
-                <span className="block text-xs text-[var(--qd-text-secondary)]">默认止损比例 (%)</span>
-                <input
-                  type="number"
-                  step="0.5"
-                  min={0.5}
-                  max={50}
-                  value={riskDraft.defaultStopLossPct}
-                  onChange={(e) => {
-                    setRiskDraft((d) =>
-                      d ? { ...d, defaultStopLossPct: Math.max(0.5, Number(e.target.value) || 0.5) } : d
-                    );
-                    setRiskSavedMsg(null);
-                  }}
-                  className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
-                />
-              </label>
-
-              <label className="space-y-1.5">
-                <span className="block text-xs text-[var(--qd-text-secondary)]">默认止盈比例 (%)</span>
-                <input
-                  type="number"
-                  step="0.5"
-                  min={1}
-                  max={200}
-                  value={riskDraft.defaultTakeProfitPct}
-                  onChange={(e) => {
-                    setRiskDraft((d) =>
-                      d ? { ...d, defaultTakeProfitPct: Math.max(1, Number(e.target.value) || 1) } : d
-                    );
-                    setRiskSavedMsg(null);
-                  }}
-                  className="w-full px-3 py-2 rounded-md bg-[var(--qd-input-bg)] border border-[var(--qd-border-strong)] text-xs font-mono tabular-nums text-[var(--qd-text)] focus:outline-none focus:border-[var(--qd-accent)]"
-                />
-              </label>
-            </div>
-
-            <div className="flex items-center justify-between pt-2 border-t border-[var(--qd-border)]">
-              <span className="text-xs text-[var(--qd-up)]">
-                {riskSavedMsg ?? ''}
-              </span>
-              <Button
-                variant="primary"
-                size="md"
-                onClick={() => {
-                  onSaveRiskConfig({ ...riskDraft });
-                  setRiskSavedMsg('已保存并即时生效至所有下单面板。');
-                }}
-              >
-                保存账号下单设置
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
+            </CardContent>
+          </Card>
+        );
+      })()}
 
       {/* Main Two-Column Workbench: Transfer Form + Wallet Assets / History */}
       <div className={sectionTab === 'wallet' ? 'grid grid-cols-1 lg:grid-cols-12 gap-5 items-start' : 'hidden'}>

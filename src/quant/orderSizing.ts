@@ -483,9 +483,13 @@ export function computeExecutableOrderPlan(params: ComputeOrderPlanParams): Exec
   } else {
     // Opening buy/long/short: compute executable quantity from active wallet balance or risk-budget sizing
     const feeSafetyFactor = 0.97;
+    const maxNotionalCap =
+      Number.isFinite(maxOrderNotionalUsd) && maxOrderNotionalUsd > 0
+        ? maxOrderNotionalUsd * 0.95
+        : Number.POSITIVE_INFINITY;
     const maxBuyingPowerUsd = Math.min(
       activeWalletAvailableUsd * resolvedLeverage * feeSafetyFactor,
-      maxOrderNotionalUsd * 0.95
+      maxNotionalCap
     );
     const pct = Math.max(0.05, Math.min(1, allocationPct));
 

@@ -1069,6 +1069,320 @@ test('evaluateSymbolRadar wires evaluateDerivativesAndNewsOverlay to enforce vet
   }
 });
 
+test('REDUCE_RISK enforces trim cooldown, open exit coverage, portfolio weight sizing, and dedicated 4-item holding checklist', () => {
+  const candles = makeTrendCandles({ startPrice: 310, endPrice: 271.5, count: 90 });
+  const nowSec = candles[candles.length - 1].time;
+
+  // 1) Trim Cooldown Suppression: trimmed 10h ago at 276, price now 271.5 (-1.6% < 3.5% fresh breakdown threshold)
+  const cooledDown = evaluateSymbolRadar({
+    symbol: 'GOOGLB/USDT',
+    timeframe: '1d',
+    candles,
+    livePrice: 271.5,
+    change24hPct: -0.8,
+    holding: {
+      symbol: 'GOOGLB/USDT',
+      quantity: 0.9544,
+      avgCostPrice: 290.49,
+      side: 'LONG',
+      accountEquityUsd: 4242.64,
+      recentTrimCount72h: 1,
+      lastTrimTimeSec: nowSec - 10 * 3600,
+      lastTrimPrice: 276,
+      lastTrimQty: 0.31,
+    },
+    strategyConfig: TEST_STRATEGY,
+    nowSec,
+  });
+  assert.equal(
+    cooledDown.signals.some((s) => s.kind === 'REDUCE_RISK'),
+    false,
+    'Recent trim within cooldown without fresh >=3.5% incremental breakdown must suppress duplicate REDUCE_RISK'
+  );
+
+  // 2) Fresh Breakdown Re-Trigger (2nd-Stage Trim): trimmed 10h ago at 285, price broke -4.7% further to 271.5
+  const freshBreakdown = evaluateSymbolRadar({
+    symbol: 'GOOGLB/USDT',
+    timeframe: '1d',
+    candles,
+    livePrice: 271.5,
+    change24hPct: -2.4,
+    holding: {
+      symbol: 'GOOGLB/USDT',
+      quantity: 0.9544,
+      avgCostPrice: 290.49,
+      side: 'LONG',
+      accountEquityUsd: 4242.64,
+      recentTrimCount72h: 1,
+      lastTrimTimeSec: nowSec - 10 * 3600,
+      lastTrimPrice: 285,
+      lastTrimQty: 0.31,
+    },
+    strategyConfig: TEST_STRATEGY,
+    nowSec,
+  });
+  const secondStageSig = freshBreakdown.signals.find((s) => s.kind === 'REDUCE_RISK');
+  assert.ok(secondStageSig, 'Incremental >=3.5% breakdown below lastTrimPrice must trigger 2nd-stage REDUCE_RISK');
+  assert.ok(
+    secondStageSig.checklist?.some((c) => c.label === '历史加减仓核验' && c.detail.includes('二段减仓')),
+    'Checklist must reference prior trim in 历史加减仓核验'
+  );
+
+  // 3) Open Exit Order Coverage Suppression: resting sell limit already covers >= 40% of position
+  const coveredExit = evaluateSymbolRadar({
+    symbol: 'GOOGLB/USDT',
+    timeframe: '1d',
+    candles,
+    livePrice: 271.5,
+    change24hPct: -4.2,
+    holding: {
+      symbol: 'GOOGLB/USDT',
+      quantity: 0.9544,
+      avgCostPrice: 290.49,
+      side: 'LONG',
+      accountEquityUsd: 4242.64,
+      openExitOrderQty: 0.5,
+    },
+    strategyConfig: TEST_STRATEGY,
+    nowSec,
+  });
+  assert.equal(
+    coveredExit.signals.some((s) => s.kind === 'REDUCE_RISK'),
+    false,
+    'Resting exit limit covering >=40% of holding must suppress duplicate REDUCE_RISK'
+  );
+
+  // 4) Light residual holding (6.1% weight) vs Heavy holding (30% weight) sizing & dedicated holding checklist
+  const lightEval = evaluateSymbolRadar({
+    symbol: 'GOOGLB/USDT',
+    timeframe: '1d',
+    candles,
+    livePrice: 271.5,
+    change24hPct: -2.1,
+    holding: {
+      symbol: 'GOOGLB/USDT',
+      quantity: 0.9544,
+      avgCostPrice: 296.5, // -8.4% drawdown -> passes light-position confirmation
+      side: 'LONG',
+      accountEquityUsd: 4242.64,
+    },
+    strategyConfig: TEST_STRATEGY,
+    nowSec,
+  });
+  const heavyEval = evaluateSymbolRadar({
+    symbol: 'GOOGLB/USDT',
+    timeframe: '1d',
+    candles,
+    livePrice: 271.5,
+    change24hPct: -4.5,
+    holding: {
+      symbol: 'GOOGLB/USDT',
+      quantity: 4.8,
+      avgCostPrice: 296.5,
+      side: 'LONG',
+      accountEquityUsd: 4242.64,
+    },
+    strategyConfig: TEST_STRATEGY,
+    nowSec,
+  });
+
+  const lightSig = lightEval.signals.find((s) => s.kind === 'REDUCE_RISK');
+  const heavySig = heavyEval.signals.find((s) => s.kind === 'REDUCE_RISK');
+  assert.ok(lightSig && heavySig, 'Both confirmed light and heavy holdings should emit REDUCE_RISK');
+  assert.equal(lightSig.severity, 'HIGH', 'Light <=8% residual holding must cap severity at HIGH (not CRITICAL panic)');
+  assert.ok(lightSig.score <= 78, `Light holding score must be <= 78, got ${lightSig.score}`);
+  assert.equal(heavySig.severity, 'CRITICAL', 'Heavy ~30% holding breakdown should escalate to CRITICAL');
+  assert.ok(
+    (heavySig.holdingContext?.suggestedTrimPct ?? 0) > (lightSig.holdingContext?.suggestedTrimPct ?? 0),
+    'Heavy holding must recommend a larger trim percentage than light residual holding'
+  );
+  assert.ok((lightSig.holdingContext?.remainingQty ?? 0) > 0, 'Must compute explicit remainingQty');
+  assert.ok((lightSig.holdingContext?.targetWeightPct ?? 0) > 0, 'Must compute explicit targetWeightPct');
+  const labels = (lightSig.checklist ?? []).map((c) => c.label);
+  assert.ok(labels.includes('持仓与仓位占比'), 'Holding checklist must include 持仓与仓位占比');
+  assert.ok(labels.includes('历史加减仓核验'), 'Holding checklist must include 历史加减仓核验');
+  assert.ok(labels.includes('推荐仓位调整方案'), 'Holding checklist must include 推荐仓位调整方案');
+  assert.equal(
+    labels.includes('第一止盈空间'),
+    false,
+    'Holding trim checklist must NEVER show misleading new-entry 第一止盈空间 / 0.79R check'
+  );
+});
+
+test('MOMENTUM_BREAKOUT exempts >=65% premium chase lock on fresh post-squeeze volume ignition, and reverts to PULLBACK_LIMIT once extended > 0.8 ATR', () => {
+  // Build 1h ETH-style structure: wide initial volatility (bars 0..35) -> tight 14-bar Bollinger Squeeze at 1454..1468 -> volume ignition bar breaking 1468 to 1473
+  const candles: Candle[] = [];
+  const startSec = Date.UTC(2026, 2, 11, 0, 0, 0) / 1000;
+  for (let i = 0; i < 36; i++) {
+    // Wider prior swings below the 1468 neckline (like ETH climbing 1414 -> 1465 before squeezing at 1454..1468)
+    const close = 1424 + Math.sin(i * 0.45) * 20 + i * 0.6;
+    const open = i === 0 ? close - 3 : candles[i - 1].close;
+    candles.push({
+      time: startSec + i * 3600,
+      open,
+      high: Math.min(1466.5, Math.max(open, close) + 7),
+      low: Math.min(open, close) - 7,
+      close,
+      volume: 1000,
+    });
+  }
+  // 14-bar tight consolidation squeeze around 1458..1467 (boxHigh ~1468)
+  for (let i = 36; i < 50; i++) {
+    const close = 1462 + Math.sin(i * 0.9) * 3.5;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startSec + i * 3600,
+      open,
+      high: Math.min(1468, Math.max(open, close) + 2.2),
+      low: Math.max(1454, Math.min(open, close) - 2.2),
+      close,
+      volume: 850,
+    });
+  }
+  // Bar 50: Fresh volume ignition candle (2.4x volume) breaking 1468 neckline cleanly to 1474.5
+  const prevClose = candles[candles.length - 1].close;
+  candles.push({
+    time: startSec + 50 * 3600,
+    open: prevClose,
+    high: 1475.5,
+    low: 1463.0,
+    close: 1474.2,
+    volume: 2250, // ~2.5x pre-avg volume
+  });
+
+  // 1) Immediately at ignition (livePrice 1474.2, <= 0.8 ATR above 1468 neckline) -> MUST trigger MOMENTUM_BREAKOUT!
+  const ignitionRes = evaluateSymbolRadar({
+    symbol: 'ETH/USDT',
+    timeframe: '1h',
+    candles,
+    livePrice: 1474.2,
+    change24hPct: 1.8,
+    strategyConfig: TEST_STRATEGY,
+    nowSec: startSec + 50 * 3600,
+  });
+
+  assert.ok(ignitionRes.longCandidate, 'Fresh squeezed volume breakout must emit longCandidate');
+  assert.equal(
+    ignitionRes.longCandidate.entryMode,
+    'MOMENTUM_BREAKOUT',
+    'Post-squeeze >=1.6x volume breakout within <=0.8 ATR must exempt premium chase lock as MOMENTUM_BREAKOUT'
+  );
+  assert.ok(
+    ignitionRes.longCandidate.breakoutContext &&
+      ignitionRes.longCandidate.breakoutContext.breakoutVolumeRatio >= 1.6 &&
+      ignitionRes.longCandidate.breakoutContext.distanceFromNecklineAtr <= 0.8,
+    'breakoutContext must capture volume ratio >= 1.6x and neckline distance <= 0.8 ATR'
+  );
+  assert.ok(
+    ignitionRes.longCandidate.stopLossPrice < 1463.0 && ignitionRes.longCandidate.stopLossPrice > 1455,
+    `Tight stop must anchor right below ignition bar low (1463), got ${ignitionRes.longCandidate.stopLossPrice}`
+  );
+  const longSig = ignitionRes.signals.find((s) => s.kind === 'LONG_OPPORTUNITY');
+  assert.ok(longSig?.actionLabel.includes('放量突破'), `Expected breakout CTA label, got ${longSig?.actionLabel}`);
+  assert.ok(
+    longSig?.checklist?.some((c) => c.status === 'PASS' && c.label.includes('蓄力点火突破')),
+    'Checklist must show PASS 蓄力点火突破（豁免溢价锁）'
+  );
+
+  // 2) Anti-tailgate guard: once ETH has already flown far above neckline (1492, > 0.8 ATR above 1468),
+  //    MOMENTUM_BREAKOUT must NOT fire — it must fall back to PULLBACK_LIMIT!
+  const extendedCandles = [
+    ...candles,
+    {
+      time: startSec + 51 * 3600,
+      open: 1474.2,
+      high: 1497.8,
+      low: 1473.5,
+      close: 1492.0,
+      volume: 1500,
+    },
+  ];
+  const extendedRes = evaluateSymbolRadar({
+    symbol: 'ETH/USDT',
+    timeframe: '1h',
+    candles: extendedCandles,
+    livePrice: 1492.0,
+    change24hPct: 3.1,
+    strategyConfig: TEST_STRATEGY,
+    nowSec: startSec + 51 * 3600,
+  });
+  if (extendedRes.longCandidate) {
+    assert.equal(
+      extendedRes.longCandidate.entryMode,
+      'PULLBACK_LIMIT',
+      'Extended move > 0.8 ATR above neckline must revert to PULLBACK_LIMIT (no tailgating)'
+    );
+  }
+});
+
+test('strong unilateral climb / HIGH_ACCEPTANCE pullback exposes optional EMA9 aggressiveEntryTier alongside conservative structural entry', () => {
+  const candles: Candle[] = [];
+  const startTime = Date.UTC(2026, 2, 9, 14, 0, 0) / 1000;
+  for (let i = 0; i < 45; i++) {
+    const close = 47080 + Math.sin(i * 0.45) * 90;
+    const open = i === 0 ? 47080 : candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 900,
+      open,
+      high: Math.max(open, close) + 50,
+      low: Math.min(open, close) - 50,
+      close,
+      volume: 420,
+    });
+  }
+  for (let i = 45; i < 62; i++) {
+    const t = (i - 45) / 16;
+    const close = 47120 + t * 500;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 900,
+      open,
+      high: Math.max(open, close) + 45,
+      low: Math.min(open, close) - 35,
+      close,
+      volume: 160,
+    });
+  }
+  for (let i = 62; i < 72; i++) {
+    const close = 47625 + (i - 62) * 14;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 900,
+      open,
+      high: close + 22,
+      low: open - 18,
+      close,
+      volume: 95,
+    });
+  }
+
+  const lastBar = candles[candles.length - 1];
+  const res = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '15m',
+    candles,
+    livePrice: lastBar.close,
+    change24hPct: 1.9,
+    strategyConfig: TEST_STRATEGY,
+    nowSec: Date.UTC(2026, 2, 9, 16, 0, 0) / 1000,
+  });
+
+  const cand = res.longCandidate;
+  assert.ok(cand, 'Expected strong climb candidate');
+  assert.equal(cand.entryMode, 'PULLBACK_LIMIT');
+  assert.ok(cand.aggressiveEntryTier, 'Strong climb pullback should attach optional EMA9 aggressiveEntryTier');
+  assert.ok(
+    cand.aggressiveEntryTier.entryPrice > cand.entryPrice &&
+      cand.aggressiveEntryTier.entryPrice < lastBar.close,
+    `EMA9 aggressive tier (${cand.aggressiveEntryTier.entryPrice}) must sit between conservative entry (${cand.entryPrice}) and spot (${lastBar.close})`
+  );
+  assert.ok(
+    cand.aggressiveEntryTier.riskRewardRatio >= 1.1,
+    `EMA9 aggressive tier must keep healthy R:R >= 1.1, got ${cand.aggressiveEntryTier.riskRewardRatio}`
+  );
+});
+
+
 
 
 

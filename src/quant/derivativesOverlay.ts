@@ -326,16 +326,29 @@ export function evaluateDerivativesAndNewsOverlay(
         : null;
     const isRecentNewsFadeWindow = barsSinceEvent === null || (barsSinceEvent >= 0 && barsSinceEvent <= 8);
 
-    if (Math.abs(devAtr) >= 2.0) {
+    const isRecentPricedInWindow =
+      barsSinceEvent === null || (barsSinceEvent >= 0 && barsSinceEvent <= 24);
+    const eventPxStr =
+      latestAnchoredEvent.eventBarPrice >= 100
+        ? latestAnchoredEvent.eventBarPrice.toFixed(2)
+        : latestAnchoredEvent.eventBarPrice.toFixed(4);
+
+    if (isRecentPricedInWindow && Math.abs(devAtr) >= 2.0) {
       pricedInStatus = 'PRICED_IN_LOCK';
       if (devAtr >= 2.0) {
         vetoChaseLong = true;
         longScoreDelta -= 12;
-        pricedInNote = `已计价拦截：现价已高于 SA 事件价 +${devAtr.toFixed(1)}×ATR，禁止顺利好追高`;
+        pricedInNote =
+          eventPolarity === 'BEARISH'
+            ? `已计价拦截（利空不跌反涨）：现价已高于 SA 事件价 (${eventPxStr}) +${devAtr.toFixed(1)}×ATR，反拉幅度已大，禁止高位追多`
+            : `已计价拦截：现价已高于 SA 事件价 (${eventPxStr}) +${devAtr.toFixed(1)}×ATR，禁止顺势利好追高`;
       } else {
         vetoShort = true;
         shortScoreDelta -= 12;
-        pricedInNote = `已计价拦截：现价已低于 SA 事件价 ${devAtr.toFixed(1)}×ATR，禁止顺利空地板追空`;
+        pricedInNote =
+          eventPolarity === 'BULLISH'
+            ? `已计价拦截（利好见光死）：现价已低于 SA 事件价 (${eventPxStr}) ${devAtr.toFixed(1)}×ATR，跌幅已深，禁止低位地板追空`
+            : `已计价拦截：现价已低于 SA 事件价 (${eventPxStr}) ${devAtr.toFixed(1)}×ATR，禁止顺势利空地板追空`;
       }
       signals.push(pricedInNote);
     } else if (
@@ -347,11 +360,14 @@ export function evaluateDerivativesAndNewsOverlay(
       pricedInStatus = 'NEWS_FADE_RECLAIM';
       vetoShort = true;
       longScoreDelta += 10;
-      pricedInNote = `利空出尽收复：利空砸盘后价格已重新站回 SA 事件价 (${latestAnchoredEvent.eventBarPrice.toFixed(2)}) 上方，禁空并强化回踩多单 (+10分)`;
+      pricedInNote = `利空出尽收复：利空砸盘后价格已重新站回 SA 事件价 (${eventPxStr}) 上方，禁空并强化回踩多单 (+10分)`;
       signals.push(pricedInNote);
+    } else if (!isRecentPricedInWindow) {
+      pricedInStatus = 'EVENT_ACTIVE';
+      pricedInNote = `历史 SA 事件价 ${eventPxStr}（距今 ${barsSinceEvent} 根K线，当前偏离 ${devAtr >= 0 ? '+' : ''}${devAtr.toFixed(1)}×ATR，不拦截新趋势）`;
     } else {
       pricedInStatus = 'EVENT_ACTIVE';
-      pricedInNote = `SA 事件价锚定 ${latestAnchoredEvent.eventBarPrice.toFixed(2)}（偏离 ${devAtr >= 0 ? '+' : ''}${devAtr.toFixed(2)}×ATR，未超 2.0×ATR 追尾阈值）`;
+      pricedInNote = `SA 事件价锚定 ${eventPxStr}（偏离 ${devAtr >= 0 ? '+' : ''}${devAtr.toFixed(2)}×ATR，未超 2.0×ATR 追尾阈值）`;
     }
   }
 

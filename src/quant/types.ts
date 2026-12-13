@@ -705,10 +705,18 @@ export interface PositionRecord {
 }
 
 export interface RiskConfig {
+  /** Max single-symbol position ratio % (0 = unlimited; for futures governs margin % >= 50%) */
   maxPositionPct: number;
+  /** Max single-order notional in USDT (0 = unlimited) */
   maxOrderNotionalUsdt: number;
+  /** Max daily drawdown breaker % (0 = disabled) */
   maxDailyDrawdownPct: number;
+  /** Max concurrent open positions (0 = unlimited) */
   maxOpenPositions: number;
+  /** Max account-wide effective futures leverage (0 = unlimited, undefined defaults to 3.0x) */
+  maxEffectiveLeverage?: number;
+  /** Max single-trade futures stop-loss risk % of equity (0 = unlimited, undefined defaults to 1.5%) */
+  maxSingleTradeRiskPct?: number;
   defaultStopLossPct: number;
   defaultTakeProfitPct: number;
 }
@@ -972,7 +980,7 @@ export interface ChartRadarPlanProjection {
   targetPrice: number;
   cancelIfPriceExceeds?: number;
   riskRewardRatio: number;
-  entryMode?: 'DIRECT' | 'PULLBACK_LIMIT';
+  entryMode?: RadarEntryMode;
   tag?: string;
 }
 
@@ -1027,6 +1035,33 @@ export type RadarSignalKind =
 
 export type RadarSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM';
 
+export type RadarChecklistStatus = 'PASS' | 'WAIT' | 'WARN';
+
+export interface RadarChecklistItem {
+  status: RadarChecklistStatus;
+  label: string;
+  detail: string;
+}
+
+export interface StrategyBenchmarkRow {
+  strategyMode: StrategyMode;
+  name: string;
+  shortName: string;
+  category: 'SHORT_TERM' | 'LONG_TERM' | 'HYBRID';
+  winRatePct: number;
+  profitFactor: number;
+  totalReturnPct: number;
+  maxDrawdownPct: number;
+  sharpeRatio: number;
+  totalTrades: number;
+  longTrades: number;
+  longWinRatePct: number;
+  shortTrades: number;
+  shortWinRatePct: number;
+  isRecommendedForTf: boolean;
+  isActive: boolean;
+}
+
 export interface RadarHoldingInput {
   symbol: SymbolId;
   quantity: number;
@@ -1034,6 +1069,22 @@ export interface RadarHoldingInput {
   side?: 'LONG' | 'SHORT';
   marketValueUsd?: number;
   source?: 'LIVE' | 'PAPER';
+  /** Total account equity in USD for computing position weight & risk impact */
+  accountEquityUsd?: number;
+  /** Number of reducing (trim/close) fills on this symbol in the last 72h */
+  recentTrimCount72h?: number;
+  /** Unix timestamp (seconds) of the most recent reducing fill on this symbol */
+  lastTrimTimeSec?: number | null;
+  /** Average execution price of the most recent reducing fill */
+  lastTrimPrice?: number | null;
+  /** Quantity reduced in the most recent reducing fill */
+  lastTrimQty?: number | null;
+  /** Number of adding (open/buy) fills on this symbol in the last 72h */
+  recentAddCount72h?: number;
+  /** Unix timestamp (seconds) of the most recent adding fill */
+  lastAddTimeSec?: number | null;
+  /** Quantity already covered by resting open exit/reduce limit orders */
+  openExitOrderQty?: number;
 }
 
 export interface AddPositionTier {
@@ -1093,6 +1144,30 @@ export interface RadarVpvrContext {
   vacuumNote?: string;
 }
 
+export type RadarEntryMode = 'DIRECT' | 'PULLBACK_LIMIT' | 'MOMENTUM_BREAKOUT';
+
+export interface RadarBreakoutContext {
+  necklinePrice: number;
+  necklineBasis: string;
+  squeezeRatio: number;
+  breakoutVolumeRatio: number;
+  distanceFromNecklineAtr: number;
+  breakoutBarIndexOffset: 0 | 1;
+  headroomR: number;
+}
+
+export interface RadarAggressiveEntryTier {
+  label: string;
+  entryPrice: number;
+  stopLossPrice: number;
+  tp1Price: number;
+  tp2Price: number;
+  tp1Rr: number;
+  riskRewardRatio: number;
+  basis: string;
+  distanceFromSpotPct: number;
+}
+
 export interface RadarRotationCandidate {
   id: string;
   targetSymbol: SymbolId;
@@ -1117,7 +1192,7 @@ export interface RadarRotationCandidate {
   headline: string;
   reasons: string[];
   venueNote: string;
-  entryMode?: 'DIRECT' | 'PULLBACK_LIMIT';
+  entryMode?: RadarEntryMode;
   entryBasis?: string;
   stopBasis?: string;
   premiumPct?: number;
@@ -1128,6 +1203,8 @@ export interface RadarRotationCandidate {
   lowVolumeWarning?: string;
   mtfConstraint?: RadarMtfConstraint;
   vpvrContext?: RadarVpvrContext;
+  breakoutContext?: RadarBreakoutContext;
+  aggressiveEntryTier?: RadarAggressiveEntryTier;
   acceptanceState?: IctAcceptanceState;
   acceptanceNote?: string | null;
   sessionTag?: string | null;
@@ -1158,18 +1235,45 @@ export interface RadarSignalItem {
     side?: 'LONG' | 'SHORT';
     quantity: number;
     avgCostPrice: number | null;
+    marketValueUsd?: number;
+    unrealizedPnlUsd?: number | null;
     unrealizedPnlPct: number | null;
+    positionWeightPct?: number | null;
+    targetWeightPct?: number | null;
+    equityImpactPct?: number | null;
     suggestedTrimPct?: number;
     suggestedTrimQty?: number;
+    remainingQty?: number;
+    remainingValueUsd?: number;
     releasedCapitalUsd?: number;
+    estimatedRealizedPnlUsd?: number | null;
+    recommendedTrimPrice?: number;
+    hardExitPrice?: number;
     recoveryLevel?: number;
     breakevenStopPrice?: number;
+    lastTrimTimeSec?: number | null;
+    lastTrimPrice?: number | null;
+    lastTrimQty?: number | null;
+    recentTrimCount72h?: number;
+    openExitOrderQty?: number;
+    triggerGateSummary?: string;
   };
   /** Active deployed strategy preset metadata for UI attribution and quick backtest jump */
   strategyProfileId?: string;
   strategyProfileName?: string;
   strategySlot?: 'SHORT_TERM' | 'LONG_TERM' | 'SYMBOL_OVERRIDE';
   strategyMode?: StrategyMode;
+  /** Plain-Chinese 1-sentence trader summary explaining trend, why wait vs act, and core risk */
+  plainSummary?: string;
+  /** 3-5 item pilot checklist showing passed, waiting, and warning conditions */
+  checklist?: RadarChecklistItem[];
+  /** Live backtested metrics for the active strategy on this symbol & timeframe */
+  strategyBenchmark?: {
+    winRatePct: number;
+    profitFactor: number;
+    totalTrades: number;
+    totalReturnPct?: number;
+  };
   /** True when US/HK/CN equity session is currently closed (folded out of active badge count) */
   marketClosed?: boolean;
   marketSessionNote?: string;
@@ -1188,7 +1292,7 @@ export interface RadarSignalItem {
     tp2Price?: number;
     tp2Basis?: string;
     riskRewardRatio: number;
-    entryMode?: 'DIRECT' | 'PULLBACK_LIMIT';
+    entryMode?: RadarEntryMode;
     entryBasis?: string;
     stopBasis?: string;
     premiumPct?: number;
@@ -1199,6 +1303,8 @@ export interface RadarSignalItem {
     lowVolumeWarning?: string;
     mtfConstraint?: RadarMtfConstraint;
     vpvrContext?: RadarVpvrContext;
+    breakoutContext?: RadarBreakoutContext;
+    aggressiveEntryTier?: RadarAggressiveEntryTier;
     acceptanceState?: IctAcceptanceState;
     acceptanceNote?: string | null;
     sessionTag?: string | null;

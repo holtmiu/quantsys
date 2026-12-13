@@ -54,6 +54,12 @@ import {
   toggleSidebarSide,
   type SidebarLayoutState,
 } from '../lib/sidebarLayout';
+import { StrategyHorseRacePopover } from './StrategyHorseRacePopover';
+import type {
+  AgentUiDirective,
+  AmbientTicketDraft,
+  AmbientWorkspaceContext,
+} from '../quant/agentKit/types';
 import { STRATEGY_MODE_LABELS } from '../quant/backtest';
 import {
   DEFAULT_RADAR_SYMBOLS,
@@ -168,6 +174,7 @@ import type {
   RadarTicketPrefill,
   RiskAuditEvent,
   RiskConfig,
+  StrategyMode,
   StrategyStudyAlert,
   SymbolId,
   SymbolTradeHistoryPayload,
@@ -270,6 +277,15 @@ interface MarketTerminalViewProps {
   /** Strict workspace isolation boundary: LIVE (main terminal) vs PAPER (isolated sandbox in Backtest Lab) */
   workspaceMode?: TerminalWorkspaceMode;
   onOpenPaperSandbox?: () => void;
+  onOpenGlobalAgent?: (prompt?: string, autoSend?: boolean) => void;
+  onQuickSwitchStrategyMode?: (mode: StrategyMode) => void;
+  agentDirectiveEnvelope?: { id: string; directive: AgentUiDirective } | null;
+  onConsumeAgentDirective?: () => void;
+  onSyncAgentTerminalPatch?: (patch: {
+    selectedRegion?: AmbientWorkspaceContext['selectedRegion'];
+    ticketDraft?: AmbientTicketDraft | null;
+    activeRadarSignal?: AmbientWorkspaceContext['activeRadarSignal'];
+  }) => void;
 }
 
 const TIMEFRAMES: Timeframe[] = ALL_TIMEFRAMES;
@@ -394,6 +410,11 @@ export function MarketTerminalView({
   onOpenBacktestWithPreset,
   workspaceMode = 'LIVE',
   onOpenPaperSandbox,
+  onOpenGlobalAgent,
+  onQuickSwitchStrategyMode,
+  agentDirectiveEnvelope,
+  onConsumeAgentDirective,
+  onSyncAgentTerminalPatch,
 }: MarketTerminalViewProps) {
   const effectiveExecutionMode: ExecutionMode = workspaceMode;
   const isLiveWorkspace = workspaceMode === 'LIVE';
@@ -873,9 +894,10 @@ export function MarketTerminalView({
     const atrSeries = candles.length >= 15 ? calculateATR(candles, 14) : [];
     const latestAtr = atrSeries.length > 0 ? atrSeries[atrSeries.length - 1] : null;
     const saSummary = summarizeChartSentiment(sentimentEvents);
+    const sortedEvents = [...sentimentEvents].sort((a, b) => b.publishedAt - a.publishedAt);
     const latestAnchored =
-      sentimentEvents.find((e) => e.inChartWindow && e.eventBarPrice !== null) ??
-      sentimentEvents.find((e) => e.eventBarPrice !== null) ??
+      sortedEvents.find((e) => e.inChartWindow && e.eventBarPrice !== null) ??
+      sortedEvents.find((e) => e.eventBarPrice !== null) ??
       null;
     let volumeSpikeRatio: number | null = null;
     if (candles.length >= 6) {
@@ -1330,8 +1352,99 @@ export function MarketTerminalView({
         });
       }
     }
-    return Array.from(map.values());
-  }, [isLiveWorkspace, liveAccountSnapshot, liveHoldingsPartition, positions, manualCostOverrides]);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const window72hSec = 72 * 3600;
+    const toUnixSec = (ts: number): number => (ts > 1e11 ? Math.floor(ts / 1000) : Math.floor(ts));
+
+    return Array.from(map.values()).map((h) => {
+      const symUpper = h.symbol.toUpperCase();
+      const isShort = h.side === 'SHORT';
+      const exitSide: OrderSide = isShort ? 'BUY' : 'SELL';
+      const addSide: OrderSide = isShort ? 'SELL' : 'BUY';
+
+      // Resting open exit orders covering this holding
+      let openExitOrderQty = 0;
+      for (const ord of orders) {
+        if (
+          ord.symbol.toUpperCase() === symUpper &&
+          ord.status === 'OPEN' &&
+          ord.side === exitSide &&
+          Number.isFinite(ord.quantity) &&
+          ord.quantity > 0
+        ) {
+          openExitOrderQty += ord.quantity;
+        }
+      }
+
+      // Collect recent fills from liveTradeHistory (if active symbol matches) and local filled orders
+      type FillLike = { side: OrderSide; price: number; qty: number; timeSec: number };
+      const fillCandidates: FillLike[] = [];
+      if (
+        isLiveWorkspace &&
+        liveTradeHistory?.ok &&
+        liveTradeHistory.symbol.toUpperCase() === symUpper &&
+        Array.isArray(liveTradeHistory.fills)
+      ) {
+        for (const f of liveTradeHistory.fills) {
+          if (f.quantity > 0 && f.price > 0 && Number.isFinite(f.timestamp)) {
+            fillCandidates.push({
+              side: f.side,
+              price: f.price,
+              qty: f.quantity,
+              timeSec: toUnixSec(f.timestamp),
+            });
+          }
+        }
+      }
+      for (const ord of orders) {
+        if (
+          ord.symbol.toUpperCase() === symUpper &&
+          ord.status === 'FILLED' &&
+          ord.quantity > 0 &&
+          ord.price > 0
+        ) {
+          fillCandidates.push({
+            side: ord.side,
+            price: ord.price,
+            qty: ord.quantity,
+            timeSec: toUnixSec(ord.timestamp),
+          });
+        }
+      }
+
+      const recentTrims = fillCandidates
+        .filter((f) => f.side === exitSide && nowSec - f.timeSec <= window72hSec)
+        .sort((a, b) => b.timeSec - a.timeSec);
+      const recentAdds = fillCandidates
+        .filter((f) => f.side === addSide && nowSec - f.timeSec <= window72hSec)
+        .sort((a, b) => b.timeSec - a.timeSec);
+
+      const latestTrim = recentTrims[0] ?? null;
+      const latestAdd = recentAdds[0] ?? null;
+
+      return {
+        ...h,
+        accountEquityUsd:
+          effectiveAccountEquityUsd > 0 ? Number(effectiveAccountEquityUsd.toFixed(2)) : undefined,
+        openExitOrderQty: openExitOrderQty > 0 ? Number(openExitOrderQty.toFixed(6)) : undefined,
+        recentTrimCount72h: recentTrims.length > 0 ? recentTrims.length : undefined,
+        lastTrimTimeSec: latestTrim ? latestTrim.timeSec : null,
+        lastTrimPrice: latestTrim ? latestTrim.price : null,
+        lastTrimQty: latestTrim ? latestTrim.qty : null,
+        recentAddCount72h: recentAdds.length > 0 ? recentAdds.length : undefined,
+        lastAddTimeSec: latestAdd ? latestAdd.timeSec : null,
+      };
+    });
+  }, [
+    isLiveWorkspace,
+    liveAccountSnapshot,
+    liveHoldingsPartition,
+    positions,
+    manualCostOverrides,
+    orders,
+    liveTradeHistory,
+    effectiveAccountEquityUsd,
+  ]);
 
   const workspaceHeldSymbols = useMemo(
     () =>
@@ -1376,9 +1489,10 @@ export function MarketTerminalView({
     setRadarScanning(true);
     try {
       const saSummary = summarizeChartSentiment(sentimentEvents);
+      const sortedEvents = [...sentimentEvents].sort((a, b) => b.publishedAt - a.publishedAt);
       const latestAnchored =
-        sentimentEvents.find((e) => e.inChartWindow && e.eventBarPrice !== null) ??
-        sentimentEvents.find((e) => e.eventBarPrice !== null) ??
+        sortedEvents.find((e) => e.inChartWindow && e.eventBarPrice !== null) ??
+        sortedEvents.find((e) => e.eventBarPrice !== null) ??
         null;
       const sentimentBySymbol =
         saSummary.totalCount > 0 || latestAnchored
@@ -1877,14 +1991,175 @@ export function MarketTerminalView({
       if (symbol !== activeSymbol) {
         handleSelectSymbolWithDefaultQty(symbol);
       }
+      if (onOpenGlobalAgent) {
+        onOpenGlobalAgent(prompt, true);
+        return;
+      }
       setAiPluginOpen(true);
       setExternalAiPrompt({
         id: `radar-ai-${symbol}-${Date.now()}`,
         text: prompt,
       });
     },
-    [activeSymbol, handleSelectSymbolWithDefaultQty]
+    [activeSymbol, handleSelectSymbolWithDefaultQty, onOpenGlobalAgent]
   );
+
+  // Consume Tier-2 Agent UI Directives (project plan on chart, prefill order ticket, create smart alert)
+  const lastDirectiveIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!agentDirectiveEnvelope || agentDirectiveEnvelope.id === lastDirectiveIdRef.current) return;
+    lastDirectiveIdRef.current = agentDirectiveEnvelope.id;
+    const { directive } = agentDirectiveEnvelope;
+    onConsumeAgentDirective?.();
+
+    if (directive.type === 'PROJECT_PLAN_ON_CHART') {
+      const p = directive.payload;
+      if (p.symbol !== activeSymbol) {
+        handleSelectSymbolWithDefaultQty(p.symbol);
+      }
+      if (!activeIndicators.includes('radar_plan')) {
+        onToggleIndicator('radar_plan');
+      }
+      setProjectedPlan({
+        id: `agent-proj-${Date.now()}`,
+        symbol: p.symbol,
+        timeframe: p.timeframe,
+        direction: p.direction,
+        title: p.title,
+        convictionScore: 80,
+        entryPrice: p.entryPrice,
+        stopLossPrice: p.stopLossPrice,
+        tp1Price: p.tp1Price,
+        tp2Price: p.tp2Price,
+        targetPrice: p.targetPrice,
+        riskRewardRatio: p.riskRewardRatio,
+        entryMode: p.entryMode,
+        tag: p.tag,
+      });
+    } else if (directive.type === 'PREFILL_ORDER_TICKET') {
+      const p = directive.payload;
+      handleApplyRadarPrefill({
+        id: `agent-prefill-${Date.now()}`,
+        symbol: p.symbol,
+        timeframe: p.timeframe ?? activeTimeframe,
+        side: p.side,
+        orderType: p.orderType,
+        limitPrice: p.limitPrice,
+        stopLossPrice: p.stopLossPrice,
+        takeProfitPrice: p.takeProfitPrice,
+        takeProfit2Price: p.takeProfit2Price,
+        leverage: p.leverage,
+        riskBudgetPct: p.riskBudgetPct,
+        badge: 'Agent 预填（待复核）',
+        reason: p.reason,
+        allowFuturesAutoRoute: true,
+      });
+      openRightDockTab('order');
+    } else if (directive.type === 'CREATE_SMART_ALERT') {
+      const p = directive.payload;
+      handleAddPriceAlert({
+        symbol: p.symbol,
+        targetPrice: p.targetPrice,
+        condition: p.condition,
+        label: p.label,
+        source: 'RADAR_PLAN',
+        requireReversalConfirm: p.requireReversalConfirm,
+      });
+    }
+  }, [
+    agentDirectiveEnvelope,
+    activeSymbol,
+    activeTimeframe,
+    activeIndicators,
+    handleSelectSymbolWithDefaultQty,
+    handleApplyRadarPrefill,
+    handleAddPriceAlert,
+    onToggleIndicator,
+    onConsumeAgentDirective,
+    openRightDockTab,
+  ]);
+
+  // Sync compact terminal ambient slice up to App.tsx for Global Agent Copilot & MCP Resource
+  useEffect(() => {
+    if (!onSyncAgentTerminalPatch) return;
+    const activeSig =
+      (radarResult?.signals ?? []).find(
+        (s) => s.symbol === activeSymbol && (s.kind === 'LONG_OPPORTUNITY' || s.kind === 'SHORT_OPPORTUNITY')
+      ) ??
+      (radarResult?.signals ?? []).find((s) => s.symbol === activeSymbol) ??
+      null;
+
+    const numPrice = Number(limitPriceInput) || activeTicker?.price || effectivePrice;
+    const numQty = Number(quantityInput) || 0;
+    const slNum = tpSlEnabled && stopLossInput ? Number(stopLossInput) : null;
+    const tp1Num = tpSlEnabled && takeProfitInput ? Number(takeProfitInput) : null;
+    const tp2Num = tpSlEnabled && takeProfit2Input ? Number(takeProfit2Input) : null;
+    const ticketDraft: AmbientTicketDraft = {
+      symbol: activeSymbol,
+      side: effectiveTicketSide,
+      orderType,
+      limitPrice: numPrice,
+      quantity: numQty,
+      leverage: effectiveMarketType === 'FUTURES' ? futuresLeverage : 1,
+      marketType: effectiveMarketType,
+      stopLossPrice: slNum && Number.isFinite(slNum) ? slNum : null,
+      takeProfitPrice: tp1Num && Number.isFinite(tp1Num) ? tp1Num : null,
+      takeProfit2Price: tp2Num && Number.isFinite(tp2Num) ? tp2Num : null,
+      riskBudgetPct: globalRiskBudgetPct,
+      estimatedRr: blendedTpSlSummary?.blendedRr ?? tpSlValidation?.riskRewardRatio ?? null,
+      riskGateStatus: preTradePreview.approved ? 'PASS' : 'BLOCKED',
+      riskGateReason: preTradePreview.approved ? undefined : preTradePreview.reason,
+    };
+
+    onSyncAgentTerminalPatch({
+      selectedRegion: selectedRegion
+        ? {
+            barCount: selectedRegion.barCount,
+            openPrice: selectedRegion.openPrice,
+            closePrice: selectedRegion.closePrice,
+            highPrice: selectedRegion.highPrice,
+            lowPrice: selectedRegion.lowPrice,
+            priceChangePct: selectedRegion.priceChangePct,
+            rangePct: selectedRegion.rangePct,
+          }
+        : null,
+      ticketDraft,
+      activeRadarSignal: activeSig
+        ? {
+            id: activeSig.id,
+            kind: activeSig.kind,
+            score: activeSig.score,
+            plainSummary: activeSig.plainSummary ?? activeSig.headline,
+            entryPrice: activeSig.tradeSetup?.entryPrice,
+            stopLossPrice: activeSig.tradeSetup?.stopLossPrice,
+            tp1Price: activeSig.tradeSetup?.tp1Price,
+            tp2Price: activeSig.tradeSetup?.tp2Price,
+            riskRewardRatio: activeSig.tradeSetup?.riskRewardRatio,
+          }
+        : null,
+    });
+  }, [
+    onSyncAgentTerminalPatch,
+    activeSymbol,
+    radarResult,
+    selectedRegion,
+    effectiveTicketSide,
+    orderType,
+    limitPriceInput,
+    activeTicker?.price,
+    effectivePrice,
+    quantityInput,
+    effectiveMarketType,
+    futuresLeverage,
+    tpSlEnabled,
+    stopLossInput,
+    takeProfitInput,
+    takeProfit2Input,
+    globalRiskBudgetPct,
+    blendedTpSlSummary,
+    tpSlValidation,
+    preTradePreview,
+  ]);
 
   const activeAlertsCount = useMemo(
     () => priceAlerts.filter((a) => a.status === 'ACTIVE').length,
@@ -2004,9 +2279,13 @@ export function MarketTerminalView({
       const lev = effectiveMarketType === 'FUTURES' ? futuresLeverage : 1;
       const availableUsd = getActiveWalletAvailableUsd(walletBalancesContext, effectiveMarketType);
       const feeBuffer = pct >= 0.99 ? 0.97 : 0.99;
+      const maxOrderCap =
+        riskConfig.maxOrderNotionalUsdt > 0
+          ? riskConfig.maxOrderNotionalUsdt * 0.95
+          : Number.POSITIVE_INFINITY;
       const targetNotional = Math.min(
         availableUsd * pct * lev * feeBuffer,
-        riskConfig.maxOrderNotionalUsdt * 0.95
+        maxOrderCap
       );
       const rawQty =
         effectivePrice > 0 ? targetNotional / (effectivePrice * meta.contractMultiplier) : 0;
@@ -3248,6 +3527,21 @@ export function MarketTerminalView({
               })}
             </div>
 
+            {/* Active Strategy Transparency Capsule + Instant 5-Strategy Horse-Race Switcher */}
+            <StrategyHorseRacePopover
+              symbol={activeSymbol}
+              timeframe={activeTimeframe}
+              candles={candles}
+              strategyConfig={strategyConfig}
+              deploymentStore={deploymentStore}
+              onChangeDeploymentStore={handleChangeDeploymentStore}
+              onQuickSwitchStrategyMode={onQuickSwitchStrategyMode}
+              onOpenBacktest={onOpenBacktestWithPreset}
+              onAskAgentDiagnose={
+                onOpenGlobalAgent ? (prompt) => onOpenGlobalAgent(prompt, true) : undefined
+              }
+            />
+
             <motion.button
               type="button"
               whileTap={{ scale: 0.96 }}
@@ -3264,8 +3558,17 @@ export function MarketTerminalView({
               type="button"
               whileTap={{ scale: 0.96 }}
               transition={SPRING_TACTILE}
-              onClick={() => setAiPluginOpen((v) => !v)}
-              aria-label="打开或收起 AI 图表解盘插件"
+              onClick={() => {
+                if (onOpenGlobalAgent) {
+                  const regionPrompt = selectedRegion
+                    ? `请结合我框选的 ${activeSymbol} ${activeTimeframe} K线区间（${selectedRegion.barCount}根，涨跌 ${selectedRegion.priceChangePct.toFixed(2)}%，振幅 ${selectedRegion.rangePct.toFixed(2)}%），拆解结构、流动性与后续关键位置。`
+                    : `请调用盘面结构与衍生品工具，帮我拆解当前 ${activeSymbol} ${activeTimeframe} 的多空格局、关键支撑阻力与核心风险。`;
+                  onOpenGlobalAgent(regionPrompt, Boolean(selectedRegion));
+                  return;
+                }
+                setAiPluginOpen((v) => !v);
+              }}
+              aria-label="打开全局 AI 量化 Agent 解盘"
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 aiPluginOpen
                   ? 'border-[var(--qd-accent)] bg-[var(--qd-accent-soft)] text-[var(--qd-text)] font-medium'
@@ -3273,7 +3576,7 @@ export function MarketTerminalView({
               }`}
             >
               <Sparkles className="h-3.5 w-3.5 text-[var(--qd-accent-text)]" />
-              <span>AI 解盘</span>
+              <span>{selectedRegion ? 'AI 拆解区间' : 'AI 解盘'}</span>
             </motion.button>
             <motion.button
               type="button"
@@ -5011,6 +5314,7 @@ export function MarketTerminalView({
                   <RightRadarAlertsDock
                     activeSymbol={activeSymbol}
                     activeTimeframe={activeTimeframe}
+                    activeChartCandles={candles}
                     currentPrice={currentPrice}
                     precision={meta.precision}
                     currency={meta.currency}
@@ -5869,9 +6173,26 @@ export function MarketTerminalView({
                             parsedStopLoss > 0 &&
                             effectiveAccountEquityUsd > 0 && (
                               <div className="flex items-center justify-between pt-0.5">
-                                <span className="text-[10px] font-sans text-[var(--qd-text-muted)]">
-                                  与回测统一风控标准
-                                </span>
+                                <div className="flex items-center gap-2">
+                                  <span className="text-[10px] font-sans text-[var(--qd-text-muted)]">
+                                    与回测统一风控标准
+                                  </span>
+                                  {onOpenGlobalAgent && (
+                                    <button
+                                      type="button"
+                                      data-testid="ticket-ai-optimize-rr-btn"
+                                      onClick={() =>
+                                        onOpenGlobalAgent(
+                                          `请核验我当前下单台草稿（${activeSymbol} ${effectiveTicketSide}，入场 ${limitPriceInput || effectivePrice}，止损 ${stopLossInput || '未设'}，TP1 ${takeProfitInput || '未设'}），调用 simulate_order_plan 帮我调优盈亏比与仓位。`,
+                                          true
+                                        )
+                                      }
+                                      className="text-[10px] font-sans font-medium text-[var(--qd-accent-text)] hover:underline cursor-pointer"
+                                    >
+                                      ✨ AI 调优盈亏比
+                                    </button>
+                                  )}
+                                </div>
                                 <button
                                   type="button"
                                   data-testid="tpsl-risk-size-btn"
@@ -5989,7 +6310,15 @@ export function MarketTerminalView({
                   }
                 >
                   {preTradePreview.approved
-                    ? `事前风控通过（敞口 ${preTradePreview.projectedExposurePct.toFixed(1)}% / 上限 ${riskConfig.maxPositionPct}%）`
+                    ? effectiveMarketType === 'FUTURES'
+                      ? `事前风控通过（名义敞口 ${preTradePreview.projectedExposurePct.toFixed(1)}% · 总杠杆上限 ${
+                          (riskConfig.maxEffectiveLeverage ?? 3) > 0
+                            ? `${(riskConfig.maxEffectiveLeverage ?? 3).toFixed(1)}x`
+                            : '不限制'
+                        }）`
+                      : `事前风控通过（敞口 ${preTradePreview.projectedExposurePct.toFixed(1)}% / 上限 ${
+                          riskConfig.maxPositionPct > 0 ? `${riskConfig.maxPositionPct}%` : '不限制'
+                        }）`
                     : preTradePreview.reason}
                 </span>
                 {!preTradePreview.approved && onOpenAccountSettings && (

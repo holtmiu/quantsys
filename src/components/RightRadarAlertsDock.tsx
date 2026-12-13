@@ -6,8 +6,10 @@ import {
   Bell,
   BookOpen,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Crosshair,
   Eye,
   EyeOff,
@@ -41,7 +43,9 @@ import {
   resolveEffectiveRiskBudgetPct,
   type StrategyDeploymentStore,
 } from '../quant/strategies/deploymentStore';
+import { benchmarkAllStrategies } from '../quant/strategies/benchmark';
 import type {
+  Candle,
   ChartPriceAlert,
   ChartRadarPlanProjection,
   MarketTicker,
@@ -57,6 +61,7 @@ import { cn } from '../lib/utils';
 interface RightRadarAlertsDockProps {
   activeSymbol: SymbolId;
   activeTimeframe: Timeframe;
+  activeChartCandles?: Candle[];
   currentPrice: number;
   precision: number;
   currency: string;
@@ -134,6 +139,7 @@ function getKindMeta(kind: RadarSignalItem['kind']) {
 export function RightRadarAlertsDock({
   activeSymbol,
   activeTimeframe,
+  activeChartCandles,
   currentPrice,
   precision,
   currency,
@@ -185,6 +191,7 @@ export function RightRadarAlertsDock({
   const [alertRequireConfirm, setAlertRequireConfirm] = useState(false);
   const [quickNotice, setQuickNotice] = useState<string | null>(null);
   const [focusedFeedIdx, setFocusedFeedIdx] = useState<number>(0);
+  const [entryTierChoice, setEntryTierChoice] = useState<'CONSERVATIVE' | 'AGGRESSIVE'>('CONSERVATIVE');
 
   const watchlistPopoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -197,6 +204,7 @@ export function RightRadarAlertsDock({
 
   useEffect(() => {
     setDetailsExpanded(false);
+    setEntryTierChoice('CONSERVATIVE');
   }, [activeSymbol, scanTimeframe]);
 
   useEffect(() => {
@@ -245,10 +253,28 @@ export function RightRadarAlertsDock({
     })[0];
   }, [signals, activeSymbol, projectedPlan]);
 
-  const activeSymbolPlan = useMemo(
-    () => buildProjectionFromRadarSignal(activeSymbolSignal),
-    [activeSymbolSignal]
+  const activeAggressiveTier = activeSymbolSignal?.tradeSetup?.aggressiveEntryTier;
+  const usingAggressiveTier = Boolean(
+    activeAggressiveTier && entryTierChoice === 'AGGRESSIVE'
   );
+
+  const activeSymbolPlan = useMemo(() => {
+    const base = buildProjectionFromRadarSignal(activeSymbolSignal);
+    if (!base) return null;
+    if (usingAggressiveTier && activeAggressiveTier) {
+      return {
+        ...base,
+        entryPrice: activeAggressiveTier.entryPrice,
+        stopLossPrice: activeAggressiveTier.stopLossPrice,
+        tp1Price: activeAggressiveTier.tp1Price,
+        tp2Price: activeAggressiveTier.tp2Price,
+        targetPrice: activeAggressiveTier.tp2Price,
+        riskRewardRatio: activeAggressiveTier.riskRewardRatio,
+        tag: '激进贴 EMA9',
+      };
+    }
+    return base;
+  }, [activeSymbolSignal, usingAggressiveTier, activeAggressiveTier]);
 
   const resolvedActiveStrategy = useMemo(() => {
     if (!deploymentStore) return null;
@@ -258,6 +284,26 @@ export function RightRadarAlertsDock({
       activeSymbolSignal?.timeframe ?? scanTimeframe
     );
   }, [deploymentStore, activeSymbol, activeSymbolSignal?.timeframe, scanTimeframe]);
+
+  // Synchronize win rate / PF / trade count with the main chart Strategy Capsule when symbol & timeframe match
+  const effectiveActiveBenchmark = useMemo(() => {
+    if (
+      activeChartCandles &&
+      activeChartCandles.length >= 40 &&
+      resolvedActiveStrategy &&
+      (!activeSymbolSignal || activeSymbolSignal.timeframe === activeTimeframe)
+    ) {
+      const synced = benchmarkAllStrategies({
+        symbol: activeSymbol,
+        timeframe: activeTimeframe,
+        candles: activeChartCandles,
+        activeStrategyMode: resolvedActiveStrategy.preset.config.strategyMode ?? 'MA_ICT_CONFLUENCE',
+        activeConfigOverride: resolvedActiveStrategy.preset.config,
+      }).activeRow;
+      if (synced) return synced;
+    }
+    return activeSymbolSignal?.strategyBenchmark ?? null;
+  }, [activeChartCandles, resolvedActiveStrategy, activeSymbolSignal, activeSymbol, activeTimeframe]);
 
   const activePresetName =
     activeSymbolSignal?.strategyProfileName ?? resolvedActiveStrategy?.preset.name ?? null;
@@ -332,26 +378,10 @@ export function RightRadarAlertsDock({
         timeframe: sig.timeframe,
         side: isShortHolding ? 'BUY' : 'SELL',
         orderType: 'LIMIT',
-        limitPrice: sig.currentPrice,
+        limitPrice: sig.holdingContext?.recommendedTrimPrice ?? sig.currentPrice,
         quantity: sig.holdingContext?.suggestedTrimQty,
         stopLossPrice: sig.holdingContext?.breakevenStopPrice,
         badge: `浮盈锁利 ${sig.holdingContext?.suggestedTrimPct ?? 50}%`,
-        reason: sig.headline,
-      };
-    }
-    if (sig.tradeSetup) {
-      return {
-        id: `dock-${sig.id}-${Date.now()}`,
-        symbol: sig.symbol,
-        timeframe: sig.timeframe,
-        side: sig.tradeSetup.direction,
-        orderType: sig.tradeSetup.entryMode === 'DIRECT' ? 'MARKET' : 'LIMIT',
-        limitPrice: sig.tradeSetup.entryPrice,
-        stopLossPrice: sig.tradeSetup.stopLossPrice,
-        takeProfitPrice: sig.tradeSetup.tp1Price ?? sig.tradeSetup.targetPrice,
-        takeProfit2Price: sig.tradeSetup.tp2Price ?? sig.tradeSetup.targetPrice,
-        riskBudgetPct,
-        badge: sig.actionLabel,
         reason: sig.headline,
       };
     }
@@ -363,10 +393,48 @@ export function RightRadarAlertsDock({
         timeframe: sig.timeframe,
         side: isShortHolding ? 'BUY' : 'SELL',
         orderType: 'LIMIT',
-        limitPrice: sig.currentPrice,
+        limitPrice: sig.holdingContext?.recommendedTrimPrice ?? sig.currentPrice,
         quantity: sig.holdingContext?.suggestedTrimQty,
+        stopLossPrice: sig.holdingContext?.hardExitPrice,
         badge: `减仓 ${sig.holdingContext?.suggestedTrimPct ?? 30}%`,
         reason: sig.headline,
+      };
+    }
+    if (sig.tradeSetup) {
+      const useAgg = Boolean(
+        sig.id === activeSymbolSignal?.id &&
+          entryTierChoice === 'AGGRESSIVE' &&
+          sig.tradeSetup.aggressiveEntryTier
+      );
+      const agg = sig.tradeSetup.aggressiveEntryTier;
+      const isImmediateMarket =
+        !useAgg &&
+        (sig.tradeSetup.entryMode === 'DIRECT' ||
+          sig.tradeSetup.entryMode === 'MOMENTUM_BREAKOUT');
+      return {
+        id: `dock-${sig.id}-${Date.now()}`,
+        symbol: sig.symbol,
+        timeframe: sig.timeframe,
+        side: sig.tradeSetup.direction,
+        orderType: isImmediateMarket ? 'MARKET' : 'LIMIT',
+        limitPrice: useAgg && agg ? agg.entryPrice : sig.tradeSetup.entryPrice,
+        stopLossPrice: useAgg && agg ? agg.stopLossPrice : sig.tradeSetup.stopLossPrice,
+        takeProfitPrice:
+          useAgg && agg
+            ? agg.tp1Price
+            : (sig.tradeSetup.tp1Price ?? sig.tradeSetup.targetPrice),
+        takeProfit2Price:
+          useAgg && agg
+            ? agg.tp2Price
+            : (sig.tradeSetup.tp2Price ?? sig.tradeSetup.targetPrice),
+        riskBudgetPct,
+        badge:
+          useAgg && agg
+            ? agg.label
+            : sig.tradeSetup.entryMode === 'MOMENTUM_BREAKOUT'
+              ? '🚀 放量突破跟进'
+              : sig.actionLabel,
+        reason: useAgg && agg ? `${sig.symbol} ${agg.basis}` : sig.headline,
       };
     }
     if (sig.addPlan && sig.addPlan.tiers[0]) {
@@ -414,7 +482,9 @@ export function RightRadarAlertsDock({
     if (!activeSymbolSignal?.tradeSetup) return [];
     const tags: string[] = [];
     const ts = activeSymbolSignal.tradeSetup;
-    if (ts.vpvrContext?.steppingAnchorActive) {
+    if (ts.entryMode === 'MOMENTUM_BREAKOUT' && ts.breakoutContext) {
+      tags.push(`放量 ${ts.breakoutContext.breakoutVolumeRatio.toFixed(1)}x 真突破`);
+    } else if (ts.vpvrContext?.steppingAnchorActive) {
       tags.push('POC 动态支撑');
     } else if (ts.vpvrContext?.overheadLvnVacuum) {
       tags.push('上方筹码真空');
@@ -735,17 +805,32 @@ export function RightRadarAlertsDock({
                   )}
                 </div>
 
-                {/* Clickable Deployed Strategy Preset Attribution */}
-                {activePresetName && (
-                  <button
-                    type="button"
-                    data-testid="dock-active-preset-link"
-                    onClick={() => onJumpToBacktestPreset?.(activePresetId)}
-                    title="点击前往策略回测实验室调优该预设参数"
-                    className="mt-0.5 text-[11.5px] text-[var(--qd-accent-text)] hover:underline truncate max-w-full block text-left cursor-pointer"
-                  >
-                    {activePresetName}
-                  </button>
+                {/* Clickable Deployed Strategy Preset Attribution + Live WinRate/PF */}
+                {(activePresetName || effectiveActiveBenchmark) && (
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] tabular-nums">
+                    {activePresetName && (
+                      <button
+                        type="button"
+                        data-testid="dock-active-preset-link"
+                        onClick={() => onJumpToBacktestPreset?.(activePresetId)}
+                        title="点击前往策略回测实验室调优该预设参数"
+                        className="text-[var(--qd-accent-text)] hover:underline truncate max-w-full text-left cursor-pointer"
+                      >
+                        {activePresetName}
+                      </button>
+                    )}
+                    {effectiveActiveBenchmark &&
+                      effectiveActiveBenchmark.totalTrades > 0 && (
+                        <span
+                          data-testid="dock-strategy-benchmark-meta"
+                          className="text-[11px] text-[var(--qd-text-muted)]"
+                        >
+                          · 胜率 {effectiveActiveBenchmark.winRatePct.toFixed(0)}% · PF{' '}
+                          {effectiveActiveBenchmark.profitFactor.toFixed(2)} (
+                          {effectiveActiveBenchmark.totalTrades}笔)
+                        </span>
+                      )}
+                  </div>
                 )}
               </div>
 
@@ -776,57 +861,236 @@ export function RightRadarAlertsDock({
 
             {activeSymbolSignal && activeSymbolPlan ? (
               <>
-                {/* Row 2: Borderless 4-Column Core Metric Strip */}
-                <div className="grid grid-cols-2 gap-x-4 gap-y-3 py-2.5 px-3 rounded-xl bg-[var(--qd-surface-alt)] tabular-nums">
-                  <div>
-                    <div className="text-[11px] text-[var(--qd-text-muted)]">
-                      {activeSymbolPlan.entryMode === 'DIRECT' ? '现价入场' : '建议入场'}
-                    </div>
-                    <div className="text-[14px] font-bold text-[var(--qd-text)] mt-0.5">
-                      {fmtPx(activeSymbolPlan.entryPrice, precision)}
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="text-[11px] text-[var(--qd-text-muted)]">
-                      {maxRiskLossUsd > 0
-                        ? `止损 · 预计亏 -$${maxRiskLossUsd < 100 ? maxRiskLossUsd.toFixed(1) : maxRiskLossUsd.toFixed(0)}`
-                        : `止损 · 按 ${riskBudgetPct}% 权益定仓`}
-                    </div>
-                    <div className="text-[14px] font-bold text-[var(--qd-down)] mt-0.5">
-                      {fmtPx(activeSymbolPlan.stopLossPrice, precision)}
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="text-[11px] text-[var(--qd-text-muted)]">止盈目标 (TP1 / TP2)</div>
-                    <div className="text-[14px] font-bold text-[var(--qd-up)] mt-0.5 leading-tight">
-                      {fmtPx(activeSymbolPlan.tp1Price ?? activeSymbolPlan.targetPrice, precision)}
-                    </div>
-                    {activeSymbolPlan.tp2Price &&
-                      activeSymbolPlan.tp2Price !== activeSymbolPlan.tp1Price && (
-                        <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
-                          TP2 {fmtPx(activeSymbolPlan.tp2Price, precision)}
+                {/* Row 2: Borderless 4-Column Core Metric Strip — Dedicated Holding Trim View vs New Entry View */}
+                {(activeSymbolSignal.kind === 'REDUCE_RISK' ||
+                  activeSymbolSignal.kind === 'PROFIT_PROTECT') &&
+                activeSymbolSignal.holdingContext ? (
+                  (() => {
+                    const hc = activeSymbolSignal.holdingContext!;
+                    const isShortHold = hc.side === 'SHORT';
+                    const isProfit = activeSymbolSignal.kind === 'PROFIT_PROTECT';
+                    const mktVal = hc.marketValueUsd ?? hc.quantity * activeSymbolSignal.currentPrice;
+                    const pnlPct = hc.unrealizedPnlPct;
+                    const pnlUsd = hc.unrealizedPnlUsd;
+                    const trimQty = hc.suggestedTrimQty ?? 0;
+                    const trimPct = hc.suggestedTrimPct ?? (isProfit ? 50 : 30);
+                    const remQty =
+                      hc.remainingQty ?? Math.max(0, Number((hc.quantity - trimQty).toFixed(4)));
+                    const exitFloor =
+                      hc.hardExitPrice ?? hc.breakevenStopPrice ?? hc.recoveryLevel;
+                    return (
+                      <div
+                        data-testid="dock-holding-trim-strip"
+                        className="grid grid-cols-2 gap-x-4 gap-y-3 py-2.5 px-3 rounded-xl bg-[var(--qd-surface-alt)] tabular-nums"
+                      >
+                        <div>
+                          <div className="text-[11px] text-[var(--qd-text-muted)]">
+                            当前{isShortHold ? '空仓' : '持仓'} · 仓位占比
+                          </div>
+                          <div className="text-[14px] font-bold text-[var(--qd-text)] mt-0.5">
+                            {hc.quantity}
+                          </div>
+                          <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
+                            ${mktVal.toFixed(0)}
+                            {hc.positionWeightPct !== null && hc.positionWeightPct !== undefined
+                              ? ` · 占权益 ${hc.positionWeightPct.toFixed(1)}%`
+                              : ''}
+                          </div>
                         </div>
-                      )}
-                  </div>
 
-                  <div>
-                    <div className="text-[11px] text-[var(--qd-text-muted)]">风险回报比</div>
-                    <div className="text-[14px] font-bold text-[var(--qd-accent-text)] mt-0.5">
-                      {activeSymbolPlan.riskRewardRatio.toFixed(1)}R
-                    </div>
-                    <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
-                      预算 {riskBudgetPct}% 权益
+                        <div>
+                          <div className="text-[11px] text-[var(--qd-text-muted)]">
+                            持仓均价 · 浮盈亏
+                          </div>
+                          <div className="text-[14px] font-bold text-[var(--qd-text)] mt-0.5">
+                            {hc.avgCostPrice !== null ? fmtPx(hc.avgCostPrice, precision) : '—'}
+                          </div>
+                          <div
+                            className={cn(
+                              'text-[11px] font-medium mt-0.5',
+                              pnlPct !== null && pnlPct < 0
+                                ? 'text-[var(--qd-down)]'
+                                : 'text-[var(--qd-up)]'
+                            )}
+                          >
+                            {pnlPct !== null
+                              ? `${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%`
+                              : '—'}
+                            {pnlUsd !== null && pnlUsd !== undefined
+                              ? ` (${pnlUsd >= 0 ? '+' : '-'}$${Math.abs(pnlUsd).toFixed(1)})`
+                              : ''}
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="text-[11px] text-[var(--qd-text-muted)]">
+                            {isProfit ? '建议止盈数量' : '建议减仓数量'}
+                          </div>
+                          <div
+                            className={cn(
+                              'text-[14px] font-bold mt-0.5 leading-tight',
+                              isProfit ? 'text-[var(--qd-up)]' : 'text-[var(--qd-down)]'
+                            )}
+                          >
+                            {isShortHold ? '平空' : '卖出'} {trimQty} ({trimPct}%)
+                          </div>
+                          <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
+                            释放约 ${(hc.releasedCapitalUsd ?? 0).toFixed(0)}
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="text-[11px] text-[var(--qd-text-muted)]">
+                            {isProfit ? '留仓 · 保本止损位' : '留仓目标 · 硬离场线'}
+                          </div>
+                          <div className="text-[14px] font-bold text-[var(--qd-accent-text)] mt-0.5">
+                            留 {remQty}
+                            {hc.targetWeightPct !== null && hc.targetWeightPct !== undefined
+                              ? ` (${hc.targetWeightPct.toFixed(1)}%)`
+                              : ''}
+                          </div>
+                          <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
+                            {exitFloor
+                              ? `${isProfit ? '保本' : isShortHold ? '破' : '破'} ${fmtPx(exitFloor, precision)}`
+                              : '严控回撤'}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <div className="space-y-2">
+                    {activeAggressiveTier && activeSymbolSignal.tradeSetup?.entryMode === 'PULLBACK_LIMIT' && (
+                      <div
+                        data-testid="dock-entry-tier-switcher"
+                        className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[var(--qd-surface-elevated)] text-[11px] tabular-nums"
+                      >
+                        <button
+                          type="button"
+                          data-testid="dock-tier-conservative-btn"
+                          onClick={() => setEntryTierChoice('CONSERVATIVE')}
+                          className={cn(
+                            'px-2 py-1.5 rounded-lg font-medium transition-all cursor-pointer truncate',
+                            !usingAggressiveTier
+                              ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-xs'
+                              : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                          )}
+                        >
+                          稳健结构 {fmtPx(activeSymbolSignal.tradeSetup.entryPrice, precision)}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="dock-tier-aggressive-btn"
+                          onClick={() => setEntryTierChoice('AGGRESSIVE')}
+                          className={cn(
+                            'px-2 py-1.5 rounded-lg font-medium transition-all cursor-pointer truncate',
+                            usingAggressiveTier
+                              ? 'bg-[var(--qd-surface)] text-[var(--qd-warn)] shadow-xs'
+                              : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                          )}
+                        >
+                          激进 EMA9 {fmtPx(activeAggressiveTier.entryPrice, precision)}
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-x-4 gap-y-3 py-2.5 px-3 rounded-xl bg-[var(--qd-surface-alt)] tabular-nums">
+                      <div>
+                        <div className="text-[11px] text-[var(--qd-text-muted)]">
+                          {activeSymbolPlan.entryMode === 'MOMENTUM_BREAKOUT'
+                            ? '🚀 突破现价跟进'
+                            : usingAggressiveTier
+                              ? '激进浅接 (EMA9)'
+                              : activeSymbolPlan.entryMode === 'DIRECT'
+                                ? '现价入场'
+                                : '建议入场'}
+                        </div>
+                        <div
+                          className={cn(
+                            'text-[14px] font-bold mt-0.5',
+                            activeSymbolPlan.entryMode === 'MOMENTUM_BREAKOUT'
+                              ? 'text-[var(--qd-up)]'
+                              : 'text-[var(--qd-text)]'
+                          )}
+                        >
+                          {fmtPx(activeSymbolPlan.entryPrice, precision)}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[11px] text-[var(--qd-text-muted)]">
+                          {maxRiskLossUsd > 0
+                            ? `止损 · 预计亏 -$${maxRiskLossUsd < 100 ? maxRiskLossUsd.toFixed(1) : maxRiskLossUsd.toFixed(0)}`
+                            : `止损 · 按 ${riskBudgetPct}% 权益定仓`}
+                        </div>
+                        <div className="text-[14px] font-bold text-[var(--qd-down)] mt-0.5">
+                          {fmtPx(activeSymbolPlan.stopLossPrice, precision)}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[11px] text-[var(--qd-text-muted)]">止盈目标 (TP1 / TP2)</div>
+                        <div className="text-[14px] font-bold text-[var(--qd-up)] mt-0.5 leading-tight">
+                          {fmtPx(activeSymbolPlan.tp1Price ?? activeSymbolPlan.targetPrice, precision)}
+                        </div>
+                        {activeSymbolPlan.tp2Price &&
+                          activeSymbolPlan.tp2Price !== activeSymbolPlan.tp1Price && (
+                            <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
+                              TP2 {fmtPx(activeSymbolPlan.tp2Price, precision)}
+                            </div>
+                          )}
+                      </div>
+
+                      <div>
+                        <div className="text-[11px] text-[var(--qd-text-muted)]">风险回报比</div>
+                        <div className="text-[14px] font-bold text-[var(--qd-accent-text)] mt-0.5">
+                          {activeSymbolPlan.riskRewardRatio.toFixed(1)}R
+                        </div>
+                        <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
+                          预算 {riskBudgetPct}% 权益
+                        </div>
+                      </div>
                     </div>
                   </div>
-                </div>
+                )}
 
-                {/* Row 3: Concise 1-Line Human Takeaway + Max 2 Quiet Micro-Labels */}
-                <div className="space-y-1.5">
-                  <p className="text-[12.5px] text-[var(--qd-text-secondary)] leading-relaxed line-clamp-2">
-                    {activeSymbolSignal.headline}
+                {/* Row 3: Plain-Chinese 1-Sentence Takeaway + Pilot Checklist */}
+                <div className="space-y-2">
+                  <p
+                    data-testid="dock-signal-plain-summary"
+                    className="text-[12.5px] text-[var(--qd-text)] leading-relaxed"
+                  >
+                    {activeSymbolSignal.plainSummary ?? activeSymbolSignal.headline}
                   </p>
+
+                  {activeSymbolSignal.checklist && activeSymbolSignal.checklist.length > 0 && (
+                    <div
+                      data-testid="dock-signal-checklist"
+                      className="space-y-1.5 pt-1 border-t border-[var(--qd-border)]"
+                    >
+                      {activeSymbolSignal.checklist.slice(0, 5).map((item, idx) => (
+                        <div
+                          key={`${item.label}-${idx}`}
+                          className="flex items-start gap-2 text-[11.5px] leading-snug"
+                        >
+                          {item.status === 'PASS' ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-[var(--qd-up)] shrink-0 mt-0.5" />
+                          ) : item.status === 'WARN' ? (
+                            <AlertTriangle className="h-3.5 w-3.5 text-[var(--qd-down)] shrink-0 mt-0.5" />
+                          ) : (
+                            <Clock className="h-3.5 w-3.5 text-[var(--qd-warn)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <span className="font-semibold text-[var(--qd-text)]">
+                              {item.label}：
+                            </span>
+                            <span className="text-[var(--qd-text-secondary)]">{item.detail}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {quietMicroLabels.length > 0 && (
                     <div className="flex items-center gap-2 text-[11px] text-[var(--qd-text-muted)]">
                       {quietMicroLabels.map((lbl, idx) => (
@@ -928,7 +1192,16 @@ export function RightRadarAlertsDock({
                   >
                     <Send className="h-3.5 w-3.5" />
                     <span>
-                      {activeSymbolPlan.entryMode === 'DIRECT' ? '预填市价单' : '预填限价单'}
+                      {activeSymbolSignal.kind === 'REDUCE_RISK' ||
+                      activeSymbolSignal.kind === 'PROFIT_PROTECT'
+                        ? activeSymbolSignal.actionLabel
+                        : activeSymbolPlan.entryMode === 'MOMENTUM_BREAKOUT'
+                          ? '🚀 放量突破市价跟进'
+                          : usingAggressiveTier
+                            ? '预填 EMA9 浅接限价单'
+                            : activeSymbolPlan.entryMode === 'DIRECT'
+                              ? '预填市价单'
+                              : '预填限价单'}
                     </span>
                   </motion.button>
 
@@ -973,6 +1246,27 @@ export function RightRadarAlertsDock({
                     className="h-9 w-9 rounded-xl bg-[var(--qd-surface-elevated)] hover:bg-[var(--qd-surface-hover)] text-[var(--qd-text-secondary)] hover:text-[var(--qd-warn)] inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
                   >
                     <Bell className="h-3.5 w-3.5" />
+                  </motion.button>
+
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.96 }}
+                    transition={SPRING_TACTILE}
+                    data-testid="dock-ask-ai-btn"
+                    onClick={() =>
+                      onAskAiAboutSignal(
+                        activeSymbolSignal.symbol,
+                        activeSymbolSignal.kind === 'REDUCE_RISK' ||
+                          activeSymbolSignal.kind === 'PROFIT_PROTECT'
+                          ? `请结合我当前 ${activeSymbolSignal.symbol} 持仓（数量 ${activeSymbolSignal.holdingContext?.quantity ?? '—'}、均价 ${activeSymbolSignal.holdingContext?.avgCostPrice ?? '—'}、仓位占比 ${activeSymbolSignal.holdingContext?.positionWeightPct ?? '—'}%）与历史加减仓记录，评估现在是否真的需要减仓、推荐减仓多少最合理、剩余仓位应在哪里止损？`
+                          : `请基于当前 ${activeSymbolSignal.symbol} ${activeSymbolSignal.timeframe} 策略信号，帮我核验入场/止损/TP1/TP2 与以损定仓风控，并解释核心风险。`
+                      )
+                    }
+                    title="打开全局 AI Agent 深度拆解该交易计划"
+                    className="h-9 px-2.5 rounded-xl bg-[var(--qd-surface-elevated)] hover:bg-[var(--qd-surface-hover)] text-[var(--qd-accent-text)] text-[12px] font-medium inline-flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer shrink-0"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>问 AI</span>
                   </motion.button>
                 </div>
               </>
@@ -1355,10 +1649,18 @@ export function RightRadarAlertsDock({
                         </span>
                       </div>
 
-                      {sig.strategyProfileName && (
-                        <div className="text-[11px] text-[var(--qd-text-muted)] truncate">
-                          {sig.strategyProfileName}
+                      {(sig.strategyProfileName || sig.strategyBenchmark) && (
+                        <div className="text-[11px] text-[var(--qd-text-muted)] truncate tabular-nums">
+                          {sig.strategyProfileName ?? sig.strategyMode}
+                          {sig.strategyBenchmark && sig.strategyBenchmark.totalTrades > 0
+                            ? ` · 胜率 ${sig.strategyBenchmark.winRatePct.toFixed(0)}% · PF ${sig.strategyBenchmark.profitFactor.toFixed(2)}`
+                            : ''}
                         </div>
+                      )}
+                      {sig.plainSummary && (
+                        <p className="text-[11.5px] text-[var(--qd-text-secondary)] leading-snug line-clamp-2">
+                          {sig.plainSummary}
+                        </p>
                       )}
 
                       <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums text-[var(--qd-text-secondary)]">

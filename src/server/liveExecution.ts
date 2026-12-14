@@ -78,6 +78,7 @@ export interface ExecuteLiveOrderParams {
   takeProfitPrice?: number;
   stopLossPrice?: number;
   referenceMarketPrice?: number;
+  clientOrderId?: string;
   executionMode: ExecutionMode;
   source: 'MANUAL' | 'AUTO_MA_STRATEGY' | 'KILL_SWITCH';
   riskContext: {
@@ -3051,7 +3052,11 @@ export async function executeUnifiedOrder(
     adapters,
   });
 
-  const clientOrderId = generateClientOrderId('qd');
+  const safeClientOrderId =
+    typeof params.clientOrderId === 'string' && /^[A-Za-z0-9_-]{4,32}$/.test(params.clientOrderId.trim())
+      ? params.clientOrderId.trim()
+      : generateClientOrderId('qd');
+  const clientOrderId = safeClientOrderId;
   const finalQty = params.quantity > 0 ? normalized.normalizedQty : 0;
   const meta = getSymbolMeta(params.symbol);
 

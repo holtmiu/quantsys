@@ -105,6 +105,7 @@ import type {
   StrategyMode,
   StrategyStudyAlert,
   SymbolId,
+  TradeStrategyProvenance,
   UnifiedSentimentFeedPayload,
   WalletTransferDirection,
   WalletTransferRecord,
@@ -299,10 +300,103 @@ export default function App() {
   }, [customSymbols]);
 
   const [state, setState] = useState<PersistedTradingState>(() => loadTradingState());
+  const [provenanceRecords, setProvenanceRecords] = useState<TradeStrategyProvenance[]>(() => {
+    try {
+      const raw = localStorage.getItem('quantdesk_trade_provenance_v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? (parsed as TradeStrategyProvenance[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [adapters, setAdapters] = useState<ExchangeAdapterInfo[]>(FALLBACK_ADAPTERS);
   const [executionStatus, setExecutionStatus] = useState<ExecutionStatusPayload | null>(null);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('LIVE');
   const [strategySubTab, setStrategySubTab] = useState<StrategyLabSubTab>('ma-backtest');
+
+  // Hydrate Trade Provenance Ledger from /api/ledger on startup
+  useEffect(() => {
+    let active = true;
+    void fetch('/api/ledger')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload: { ok?: boolean; records?: TradeStrategyProvenance[] } | null) => {
+        if (!active || !payload?.ok || !Array.isArray(payload.records)) return;
+        setProvenanceRecords(payload.records);
+        try {
+          localStorage.setItem('quantdesk_trade_provenance_v1', JSON.stringify(payload.records));
+        } catch {
+          // Ignore storage quota errors
+        }
+      })
+      .catch(() => {
+        // Keep local cache
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleUpsertProvenance = useCallback(async (record: TradeStrategyProvenance) => {
+    setProvenanceRecords((prev) => {
+      const next = [record, ...prev.filter((r) => r.id !== record.id)].slice(0, 500);
+      try {
+        localStorage.setItem('quantdesk_trade_provenance_v1', JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+    try {
+      const res = await fetch('/api/ledger', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(record),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { ok?: boolean; record?: TradeStrategyProvenance };
+        if (data.ok && data.record) {
+          setProvenanceRecords((prev) => {
+            const next = [data.record!, ...prev.filter((r) => r.id !== data.record!.id)].slice(0, 500);
+            try {
+              localStorage.setItem('quantdesk_trade_provenance_v1', JSON.stringify(next));
+            } catch {
+              // Ignore
+            }
+            return next;
+          });
+        }
+      }
+    } catch {
+      // Retain optimistic record in state/localStorage
+    }
+  }, []);
+
+  const handleUpdateProvenance = useCallback(
+    async (id: string, patch: Partial<TradeStrategyProvenance>) => {
+      setProvenanceRecords((prev) => {
+        const next = prev.map((r) =>
+          r.id === id ? { ...r, ...patch, updatedAt: Math.floor(Date.now() / 1000) } : r
+        );
+        try {
+          localStorage.setItem('quantdesk_trade_provenance_v1', JSON.stringify(next));
+        } catch {
+          // Ignore
+        }
+        return next;
+      });
+      try {
+        await fetch(`/api/ledger/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+      } catch {
+        // Non-blocking
+      }
+    },
+    []
+  );
   const {
     liveAccountSnapshot,
     setLiveAccountSnapshot,
@@ -1671,6 +1765,8 @@ export default function App() {
             takeProfitPrice: finalReq.takeProfitPrice,
             stopLossPrice: finalReq.stopLossPrice,
             referenceMarketPrice: finalReq.referenceMarketPrice,
+            clientOrderId: finalReq.clientOrderId,
+            provenance: finalReq.provenance,
             executionMode: mode,
             source: finalReq.source,
             riskContext: {
@@ -1683,7 +1779,9 @@ export default function App() {
             },
           }),
         });
-        serverResult = (await res.json()) as OrderExecuteResponse;
+        serverResult = (await res.json()) as OrderExecuteResponse & {
+          provenance?: TradeStrategyProvenance;
+        };
       } catch {
         if (mode === 'LIVE') {
           return {
@@ -1786,6 +1884,39 @@ export default function App() {
       const execNotional = execQty * execPrice;
       const feeUsdt = serverResult.fee;
 
+      const returnedProvenance = (
+        serverResult as OrderExecuteResponse & { provenance?: TradeStrategyProvenance }
+      ).provenance;
+      const effectiveProvenance: TradeStrategyProvenance | undefined =
+        returnedProvenance ??
+        (finalReq.provenance
+          ? {
+              ...finalReq.provenance,
+              clientOrderId: serverResult.clientOrderId || finalReq.provenance.clientOrderId,
+              exchangeOrderId: serverResult.exchangeOrderId ?? finalReq.provenance.exchangeOrderId,
+              filledEntryPrice: serverResult.status === 'FILLED' ? execPrice : undefined,
+              status: serverResult.status === 'OPEN' ? 'OPEN' : 'ACTIVE',
+            }
+          : undefined);
+      if (effectiveProvenance) {
+        if (returnedProvenance) {
+          setProvenanceRecords((prev) => {
+            const next = [
+              returnedProvenance,
+              ...prev.filter((r) => r.id !== returnedProvenance.id),
+            ].slice(0, 500);
+            try {
+              localStorage.setItem('quantdesk_trade_provenance_v1', JSON.stringify(next));
+            } catch {
+              // Ignore
+            }
+            return next;
+          });
+        } else {
+          void handleUpsertProvenance(effectiveProvenance);
+        }
+      }
+
       const recordedOrder: OrderRecord = {
         ...finalReq,
         id: orderId,
@@ -1794,6 +1925,7 @@ export default function App() {
         nativeSymbol: serverResult.nativeSymbol || normalized.nativeSymbol,
         exchangeOrderId: serverResult.exchangeOrderId,
         clientOrderId: serverResult.clientOrderId,
+        provenanceId: effectiveProvenance?.id,
         executionChannel: serverResult.executionChannel,
         venueMessage: serverResult.message,
         takeProfitPrice: serverResult.takeProfitPrice ?? finalReq.takeProfitPrice,
@@ -2795,6 +2927,9 @@ export default function App() {
             onSubmitOrder={executeOrder}
             onCancelOrder={handleCancelOrder}
             onClosePosition={handleClosePosition}
+            provenanceRecords={provenanceRecords}
+            onUpsertProvenance={handleUpsertProvenance}
+            onUpdateProvenance={handleUpdateProvenance}
             liveTpSlOverrides={liveTpSlOverrides}
             onUpdatePositionTpSl={handleUpdatePositionTpSl}
             onOpenAccount={(presetDir?: WalletTransferDirection) => {
@@ -2972,6 +3107,9 @@ export default function App() {
                   onSubmitOrder={executeOrder}
                   onCancelOrder={handleCancelOrder}
                   onClosePosition={handleClosePosition}
+                  provenanceRecords={provenanceRecords}
+                  onUpsertProvenance={handleUpsertProvenance}
+                  onUpdateProvenance={handleUpdateProvenance}
                   liveTpSlOverrides={liveTpSlOverrides}
                   onUpdatePositionTpSl={handleUpdatePositionTpSl}
                   onOpenAccountSettings={() => {

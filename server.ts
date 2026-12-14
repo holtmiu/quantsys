@@ -59,6 +59,14 @@ import {
   executeQuantTool,
   type QuantToolExecutionDeps,
 } from './src/quant/agentKit/executor.ts';
+import {
+  deleteProvenanceRecord,
+  listProvenanceRecords,
+  saveProvenanceRecord,
+  updateProvenanceRecord,
+  validateProvenanceInput,
+} from './src/server/provenanceLedger.ts';
+import { evaluateProvenanceHealth } from './src/quant/provenance.ts';
 import type {
   AgentProviderId,
   AmbientWorkspaceContext,
@@ -79,6 +87,7 @@ import type {
   OrderSide,
   OrderType,
   PositionRecord,
+  ProvenanceHealthReport,
   RadarHoldingInput,
   RadarThresholds,
   RiskConfig,
@@ -86,6 +95,7 @@ import type {
   StrategyMode,
   SymbolId,
   Timeframe,
+  TradeStrategyProvenance,
   WalletTransferDirection,
 } from './src/quant/types.ts';
 
@@ -290,6 +300,8 @@ async function startServer() {
       takeProfitPrice?: number;
       stopLossPrice?: number;
       referenceMarketPrice?: number;
+      clientOrderId?: string;
+      provenance?: unknown;
       executionMode?: ExecutionMode;
       source?: 'MANUAL' | 'AUTO_MA_STRATEGY' | 'KILL_SWITCH';
       riskContext?: {
@@ -393,6 +405,11 @@ async function startServer() {
         )
       : [];
 
+    const safeClientOrderId =
+      typeof body.clientOrderId === 'string' && /^[A-Za-z0-9_-]{4,32}$/.test(body.clientOrderId.trim())
+        ? body.clientOrderId.trim()
+        : undefined;
+
     const result = await executeUnifiedOrder({
       symbol: body.symbol,
       venueId: body.venueId,
@@ -408,6 +425,7 @@ async function startServer() {
       takeProfitPrice,
       stopLossPrice,
       referenceMarketPrice,
+      clientOrderId: safeClientOrderId,
       executionMode,
       source,
       riskContext: {
@@ -424,7 +442,33 @@ async function startServer() {
       env: process.env,
     });
 
-    res.json(result);
+    let savedProvenance: TradeStrategyProvenance | null = null;
+    if (result.approved && result.executed && body.provenance && typeof body.provenance === 'object') {
+      const mergedInput = {
+        ...(body.provenance as Record<string, unknown>),
+        symbol: body.symbol,
+        venueId: body.venueId,
+        executionMode,
+        marketType: marketType ?? (body.symbol.endsWith(':PERP') ? 'FUTURES' : 'SPOT'),
+        clientOrderId: result.clientOrderId || safeClientOrderId,
+        exchangeOrderId: result.exchangeOrderId,
+        filledEntryPrice: result.status === 'FILLED' ? result.filledPrice : undefined,
+        status: result.status === 'OPEN' ? 'OPEN' : 'ACTIVE',
+      };
+      const validated = validateProvenanceInput(mergedInput);
+      if (validated.ok) {
+        try {
+          savedProvenance = saveProvenanceRecord(validated.record).record;
+        } catch (err) {
+          console.error('[QuantDesk] Failed to persist trade provenance:', err);
+        }
+      }
+    }
+
+    res.json({
+      ...result,
+      provenance: savedProvenance ?? undefined,
+    });
   });
 
   app.post('/api/orders/cancel', async (req, res) => {
@@ -453,7 +497,204 @@ async function startServer() {
       marketType: body.marketType === 'FUTURES' ? 'FUTURES' : body.marketType === 'SPOT' ? 'SPOT' : undefined,
       env: process.env,
     });
+    if (result.ok) {
+      try {
+        const existing = listProvenanceRecords().records.find(
+          (r) => r.exchangeOrderId && r.exchangeOrderId === body.exchangeOrderId?.trim()
+        );
+        if (existing) {
+          updateProvenanceRecord(existing.id, { status: 'CANCELED' });
+        }
+      } catch {
+        // Non-blocking ledger status sync
+      }
+    }
     res.json(result);
+  });
+
+  // ============================================================================
+  // Trade Strategy Provenance Ledger & Independent Thesis Health Evaluation
+  // ============================================================================
+  const ledgerKlineCache = new Map<string, { fetchedAt: number; candles: Candle[] }>();
+  const LEDGER_KLINE_TTL_MS = 30_000;
+
+  app.get('/api/ledger', (_req, res) => {
+    try {
+      const { records } = listProvenanceRecords();
+      res.json({ ok: true, records });
+    } catch (err) {
+      console.error('[QuantDesk] GET /api/ledger failed:', err);
+      res.status(500).json({ ok: false, records: [], message: '读取策略烙印账本失败。' });
+    }
+  });
+
+  app.post('/api/ledger', (req, res) => {
+    const validated = validateProvenanceInput(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ ok: false, message: validated.error ?? '策略烙印参数校验失败。' });
+      return;
+    }
+    try {
+      const { record: saved } = saveProvenanceRecord(validated.record);
+      res.json({ ok: true, record: saved });
+    } catch (err) {
+      console.error('[QuantDesk] POST /api/ledger failed:', err);
+      res.status(500).json({ ok: false, message: '保存策略烙印失败。' });
+    }
+  });
+
+  app.patch('/api/ledger/:id', (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!id || id.length > 100 || !/^[A-Za-z0-9_.:-]+$/.test(id)) {
+      res.status(400).json({ ok: false, message: '无效的烙印记录 ID。' });
+      return;
+    }
+    try {
+      const updated = updateProvenanceRecord(id, (req.body ?? {}) as Partial<TradeStrategyProvenance>);
+      if (!updated) {
+        res.status(404).json({ ok: false, message: '未找到对应的策略烙印记录。' });
+        return;
+      }
+      res.json({ ok: true, record: updated });
+    } catch (err) {
+      console.error('[QuantDesk] PATCH /api/ledger failed:', err);
+      res.status(500).json({ ok: false, message: '更新策略烙印失败。' });
+    }
+  });
+
+  app.delete('/api/ledger/:id', (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!id || id.length > 100 || !/^[A-Za-z0-9_.:-]+$/.test(id)) {
+      res.status(400).json({ ok: false, message: '无效的烙印记录 ID。' });
+      return;
+    }
+    try {
+      const removed = deleteProvenanceRecord(id);
+      res.json({ ok: removed });
+    } catch (err) {
+      console.error('[QuantDesk] DELETE /api/ledger failed:', err);
+      res.status(500).json({ ok: false, message: '删除策略烙印失败。' });
+    }
+  });
+
+  app.post('/api/ledger/evaluate', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      items?: Array<{
+        key?: string;
+        symbol?: string;
+        positionSide?: 'LONG' | 'SHORT';
+        isOpenOrder?: boolean;
+        currentPrice?: number;
+        entryPrice?: number;
+        hasExchangeStopLoss?: boolean;
+        provenanceId?: string;
+        provenance?: unknown;
+      }>;
+    };
+    const rawItems = Array.isArray(body.items) ? body.items.slice(0, 40) : [];
+    if (rawItems.length === 0) {
+      res.json({ ok: true, evaluatedAt: Date.now(), reports: {} });
+      return;
+    }
+
+    const storedRecords = listProvenanceRecords().records;
+    const recordMap = new Map<string, TradeStrategyProvenance>(
+      storedRecords.map((r) => [r.id, r])
+    );
+
+    interface PreparedEvalItem {
+      key: string;
+      symbol: SymbolId;
+      positionSide: 'LONG' | 'SHORT';
+      isOpenOrder: boolean;
+      currentPrice: number;
+      entryPrice: number;
+      hasExchangeStopLoss: boolean;
+      provenance: TradeStrategyProvenance | null;
+    }
+
+    const prepared: PreparedEvalItem[] = [];
+    const klinePairs = new Map<string, { symbol: SymbolId; timeframe: Timeframe }>();
+
+    for (const item of rawItems) {
+      if (!item || typeof item.key !== 'string' || !item.key.trim() || item.key.length > 140) continue;
+      const sym = typeof item.symbol === 'string' ? item.symbol.trim().toUpperCase() : '';
+      if (!sym || !isValidCanonicalSymbol(sym)) continue;
+      let prov: TradeStrategyProvenance | null = null;
+      if (typeof item.provenanceId === 'string' && recordMap.has(item.provenanceId)) {
+        prov = recordMap.get(item.provenanceId) ?? null;
+      } else if (item.provenance && typeof item.provenance === 'object') {
+        const validated = validateProvenanceInput(item.provenance);
+        if (validated.ok) prov = validated.record;
+      }
+      const positionSide: 'LONG' | 'SHORT' = item.positionSide === 'SHORT' ? 'SHORT' : 'LONG';
+      const currentPrice = Number(item.currentPrice);
+      const entryPrice = Number(item.entryPrice);
+      prepared.push({
+        key: item.key.trim(),
+        symbol: sym,
+        positionSide,
+        isOpenOrder: Boolean(item.isOpenOrder),
+        currentPrice: Number.isFinite(currentPrice) && currentPrice > 0 ? currentPrice : 0,
+        entryPrice: Number.isFinite(entryPrice) && entryPrice > 0 ? entryPrice : 0,
+        hasExchangeStopLoss: Boolean(item.hasExchangeStopLoss),
+        provenance: prov,
+      });
+      if (prov) {
+        const pairKey = `${sym}::${prov.boundTimeframe}`;
+        if (!klinePairs.has(pairKey)) {
+          klinePairs.set(pairKey, { symbol: sym, timeframe: prov.boundTimeframe });
+        }
+      }
+    }
+
+    // Fetch distinct (symbol, boundTimeframe) K-lines in parallel with short 30s cache
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const klineResults = new Map<string, Candle[]>();
+    await Promise.all(
+      Array.from(klinePairs.entries()).map(async ([pairKey, { symbol, timeframe }]) => {
+        const cached = ledgerKlineCache.get(pairKey);
+        if (cached && nowMs - cached.fetchedAt < LEDGER_KLINE_TTL_MS && cached.candles.length >= 20) {
+          klineResults.set(pairKey, cached.candles);
+          return;
+        }
+        try {
+          const fetched = await fetchRealKlines(symbol, timeframe, 180);
+          if (fetched.candles && fetched.candles.length > 0) {
+            ledgerKlineCache.set(pairKey, { fetchedAt: nowMs, candles: fetched.candles });
+            klineResults.set(pairKey, fetched.candles);
+          }
+        } catch {
+          if (cached?.candles) {
+            klineResults.set(pairKey, cached.candles);
+          }
+        }
+      })
+    );
+
+    const reports: Record<string, ProvenanceHealthReport> = {};
+    for (const item of prepared) {
+      const candles = item.provenance
+        ? klineResults.get(`${item.symbol}::${item.provenance.boundTimeframe}`) ?? []
+        : [];
+      const fallbackPrice =
+        item.currentPrice > 0
+          ? item.currentPrice
+          : candles.length > 0
+            ? candles[candles.length - 1].close
+            : item.entryPrice;
+      reports[item.key] = evaluateProvenanceHealth({
+        provenance: item.provenance,
+        candles,
+        currentPrice: fallbackPrice,
+        isOpenOrder: item.isOpenOrder,
+        hasExchangeStopLoss: item.hasExchangeStopLoss,
+        nowSec,
+      });
+    }
+
+    res.json({ ok: true, evaluatedAt: nowMs, reports });
   });
 
   app.get('/api/sentiment/providers', (_req, res) => {

@@ -342,6 +342,8 @@ export interface OrderRequest {
   takeProfitPrice?: number;
   stopLossPrice?: number;
   referenceMarketPrice?: number;
+  clientOrderId?: string;
+  provenance?: TradeStrategyProvenance;
 }
 
 export interface ChartQuickOrderIntent {
@@ -363,6 +365,7 @@ export interface OrderRecord extends OrderRequest {
   venueMessage?: string;
   takeProfitOrderId?: string;
   stopLossOrderId?: string;
+  provenanceId?: string;
 }
 
 export interface VenueReadinessItem {
@@ -754,6 +757,8 @@ export interface RiskCheckResult {
     | 'INSUFFICIENT_POSITION_TO_SELL';
   reason: string;
   projectedExposurePct: number;
+  totalAccountFuturesLeverage?: number;
+  projectedAllFuturesNotional?: number;
 }
 
 export interface RiskAuditEvent {
@@ -1467,6 +1472,78 @@ export interface OverlayModulationVerdict {
   bidDepth1PctUsd?: number | null;
   askDepth1PctUsd?: number | null;
 }
+
+export type ProvenanceHealthStatus =
+  | 'VALID'
+  | 'TAKE_PROFIT_ALERT'
+  | 'THESIS_BROKEN'
+  | 'UNTRACKED';
+
+export type TradeProvenanceStatus = 'OPEN' | 'ACTIVE' | 'CLOSED' | 'CANCELED';
+
+export interface TradeStrategyProvenance {
+  id: string;
+  /** Deterministic clientOrderId prefix (qdp_...) sent as newClientOrderId to exchange */
+  clientOrderId?: string;
+  /** Exchange-returned orderId once accepted */
+  exchangeOrderId?: string;
+  symbol: SymbolId;
+  normalizedBaseAsset: string;
+  marketType: MarketType;
+  positionSide: 'LONG' | 'SHORT';
+  executionMode: ExecutionMode;
+  status: TradeProvenanceStatus;
+  /** Bound strategy DNA locked at entry */
+  strategyMode: StrategyMode;
+  strategyName: string;
+  boundTimeframe: Timeframe;
+  strategyParamsSnapshot: Partial<MaStrategyConfig>;
+  /** Entry signal snapshot */
+  entryReasonSummary: string;
+  convictionScore?: number | null;
+  backtestWinRateAtEntry?: number | null;
+  backtestPfAtEntry?: number | null;
+  checklistSnapshot?: string[];
+  /** Original risk contract */
+  plannedEntryPrice: number;
+  filledEntryPrice?: number | null;
+  quantity: number;
+  leverage?: number;
+  plannedStopLoss?: number | null;
+  plannedTp1?: number | null;
+  plannedTp2?: number | null;
+  invalidationPrice?: number | null;
+  plannedRiskUsd?: number | null;
+  plannedRr?: number | null;
+  hasExchangeStopLoss?: boolean;
+  hasExchangeTakeProfit?: boolean;
+  /** Max valid bars on boundTimeframe for pending limit orders before expiry alert */
+  maxValidBars?: number;
+  origin: 'AUTO_IMPRINT' | 'MANUAL_BIND';
+  createdAt: number;
+  updatedAt: number;
+  closedAt?: number | null;
+  exitPrice?: number | null;
+  realizedPnlUsd?: number | null;
+  realizedRMultiple?: number | null;
+}
+
+export interface ProvenanceHealthReport {
+  status: ProvenanceHealthStatus;
+  headline: string;
+  detail: string;
+  reasonCodes: string[];
+  distanceToStopPct: number | null;
+  distanceToTp1Pct: number | null;
+  distanceToEntryPct: number | null;
+  invalidationProgressPct: number | null;
+  nakedRiskWarning: boolean;
+  evaluatedAt: number;
+  boundTimeframe: Timeframe | null;
+  strategyMode: StrategyMode | null;
+  strategyShortName: string | null;
+}
+
 
 
 

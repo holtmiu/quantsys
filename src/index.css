@@ -268,8 +268,17 @@ html[data-theme="daylight-paper"] {
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    -webkit-tap-highlight-color: transparent;
+    overflow-x: clip;
     transition: background-color 240ms cubic-bezier(0.16, 1, 0.3, 1),
       color 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  button,
+  a,
+  select,
+  input {
+    touch-action: manipulation;
   }
 
   * {

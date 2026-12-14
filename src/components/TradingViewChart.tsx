@@ -2303,7 +2303,7 @@ export function TradingViewChart({
           data-testid="tv-drawing-toolbar"
           role="toolbar"
           aria-label="TradingView 绘图与筹码工具栏"
-          className="w-10 shrink-0 bg-[var(--qd-surface)] border-r border-[var(--qd-border)] flex flex-col items-center py-2 gap-1 select-none z-20"
+          className="hidden sm:flex w-10 shrink-0 bg-[var(--qd-surface)] border-r border-[var(--qd-border)] flex-col items-center py-2 gap-1 select-none z-20"
         >
           {(
             [
@@ -2434,10 +2434,10 @@ export function TradingViewChart({
         >
           {/* Clean TradingView Floating Top-Left OHLCV & Indicator Telemetry */}
           {legend && (
-            <div className="pointer-events-none absolute top-2 left-3 right-[320px] z-10 flex flex-col gap-0.5 font-mono tabular-nums">
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
+            <div className="pointer-events-none absolute top-2 left-2.5 right-14 sm:left-3 sm:right-[240px] lg:right-[320px] z-10 flex flex-col gap-0.5 font-mono tabular-nums">
+              <div className="flex flex-wrap items-center gap-x-2 sm:gap-x-2.5 gap-y-0.5 text-[10.5px] sm:text-[11px]">
                 {symbol && (
-                  <span className="font-sans font-semibold text-[var(--qd-text)] tracking-tight">
+                  <span className="hidden sm:inline font-sans font-semibold text-[var(--qd-text)] tracking-tight">
                     {symbol}
                   </span>
                 )}
@@ -2458,13 +2458,13 @@ export function TradingViewChart({
                   </span>
                 </span>
                 {showVolume && (
-                  <span className="text-[var(--qd-text-muted)]">
+                  <span className="hidden sm:inline text-[var(--qd-text-muted)]">
                     Vol <span className="text-[var(--qd-text-secondary)]">{formatCompactVol(legend.volume)}</span>
                   </span>
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px]">
+              <div className="hidden sm:flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px]">
                 {showMaLines && legend.fast !== null && (
                   <span className="text-[#5B8DEF]">
                     {maType}{fastPeriod} {fmt(legend.fast)}
@@ -2665,7 +2665,7 @@ export function TradingViewChart({
           {effectiveShowRadarPlan && activeSymbolPlan && !brushMode && (
             <div
               data-testid="chart-plan-projection-badge"
-              className="qd-glass-popover absolute top-11 right-20 z-20 inline-flex items-center gap-2 rounded-lg px-2.5 py-1 text-[11px] font-mono tabular-nums"
+              className="qd-glass-popover absolute top-9 sm:top-11 right-2 sm:right-20 max-w-[calc(100%-16px)] z-20 inline-flex items-center gap-1.5 sm:gap-2 rounded-lg px-2 sm:px-2.5 py-1 text-[10.5px] sm:text-[11px] font-mono tabular-nums truncate"
             >
               <span
                 className={`font-sans font-semibold ${
@@ -3207,9 +3207,9 @@ export function TradingViewChart({
       {candles.length > 0 && (
         <div
           data-testid="chart-range-bar"
-          className="px-3 py-1.5 border-t border-[var(--qd-border)] bg-[var(--qd-surface)] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+          className="px-2.5 sm:px-3 py-1.5 border-t border-[var(--qd-border)] bg-[var(--qd-surface)] flex flex-nowrap sm:flex-wrap items-center justify-between gap-2 text-[11px] overflow-x-auto no-scrollbar"
         >
-          <div className="flex items-center gap-1" role="group" aria-label="快捷切换历年K线视野">
+          <div className="flex items-center gap-1 shrink-0" role="group" aria-label="快捷切换历年K线视野">
             {historyMeta.rangeButtons.length > 0 ? (
               historyMeta.rangeButtons.map((btn) => (
                 <button

@@ -91,8 +91,8 @@ export const StrategyHorseRacePopover: React.FC<StrategyHorseRacePopoverProps> =
       const rect = btn.getBoundingClientRect();
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const width = Math.min(640, Math.max(340, vw - 32));
-      const left = Math.max(16, Math.min(rect.left, vw - width - 16));
+      const width = Math.min(640, Math.max(280, vw - 24));
+      const left = Math.max(12, Math.min(rect.left, vw - width - 12));
       const estimatedHeight = 360;
       const spaceBelow = vh - rect.bottom - 16;
       const top =
@@ -188,8 +188,9 @@ export const StrategyHorseRacePopover: React.FC<StrategyHorseRacePopoverProps> =
         )}
       >
         <Zap className="h-3.5 w-3.5 text-[var(--qd-accent-text)] shrink-0" />
-        <span className="font-semibold text-[var(--qd-text)]">
-          {timeframe} 策略：{activePlugin.shortName}
+        <span className="font-semibold text-[var(--qd-text)] max-w-[130px] sm:max-w-none truncate">
+          <span className="hidden sm:inline">{timeframe} 策略：</span>
+          {activePlugin.shortName}
         </span>
         {activeRow && activeRow.totalTrades > 0 ? (
           <span className="text-[11.5px] text-[var(--qd-text-muted)] hidden sm:inline">

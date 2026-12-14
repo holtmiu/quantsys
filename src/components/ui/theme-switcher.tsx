@@ -11,11 +11,24 @@ export function ThemeSwitcher() {
 
   return (
     <div className="inline-flex items-center gap-1.5 shrink-0">
-      {/* Apple Segmented Quick Light / Graphite Dark Switch */}
+      {/* Compact single-tap Light / Dark toggle on narrow phones (< sm) */}
+      <motion.button
+        type="button"
+        whileTap={{ scale: 0.94 }}
+        transition={SPRING_TACTILE}
+        onClick={() => setThemeId(isDark ? 'apple-light' : 'macos-graphite')}
+        aria-label={isDark ? '切换至浅色模式' : '切换至深色模式'}
+        title={isDark ? '切换至浅色模式' : '切换至深色模式'}
+        className="sm:hidden inline-flex items-center justify-center h-9 w-9 rounded-xl border border-[var(--qd-border)] bg-[var(--qd-surface)] text-[var(--qd-text-secondary)] active:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer shrink-0"
+      >
+        {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+      </motion.button>
+
+      {/* Apple Segmented Quick Light / Graphite Dark Switch (sm+) */}
       <div
         role="group"
         aria-label="浅色与深色模式快速切换"
-        className="inline-flex items-center p-0.5 rounded-[10px] bg-[var(--qd-surface-elevated)] border border-[var(--qd-border)]"
+        className="hidden sm:inline-flex items-center p-0.5 rounded-[10px] bg-[var(--qd-surface-elevated)] border border-[var(--qd-border)]"
       >
         <button
           type="button"
@@ -60,12 +73,12 @@ export function ThemeSwitcher() {
             transition={SPRING_TACTILE}
             aria-label="更多盘面配色"
             title={`当前主题：${theme.name}`}
-            className="inline-flex items-center justify-center h-8 w-8 rounded-[10px] border border-[var(--qd-border)] bg-[var(--qd-surface)] hover:bg-[var(--qd-surface-hover)] text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] transition-colors cursor-pointer shrink-0"
+            className="hidden sm:inline-flex items-center justify-center h-8 w-8 rounded-[10px] border border-[var(--qd-border)] bg-[var(--qd-surface)] hover:bg-[var(--qd-surface-hover)] text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] transition-colors cursor-pointer shrink-0"
           >
             <Palette className="h-3.5 w-3.5" />
           </motion.button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-[332px] p-3">
+        <PopoverContent align="end" className="w-[min(332px,calc(100vw-24px))] p-3">
           <div className="px-1.5 pb-2.5 mb-2 border-b border-[var(--qd-border)] flex items-center justify-between">
             <div>
               <div className="text-[13px] font-semibold text-[var(--qd-text)]">工作台外观主题</div>

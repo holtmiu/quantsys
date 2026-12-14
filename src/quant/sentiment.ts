@@ -1,3 +1,4 @@
+import { resolveTokenizedEquityAnchor } from './equityAnchor.ts';
 import type {
   AnchoredSentimentEvent,
   Candle,
@@ -46,20 +47,58 @@ const TOKENIZED_EQUITY_SA_MAP: Record<string, { saTicker: string; label: string 
   NFLXB: { saTicker: 'NFLX', label: 'Netflix 代币化美股映射 (NFLX)' },
   AMDB: { saTicker: 'AMD', label: 'AMD 代币化美股映射 (AMD)' },
   PLTRB: { saTicker: 'PLTR', label: 'Palantir 代币化美股映射 (PLTR)' },
+  AVGOB: { saTicker: 'AVGO', label: 'Broadcom 代币化美股映射 (AVGO)' },
+  TSMB: { saTicker: 'TSM', label: 'TSMC 代币化美股映射 (TSM)' },
+  MUB: { saTicker: 'MU', label: 'Micron 代币化美股映射 (MU)' },
+  ORCLB: { saTicker: 'ORCL', label: 'Oracle 代币化美股映射 (ORCL)' },
+  INTCB: { saTicker: 'INTC', label: 'Intel 代币化美股映射 (INTC)' },
+  ARMB: { saTicker: 'ARM', label: 'ARM 代币化美股映射 (ARM)' },
+  ASMLB: { saTicker: 'ASML', label: 'ASML 代币化美股映射 (ASML)' },
+  SMCIB: { saTicker: 'SMCI', label: 'Super Micro 代币化美股映射 (SMCI)' },
+  CRWDB: { saTicker: 'CRWD', label: 'CrowdStrike 代币化美股映射 (CRWD)' },
+  COSTB: { saTicker: 'COST', label: 'Costco 代币化美股映射 (COST)' },
+  LLYB: { saTicker: 'LLY', label: 'Eli Lilly 代币化美股映射 (LLY)' },
+  BABAB: { saTicker: 'BABA', label: 'Alibaba 代币化美股映射 (BABA)' },
+  HOODB: { saTicker: 'HOOD', label: 'Robinhood 代币化美股映射 (HOOD)' },
+  CRCLB: { saTicker: 'CRCL', label: 'Circle 代币化美股映射 (CRCL)' },
+  SOXXB: { saTicker: 'SOXX', label: 'SOXX 代币化美股映射 (SOXX)' },
+  QQQB: { saTicker: 'QQQ', label: 'QQQ 代币化美股映射 (QQQ)' },
+  SPYB: { saTicker: 'SPY', label: 'SPY 代币化美股映射 (SPY)' },
 };
 
 /**
- * Maps QuantDesk canonical symbols (including dynamically searched global symbols)
- * to official Seeking Alpha ticker symbols.
+ * Maps QuantDesk canonical symbols (including Binance stock perpetuals `ANT/USDT:PERP`,
+ * tokenized stock spot `SPCXB/USDT`, crypto perps `BTC/USDT:PERP`, and global equities)
+ * to official Seeking Alpha ticker symbols using the unified equity anchor registry.
  */
 export function mapSymbolToSeekingAlphaTicker(symbol: SymbolId): SeekingAlphaMapping {
   const upper = symbol.trim().toUpperCase();
-  if (upper === 'BTC/USDT') return { saTicker: 'BTC-USD', label: 'Bitcoin (BTC-USD)', isProxy: false };
-  if (upper === 'ETH/USDT') return { saTicker: 'ETH-USD', label: 'Ethereum (ETH-USD)', isProxy: false };
-  if (upper === 'SOL/USDT') return { saTicker: 'SOL-USD', label: 'Solana (SOL-USD)', isProxy: false };
+  if (upper === 'BTC/USDT' || upper === 'BTC/USDT:PERP') {
+    return { saTicker: 'BTC-USD', label: 'Bitcoin (BTC-USD)', isProxy: false };
+  }
+  if (upper === 'ETH/USDT' || upper === 'ETH/USDT:PERP') {
+    return { saTicker: 'ETH-USD', label: 'Ethereum (ETH-USD)', isProxy: false };
+  }
+  if (upper === 'SOL/USDT' || upper === 'SOL/USDT:PERP') {
+    return { saTicker: 'SOL-USD', label: 'Solana (SOL-USD)', isProxy: false };
+  }
   if (upper === 'NVDA.US') return { saTicker: 'NVDA', label: 'NVIDIA Corp (NVDA)', isProxy: false };
   if (upper === 'AAPL.US') return { saTicker: 'AAPL', label: 'Apple Inc. (AAPL)', isProxy: false };
 
+  // Unified Binance tokenized stock spot (*B/USDT) & TradFi stock perpetual (*/USDT:PERP) anchor
+  const anchor = resolveTokenizedEquityAnchor(upper);
+  if (anchor) {
+    return {
+      saTicker: anchor.saTicker,
+      label: `锚定美股 ${anchor.displayName} (${anchor.saTicker})`,
+      isProxy: true,
+    };
+  }
+
+  if (upper.endsWith('/USDT:PERP')) {
+    const base = upper.replace('/USDT:PERP', '');
+    return { saTicker: `${base}-USD`, label: `${base} (${base}-USD)`, isProxy: false };
+  }
   if (upper.endsWith('/USDT')) {
     const base = upper.replace('/USDT', '');
     const tokenized = TOKENIZED_EQUITY_SA_MAP[base];

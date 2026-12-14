@@ -3323,14 +3323,43 @@ export async function executeUnifiedOrder(
         const preferPapi =
           preferredMode === 'PORTFOLIO_MARGIN' && futuresCfg.environment === 'MAINNET';
 
-        const symFilters = await fetchBinanceSymbolFilters({
+        let resolvedFuturesSymbol = normalized.nativeSymbol;
+        let symFilters = await fetchBinanceSymbolFilters({
           marketType: 'FUTURES',
-          nativeSymbol: normalized.nativeSymbol,
+          nativeSymbol: resolvedFuturesSymbol,
           baseUrl: futuresCfg.baseUrl,
           proxyToken: futuresCfg.proxyToken,
           useTestnet: futuresCfg.useTestnet,
           fetchImpl,
         });
+        // Future-proof fallback: if a Binance tokenized stock (*B/USDT, e.g. SPCXB -> SPCXBUSDT)
+        // is not listed under *BUSDT on USDT-M Futures, automatically probe the underlying *USDT contract.
+        if (!symFilters && resolvedFuturesSymbol.endsWith('BUSDT') && resolvedFuturesSymbol.length >= 7) {
+          const strippedSymbol = `${resolvedFuturesSymbol.slice(0, -5)}USDT`;
+          let strippedFilters = await fetchBinanceSymbolFilters({
+            marketType: 'FUTURES',
+            nativeSymbol: strippedSymbol,
+            baseUrl: futuresCfg.baseUrl,
+            proxyToken: futuresCfg.proxyToken,
+            useTestnet: futuresCfg.useTestnet,
+            fetchImpl,
+          });
+          if (!strippedFilters) {
+            strippedFilters = await fetchBinanceSymbolFilters({
+              marketType: 'FUTURES',
+              nativeSymbol: strippedSymbol,
+              baseUrl: futuresCfg.baseUrl,
+              proxyToken: futuresCfg.proxyToken,
+              useTestnet: futuresCfg.useTestnet,
+              fetchImpl,
+              forceRefresh: true,
+            });
+          }
+          if (strippedFilters) {
+            resolvedFuturesSymbol = strippedSymbol;
+            symFilters = strippedFilters;
+          }
+        }
         const formatFuturesPrice = (px: number, filters: BinanceSymbolFilterSpec | null) =>
           quantizeToExchangeStep(px, filters?.tickSize, meta.precision, 'ROUND');
         const formatFuturesQty = (qtyVal: number, filters: BinanceSymbolFilterSpec | null) =>
@@ -3352,7 +3381,7 @@ export async function executeUnifiedOrder(
               method: 'POST',
               path: levPath,
               queryParams: {
-                symbol: normalized.nativeSymbol,
+                symbol: resolvedFuturesSymbol,
                 leverage: effectiveLeverage,
               },
               apiKey,
@@ -3368,7 +3397,7 @@ export async function executeUnifiedOrder(
 
           const alignedQtyStr = formatFuturesQty(finalQty, activeFilters);
           const baseQuery: Record<string, string | number> = {
-            symbol: normalized.nativeSymbol,
+            symbol: resolvedFuturesSymbol,
             side: effectiveSide,
             type: params.type,
             quantity: alignedQtyStr,
@@ -3432,7 +3461,7 @@ export async function executeUnifiedOrder(
         ) {
           const refreshed = await fetchBinanceSymbolFilters({
             marketType: 'FUTURES',
-            nativeSymbol: normalized.nativeSymbol,
+            nativeSymbol: resolvedFuturesSymbol,
             baseUrl: futuresCfg.baseUrl,
             proxyToken: futuresCfg.proxyToken,
             useTestnet: futuresCfg.useTestnet,
@@ -3504,6 +3533,8 @@ export async function executeUnifiedOrder(
                   ? '（低于币安 U本位合约最小名义下单额，例如 BTCUSDT 永续最低需 100 USDT 名义价值，可调高数量或切换现货下单）'
                   : code === -4014 || rawMsg.includes('tick size')
                     ? `（委托价精度未对齐币安合约最小跳动单位 tickSize${activeSymFilters?.tickSize ? ` (${activeSymFilters.tickSize})` : ''}，请按该步长微调价格后重试）`
+                  : code === -1121 || rawMsg.includes('invalid symbol')
+                    ? `（币安 U本位合约未上线代码 ${resolvedFuturesSymbol}：请确认该标的已上线币安合约，或切换为现货通道下单）`
                   : code === -1111 || rawMsg.includes('precision')
                     ? '（数量或价格精度超出币安合约步长限制，请按 0.001 步长调整后重试）'
                     : '';
@@ -3512,7 +3543,7 @@ export async function executeUnifiedOrder(
             executed: false,
             executionChannel: targetChannel,
             clientOrderId,
-            nativeSymbol: normalized.nativeSymbol,
+            nativeSymbol: resolvedFuturesSymbol,
             normalizedQty: finalQty,
             filledPrice: params.price,
             fee: 0,
@@ -3563,7 +3594,7 @@ export async function executeUnifiedOrder(
               : { closePosition: 'true' };
             const condQuery: Record<string, string | number> = usedPapi
               ? {
-                  symbol: normalized.nativeSymbol,
+                  symbol: resolvedFuturesSymbol,
                   side: closeSide,
                   strategyType: kind,
                   stopPrice: alignedStopPrice,
@@ -3571,7 +3602,7 @@ export async function executeUnifiedOrder(
                   ...qtyParams,
                 }
               : {
-                  symbol: normalized.nativeSymbol,
+                  symbol: resolvedFuturesSymbol,
                   side: closeSide,
                   type: kind,
                   stopPrice: alignedStopPrice,
@@ -3643,7 +3674,7 @@ export async function executeUnifiedOrder(
           executionChannel: targetChannel,
           clientOrderId,
           exchangeOrderId: exOrderId,
-          nativeSymbol: normalized.nativeSymbol,
+          nativeSymbol: resolvedFuturesSymbol,
           normalizedQty: finalQty,
           filledPrice: avgFill,
           fee: normalized.totalEstimatedCost,
@@ -4547,9 +4578,15 @@ const CURATED_BINANCE_SPOT_PROBE_ASSETS = [
   'AAPLB',
   'TSLAB',
   'NVDAB',
+  'AVGOB',
   'MSFTB',
   'AMZNB',
   'METAB',
+  'AMDB',
+  'TSMB',
+  'PLTRB',
+  'MUB',
+  'SPCXB',
   'COINB',
   'MSTRB',
   'BTC',

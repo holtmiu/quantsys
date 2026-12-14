@@ -110,12 +110,31 @@ export function getHigherTimeframe(timeframe: Timeframe): Timeframe | null {
   }
 }
 
+export const MAINSTREAM_US_RADAR_SYMBOLS: SymbolId[] = [
+  'NVDA.US',
+  'AAPL.US',
+  'AVGO.US',
+  'MSFT.US',
+  'GOOGL.US',
+  'AMZN.US',
+  'META.US',
+  'TSLA.US',
+  'AMD.US',
+  'TSM.US',
+  'PLTR.US',
+  'MU.US',
+  'NFLX.US',
+  'ORCL.US',
+  'INTC.US',
+  'QQQ.US',
+  'SPY.US',
+];
+
 export const DEFAULT_RADAR_SYMBOLS: SymbolId[] = [
   'BTC/USDT',
   'ETH/USDT',
   'SOL/USDT',
-  'NVDA.US',
-  'AAPL.US',
+  ...MAINSTREAM_US_RADAR_SYMBOLS,
   'GOOGLB/USDT',
 ];
 

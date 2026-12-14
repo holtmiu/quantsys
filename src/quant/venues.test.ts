@@ -133,3 +133,105 @@ test('executeUnifiedOrder blocks LIVE orders on paper venue and blocks Binance S
   assert.equal(binanceSpotUs.executed, false);
   assert.equal(binanceSpotUs.rejectCode, 'BINANCE_US_EQUITY_REQUIRES_FUTURES');
 });
+
+test('Binance tokenized *B stocks (SPCXB, AVGOB, AMDB, TSMB, etc.) map to underlying *USDT perpetuals without touching real crypto BNB', () => {
+  assert.equal(mapToNativeSymbol('SPCXB/USDT', 'binance', 'FUTURES'), 'SPCXUSDT');
+  assert.equal(mapToNativeSymbol('SPCXB/USDT', 'binance', 'SPOT'), 'SPCXBUSDT');
+  assert.equal(mapToNativeSymbol('AVGOB/USDT', 'binance', 'FUTURES'), 'AVGOUSDT');
+  assert.equal(mapToNativeSymbol('AVGO.US', 'binance', 'FUTURES'), 'AVGOUSDT');
+  assert.equal(mapToNativeSymbol('AMDB/USDT', 'binance', 'FUTURES'), 'AMDUSDT');
+  assert.equal(mapToNativeSymbol('TSMB/USDT', 'binance', 'FUTURES'), 'TSMUSDT');
+  assert.equal(mapToNativeSymbol('PLTRB/USDT', 'binance', 'FUTURES'), 'PLTRUSDT');
+  assert.equal(mapToNativeSymbol('MUB/USDT', 'binance', 'FUTURES'), 'MUUSDT');
+  // Legitimate crypto assets ending in B must NOT be stripped
+  assert.equal(mapToNativeSymbol('BNB/USDT', 'binance', 'FUTURES'), 'BNBUSDT');
+  assert.equal(mapToNativeSymbol('ARB/USDT', 'binance', 'FUTURES'), 'ARBUSDT');
+});
+
+test('executeUnifiedOrder dynamically resolves unknown *B tokenized stock to *USDT via Binance Futures exchangeInfo fallback', async () => {
+  const sentOrderUrls: string[] = [];
+  const mockFetch: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/fapi/v1/exchangeInfo')) {
+      return new Response(
+        JSON.stringify({
+          symbols: [
+            {
+              symbol: 'NEWSTKUSDT',
+              filters: [
+                { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+                { filterType: 'LOT_SIZE', stepSize: '0.01', minQty: '0.01' },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/fapi/v1/leverage') || url.includes('/papi/v1/um/leverage')) {
+      return new Response(JSON.stringify({ leverage: 3, symbol: 'NEWSTKUSDT' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/fapi/v1/order') || url.includes('/papi/v1/um/order')) {
+      sentOrderUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          orderId: 998877,
+          status: 'NEW',
+          executedQty: '0',
+          avgPrice: '0',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ code: -1, msg: 'unexpected' }), { status: 400 });
+  };
+
+  const res = await executeUnifiedOrder({
+    symbol: 'NEWSTKB/USDT',
+    venueId: 'binance',
+    side: 'BUY',
+    type: 'LIMIT',
+    quantity: 5,
+    price: 100.126,
+    marketType: 'FUTURES',
+    futuresAction: 'OPEN_LONG',
+    leverage: 3,
+    executionMode: 'LIVE',
+    source: 'MANUAL',
+    riskContext: {
+      accountEquityUsdt: 10000,
+      dailyPnlPct: 0,
+      positions: [],
+      riskConfig: DEFAULT_RISK_CONFIG,
+      circuitBreakerTripped: false,
+    },
+    env: {
+      LIVE_TRADING_ENABLED: 'true',
+      BINANCE_API_KEY: 'testkey',
+      BINANCE_API_SECRET: 'testsecret',
+      BINANCE_ACCOUNT_MODE: 'CLASSIC',
+    },
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.approved, true);
+  assert.equal(res.executed, true);
+  assert.equal(res.nativeSymbol, 'NEWSTKUSDT');
+  assert.equal(sentOrderUrls.length, 1);
+  assert.ok(sentOrderUrls[0].includes('symbol=NEWSTKUSDT'), 'should submit stripped NEWSTKUSDT contract');
+  assert.ok(sentOrderUrls[0].includes('price=100.13'), 'should quantize price using NEWSTKUSDT tickSize 0.01');
+});
+
+test('Mainstream US stocks including Broadcom (AVGO.US) are present in default SYMBOLS and radar defaults', async () => {
+  const { SYMBOLS } = await import('./marketGenerator.ts');
+  const { DEFAULT_RADAR_SYMBOLS } = await import('./radarEngine.ts');
+  const catalogSet = new Set(SYMBOLS.map((s) => s.symbol));
+  const radarSet = new Set(DEFAULT_RADAR_SYMBOLS);
+  for (const sym of ['AVGO.US', 'NVDA.US', 'AAPL.US', 'MSFT.US', 'GOOGL.US', 'AMZN.US', 'META.US', 'TSLA.US', 'AMD.US', 'TSM.US', 'PLTR.US', 'MU.US', 'QQQ.US', 'SPY.US']) {
+    assert.ok(catalogSet.has(sym), `${sym} should exist in SYMBOLS catalog`);
+    assert.ok(radarSet.has(sym), `${sym} should exist in DEFAULT_RADAR_SYMBOLS`);
+  }
+});

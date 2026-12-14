@@ -144,4 +144,72 @@ test('opinion/pundit prediction headlines are discounted by 0.3x while hard fact
   assert.ok(scoredFact.score <= -56);
 });
 
+test('unified equityAnchor maps Binance stock perpetuals and *B tokenized stocks to exact US/ADR tickers', async () => {
+  const { resolveTokenizedEquityAnchor } = await import('./equityAnchor.ts');
+  const { resolveTokenizedEquityYahooTicker } = await import('../server/marketData.ts');
+
+  // Stock perpetuals (*/USDT:PERP)
+  const antPerp = mapSymbolToSeekingAlphaTicker('ANT/USDT:PERP');
+  assert.equal(antPerp.saTicker, 'ANT');
+  assert.equal(antPerp.isProxy, true);
+  assert.ok(antPerp.label.includes('Anthropic'));
+  assert.equal(resolveTokenizedEquityAnchor('ANT/USDT:PERP')?.quoteSymbol, 'ANT.US');
+  assert.equal(resolveTokenizedEquityYahooTicker('ANT/USDT:PERP'), 'ANT');
+
+  assert.equal(mapSymbolToSeekingAlphaTicker('SPCX/USDT:PERP').saTicker, 'SPCX');
+  assert.equal(mapSymbolToSeekingAlphaTicker('SPCXB/USDT').saTicker, 'SPCX');
+  assert.equal(mapSymbolToSeekingAlphaTicker('AVGO/USDT:PERP').saTicker, 'AVGO');
+  assert.equal(mapSymbolToSeekingAlphaTicker('MUU/USDT:PERP').saTicker, 'MUU');
+  assert.equal(mapSymbolToSeekingAlphaTicker('MUUB/USDT').saTicker, 'MUU');
+
+  // Special overrides: BRK.B / BRK-B & HK ADRs
+  const brk = resolveTokenizedEquityAnchor('BRKBB/USDT');
+  assert.equal(brk?.saTicker, 'BRK.B');
+  assert.equal(brk?.yahooTicker, 'BRK-B');
+  assert.equal(brk?.quoteSymbol, 'BRK-B.US');
+  assert.equal(mapSymbolToSeekingAlphaTicker('BRKBB/USDT').saTicker, 'BRK.B');
+  assert.equal(mapSymbolToSeekingAlphaTicker('TENCENT/USDT:PERP').saTicker, 'TCEHY');
+  assert.equal(resolveTokenizedEquityYahooTicker('TENCENT/USDT:PERP'), '0700.HK');
+
+  // Pure crypto perpetuals still map cleanly to -USD without colliding
+  assert.equal(mapSymbolToSeekingAlphaTicker('BTC/USDT:PERP').saTicker, 'BTC-USD');
+  assert.equal(mapSymbolToSeekingAlphaTicker('ETH/USDT:PERP').saTicker, 'ETH-USD');
+  assert.equal(mapSymbolToSeekingAlphaTicker('DOGE/USDT:PERP').saTicker, 'DOGE-USD');
+  assert.equal(resolveTokenizedEquityAnchor('BTC/USDT:PERP'), null);
+  assert.equal(resolveTokenizedEquityAnchor('QNT/USDT:PERP'), null);
+  assert.equal(resolveTokenizedEquityAnchor('QNTB/USDT')?.saTicker, 'QNT');
+});
+
+test('fetchSeekingAlphaFeed retries plain equity ticker when unknown stock perp -USD RSS returns 404', async () => {
+  const { fetchSeekingAlphaFeed } = await import('../server/seekingAlpha.ts');
+  const requestedUrls: string[] = [];
+  const fakeFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    requestedUrls.push(url);
+    if (url.includes('NEWCO-USD.xml')) {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (url.includes('NEWCO.xml')) {
+      return new Response(
+        `<?xml version="1.0"?><rss xmlns:sa="https://seekingalpha.com/api/1.0"><channel><item>
+          <title>NewCo beats Q4 revenue estimates</title>
+          <link>https://seekingalpha.com/news/99999</link>
+          <guid>https://seekingalpha.com/MarketCurrent:99999</guid>
+          <pubDate>Thu, 10 Dec 2026 02:15:00 GMT</pubDate>
+        </item></channel></rss>`,
+        { status: 200 }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  const result = await fetchSeekingAlphaFeed('NEWCO/USDT:PERP', true, fakeFetch);
+  assert.equal(result.sourceMode, 'live-seeking-alpha');
+  assert.equal(result.saTicker, 'NEWCO');
+  assert.equal(result.events.length, 1);
+  assert.ok(requestedUrls.some((u) => u.includes('NEWCO-USD.xml')));
+  assert.ok(requestedUrls.some((u) => u.includes('NEWCO.xml')));
+});
+
+
 

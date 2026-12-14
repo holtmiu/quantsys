@@ -7,6 +7,7 @@ import {
   isPerpetualSymbol,
   isValidCanonicalSymbol,
 } from '../quant/marketGenerator.ts';
+import { resolveTokenizedEquityAnchor } from '../quant/equityAnchor.ts';
 import { parseBinanceProxyBaseUrl } from './liveExecution.ts';
 import type {
   AssetClass,
@@ -50,13 +51,15 @@ export interface KlinesFetchResult {
 export function toYahooTicker(symbol: SymbolId): string {
   const upper = symbol.trim().toUpperCase();
   if (upper.endsWith('/USDT:PERP')) {
+    const anchor = resolveTokenizedEquityAnchor(upper);
+    if (anchor) return anchor.yahooTicker;
     const base = upper.replace('/USDT:PERP', '');
-    if (TOKENIZED_STOCK_TO_YAHOO[base]) return TOKENIZED_STOCK_TO_YAHOO[base];
     return `${base}-USD`;
   }
   if (upper.endsWith('/USDT')) {
+    const anchor = resolveTokenizedEquityAnchor(upper);
+    if (anchor) return anchor.yahooTicker;
     const base = upper.replace('/USDT', '');
-    if (TOKENIZED_STOCK_TO_YAHOO[base]) return TOKENIZED_STOCK_TO_YAHOO[base];
     return `${base}-USD`;
   }
   if (upper.endsWith('.HK')) {
@@ -270,55 +273,14 @@ export function aggregateCandles(candles: Candle[], bucketSeconds: number): Cand
   return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
 }
 
-const TOKENIZED_STOCK_TO_YAHOO: Record<string, string> = {
-  GOOGL: 'GOOGL',
-  GOOGLB: 'GOOGL',
-  AAPL: 'AAPL',
-  AAPLB: 'AAPL',
-  TSLA: 'TSLA',
-  TSLAB: 'TSLA',
-  NVDA: 'NVDA',
-  NVDAB: 'NVDA',
-  AMZN: 'AMZN',
-  AMZNB: 'AMZN',
-  MSFT: 'MSFT',
-  MSFTB: 'MSFT',
-  META: 'META',
-  METAB: 'META',
-  SOXL: 'SOXL',
-  SOXLB: 'SOXL',
-  COIN: 'COIN',
-  COINB: 'COIN',
-  MSTR: 'MSTR',
-  MSTRB: 'MSTR',
-  QQQ: 'QQQ',
-  QQQB: 'QQQ',
-  SPY: 'SPY',
-  SPYB: 'SPY',
-  TQQQ: 'TQQQ',
-  TQQQB: 'TQQQ',
-  SQQQ: 'SQQQ',
-  SQQQB: 'SQQQ',
-  NVDAX: 'NVDA',
-  AAPLX: 'AAPL',
-  TSLAX: 'TSLA',
-  GOOGLX: 'GOOGL',
-};
-
 /**
- * Resolves a Binance tokenized stock spot (GOOGLB/USDT, AAPLB/USDT) or stock perpetual
- * (GOOGL/USDT:PERP, AAPL/USDT:PERP) symbol to its underlying Yahoo Finance equity ticker
- * so multi-year pre-listing K-line history can be seamlessly stitched.
+ * Resolves a Binance tokenized stock spot (GOOGLB/USDT, SPCXB/USDT, ANTB/USDT) or stock perpetual
+ * (ANT/USDT:PERP, GOOGL/USDT:PERP, AVGO/USDT:PERP) symbol to its underlying Yahoo Finance equity
+ * ticker via the unified equityAnchor registry so multi-year pre-listing K-line history can be
+ * seamlessly stitched.
  */
 export function resolveTokenizedEquityYahooTicker(symbol: SymbolId): string | null {
-  const upper = symbol.trim().toUpperCase();
-  if (upper.endsWith('/USDT:PERP')) {
-    const base = upper.replace('/USDT:PERP', '');
-    return TOKENIZED_STOCK_TO_YAHOO[base] ?? null;
-  }
-  if (!upper.endsWith('/USDT')) return null;
-  const base = upper.replace('/USDT', '');
-  return TOKENIZED_STOCK_TO_YAHOO[base] ?? null;
+  return resolveTokenizedEquityAnchor(symbol)?.yahooTicker ?? null;
 }
 
 /**
@@ -574,7 +536,7 @@ async function getBinanceUniverse(fetchImpl: typeof fetch = fetch): Promise<Bina
     if (!/^[A-Z0-9]{2,10}$/.test(base)) continue;
     const price = Number(row.lastPrice);
     const quoteVolume = Number(row.quoteVolume);
-    const isKnownStock = Boolean(TOKENIZED_STOCK_TO_YAHOO[base]);
+    const isKnownStock = Boolean(resolveTokenizedEquityAnchor(`${base}/USDT`));
     if (
       !Number.isFinite(price) ||
       price <= 0 ||
@@ -626,7 +588,7 @@ async function getBinanceFuturesUniverse(
     if (!/^[A-Z0-9]{2,10}$/.test(base)) continue;
     const price = Number(row.lastPrice);
     const quoteVolume = Number(row.quoteVolume);
-    const isKnownStock = Boolean(TOKENIZED_STOCK_TO_YAHOO[base]);
+    const isKnownStock = Boolean(resolveTokenizedEquityAnchor(`${base}/USDT:PERP`));
     if (
       !Number.isFinite(price) ||
       price <= 0 ||
@@ -670,6 +632,8 @@ const CRYPTO_CN_ALIASES: Record<string, string[]> = {
   // Binance TradFi Stock Perpetuals & Tokenized Stocks
   AAPL: ['苹果', 'apple', '币安苹果', 'aapl', 'bian'],
   AAPLB: ['苹果', 'apple', '币安苹果', 'aapl', 'bian'],
+  AVGO: ['博通', 'broadcom', 'avgo', '币安博通'],
+  AVGOB: ['博通', 'broadcom', 'avgo', '币安博通'],
   GOOGL: ['谷歌', 'google', 'alphabet', '币安谷歌', 'googl', 'bian'],
   GOOGLB: ['谷歌', 'google', 'alphabet', '币安谷歌', 'googl', 'bian'],
   NVDA: ['英伟达', 'nvidia', '币安英伟达', 'nvda', 'bian'],
@@ -682,6 +646,38 @@ const CRYPTO_CN_ALIASES: Record<string, string[]> = {
   AMZNB: ['亚马逊', 'amazon', 'amzn'],
   META: ['meta', '脸书', 'facebook'],
   METAB: ['meta', '脸书', 'facebook'],
+  AMD: ['超威', '超威半导体', 'amd'],
+  AMDB: ['超威', '超威半导体', 'amd'],
+  TSM: ['台积电', 'tsmc', 'tsm'],
+  TSMB: ['台积电', 'tsmc', 'tsm'],
+  PLTR: ['palantir', '帕兰蒂尔', 'pltr'],
+  PLTRB: ['palantir', '帕兰蒂尔', 'pltr'],
+  MU: ['美光', '美光科技', 'micron', 'mu'],
+  MUB: ['美光', '美光科技', 'micron', 'mu'],
+  NFLX: ['奈飞', '网飞', 'netflix', 'nflx'],
+  NFLXB: ['奈飞', '网飞', 'netflix', 'nflx'],
+  ORCL: ['甲骨文', 'oracle', 'orcl'],
+  ORCLB: ['甲骨文', 'oracle', 'orcl'],
+  INTC: ['英特尔', 'intel', 'intc'],
+  INTCB: ['英特尔', 'intel', 'intc'],
+  ARM: ['安谋', 'arm'],
+  ARMB: ['安谋', 'arm'],
+  ASML: ['阿斯麦', 'asml'],
+  ASMLB: ['阿斯麦', 'asml'],
+  SPCX: ['spacex', '星舰', 'spcx'],
+  SPCXB: ['spacex', '星舰', 'spcx'],
+  SMCI: ['超微电脑', 'smci'],
+  SMCIB: ['超微电脑', 'smci'],
+  LLY: ['礼来', 'lilly', 'lly'],
+  LLYB: ['礼来', 'lilly', 'lly'],
+  COST: ['开市客', 'costco', 'cost'],
+  COSTB: ['开市客', 'costco', 'cost'],
+  BABA: ['阿里巴巴', '阿里', 'alibaba', 'baba'],
+  BABAB: ['阿里巴巴', '阿里', 'alibaba', 'baba'],
+  HOOD: ['robinhood', 'hood'],
+  HOODB: ['robinhood', 'hood'],
+  CRCL: ['circle', 'crcl'],
+  CRCLB: ['circle', 'crcl'],
   COIN: ['coinbase', 'coin'],
   COINB: ['coinbase', 'coin'],
   MSTR: ['微策略', 'microstrategy', 'mstr'],
@@ -690,10 +686,30 @@ const CRYPTO_CN_ALIASES: Record<string, string[]> = {
   QQQB: ['纳指', '纳斯达克', 'qqq'],
   SPY: ['标普', '标普500', 'spy'],
   SPYB: ['标普', '标普500', 'spy'],
+  SOXX: ['半导体', '费城半导体', 'soxx'],
+  SOXXB: ['半导体', '费城半导体', 'soxx'],
   TQQQ: ['三倍纳指', '做多纳指', 'tqqq'],
   TQQQB: ['三倍纳指', '做多纳指', 'tqqq'],
   SQQQ: ['三倍做空纳指', '做空纳指', 'sqqq'],
   SQQQB: ['三倍做空纳指', '做空纳指', 'sqqq'],
+  ANT: ['anthropic', 'claude', '克劳德', 'ant'],
+  ANTB: ['anthropic', 'claude', '克劳德', 'ant'],
+  MUU: ['两倍美光', '2倍美光', '美光', 'muu'],
+  MUUB: ['两倍美光', '2倍美光', '美光', 'muu'],
+  BRKB: ['伯克希尔', '巴菲特', 'berkshire', 'brk'],
+  BRKBB: ['伯克希尔', '巴菲特', 'berkshire', 'brk'],
+  CRWV: ['coreweave', 'crwv'],
+  CRWVB: ['coreweave', 'crwv'],
+  NBIS: ['nebius', 'nbis'],
+  NBISB: ['nebius', 'nbis'],
+  RDDT: ['reddit', 'rddt'],
+  RDDTB: ['reddit', 'rddt'],
+  RKLB: ['rocket lab', '火箭实验室', 'rklb'],
+  RKLBB: ['rocket lab', '火箭实验室', 'rklb'],
+  TENCENT: ['腾讯', 'tencent', 'tcehy'],
+  TENCENTB: ['腾讯', 'tencent', 'tcehy'],
+  XIAOMI: ['小米', 'xiaomi', 'xiacf'],
+  XIAOMIB: ['小米', 'xiaomi', 'xiacf'],
 };
 
 async function searchBinanceHits(
@@ -713,7 +729,8 @@ async function searchBinanceHits(
     const baseLower = item.base.toLowerCase();
     const pairLower = item.symbol.toLowerCase();
     const aliases = CRYPTO_CN_ALIASES[item.base] ?? [];
-    const strippedB = baseLower.endsWith('b') && TOKENIZED_STOCK_TO_YAHOO[item.base]
+    const anchor = resolveTokenizedEquityAnchor(`${item.base}/USDT`);
+    const strippedB = baseLower.endsWith('b') && anchor
       ? baseLower.slice(0, -1)
       : '';
     return (
@@ -736,8 +753,9 @@ async function searchBinanceHits(
 
     const precision = item.price >= 100 ? 2 : item.price >= 1 ? 3 : item.price >= 0.01 ? 4 : 6;
     const aliases = CRYPTO_CN_ALIASES[item.base] ?? [];
-    const isStock = Boolean(TOKENIZED_STOCK_TO_YAHOO[item.base]);
-    const cnLabel = aliases[0] ? `${aliases[0]} ` : '';
+    const anchor = resolveTokenizedEquityAnchor(canonical);
+    const isStock = Boolean(anchor);
+    const cnLabel = aliases[0] ? `${aliases[0]} ` : anchor ? `${anchor.displayName} ` : '';
     const inferred = inferSymbolMeta(canonical, {
       name: isStock ? `${cnLabel}${item.base} 币安永续 (可做多/做空)` : `${item.base} U本位永续${cnLabel ? ` (${aliases[0]})` : ''}`,
       basePrice: item.price,
@@ -780,10 +798,11 @@ async function searchBinanceHits(
 
     const precision = item.price >= 100 ? 2 : item.price >= 1 ? 3 : item.price >= 0.01 ? 4 : 6;
     const aliases = CRYPTO_CN_ALIASES[item.base] ?? [];
-    const isStock = Boolean(TOKENIZED_STOCK_TO_YAHOO[item.base]);
+    const anchor = resolveTokenizedEquityAnchor(canonical);
+    const isStock = Boolean(anchor);
     const cnLabel = aliases[0] ? ` (${aliases[0]})` : '';
     const inferred = inferSymbolMeta(canonical, {
-      name: isStock ? `${aliases[0] ?? item.base} ${item.base} 币安股票现货` : `${item.base} 现货${cnLabel}`,
+      name: isStock ? `${aliases[0] ?? anchor?.displayName ?? item.base} ${item.base} 币安股票现货` : `${item.base} 现货${cnLabel}`,
       basePrice: item.price,
       precision,
       marketType: 'SPOT',
@@ -935,8 +954,7 @@ export async function searchGlobalMarketSymbols(params: {
   const bySymbol = new Map<SymbolId, MarketSearchHit>();
   const addHit = (hit: MarketSearchHit) => {
     const isBinanceStockAlias =
-      hit.provider === 'binance' &&
-      Boolean(TOKENIZED_STOCK_TO_YAHOO[hit.symbol.replace(/\/USDT(:PERP)?$/, '')]);
+      hit.provider === 'binance' && Boolean(resolveTokenizedEquityAnchor(hit.symbol));
     if (
       assetFilter !== 'ALL' &&
       hit.assetClass !== assetFilter &&
@@ -963,7 +981,8 @@ export async function searchGlobalMarketSymbols(params: {
   const scoreHit = (h: MarketSearchHit): number => {
     const sym = h.symbol.toUpperCase();
     const base = sym.replace(/(\/USDT:PERP|\/USDT|\.US|\.HK|\.SH|\.SZ|\.CFFEX)$/, '');
-    const strippedB = base.endsWith('B') && TOKENIZED_STOCK_TO_YAHOO[base] ? base.slice(0, -1) : base;
+    const anchor = resolveTokenizedEquityAnchor(sym);
+    const strippedB = anchor ? anchor.futuresBase : base;
     let score = 10;
     if (sym === qUpper || base === qUpper || strippedB === qUpper) score = 100;
     else if (base.startsWith(qUpper) || strippedB.startsWith(qUpper)) score = 65;

@@ -2611,14 +2611,14 @@ export default function App() {
     <div className="min-h-screen qd-workbench-canvas text-[var(--qd-text)] flex flex-col">
       {/* Luxury Translucent Three-Zone Top Bar */}
       <header className="sticky top-0 z-30 border-b border-[var(--qd-border)] bg-[var(--qd-header-bg)] backdrop-blur-xl shrink-0">
-        <div className="h-13 px-4 lg:px-6 flex items-center justify-between gap-6">
+        <div className="h-12 md:h-13 px-3 md:px-4 lg:px-6 flex items-center justify-between gap-2 md:gap-6">
           <a
             href="#terminal"
             onClick={(e) => {
               e.preventDefault();
               setActiveTab('terminal');
             }}
-            className="text-base font-bold tracking-tight text-[var(--qd-text)] whitespace-nowrap shrink-0 flex items-center gap-2.5 group"
+            className="text-[15px] md:text-base font-bold tracking-tight text-[var(--qd-text)] whitespace-nowrap shrink-0 flex items-center gap-2 group"
           >
             <span
               className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--qd-accent-soft)] border border-[var(--qd-accent)]/35 transition-transform duration-200 group-hover:scale-105"
@@ -2653,7 +2653,7 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 md:gap-2 shrink-0">
             <motion.button
               type="button"
               data-testid="global-agent-trigger"
@@ -2662,7 +2662,7 @@ export default function App() {
               transition={SPRING_TACTILE}
               onClick={() => setAgentDrawerOpen((v) => !v)}
               title="打开 QuantDesk AI Agent 副驾 (Cmd/Ctrl + J)"
-              className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 h-9 md:h-8 px-2.5 md:px-3 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 agentDrawerOpen
                   ? 'border-[var(--qd-accent)] bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)]'
                   : 'qd-card-surface text-[var(--qd-text)] hover:border-[var(--qd-accent)]/50'
@@ -2683,10 +2683,11 @@ export default function App() {
                 whileTap={{ scale: 0.96 }}
                 transition={SPRING_TACTILE}
                 onClick={handleResetCircuitBreaker}
-                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-[var(--qd-up)] hover:opacity-90 text-xs font-semibold text-white transition-opacity whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+                className="inline-flex items-center gap-1.5 h-9 md:h-8 px-2.5 md:px-3 rounded-xl bg-[var(--qd-up)] hover:opacity-90 text-xs font-semibold text-white transition-opacity whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                <span>解除熔断</span>
+                <span className="sm:hidden">解除</span>
+                <span className="hidden sm:inline">解除熔断</span>
               </motion.button>
             ) : (
               <motion.button
@@ -2696,48 +2697,24 @@ export default function App() {
                 whileTap={{ scale: 0.96 }}
                 transition={SPRING_TACTILE}
                 onClick={handleTriggerKillSwitch}
-                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-[var(--qd-down)] hover:opacity-90 text-xs font-semibold text-white transition-opacity whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+                className="inline-flex items-center gap-1.5 h-9 md:h-8 px-2.5 md:px-3 rounded-xl bg-[var(--qd-down)] hover:opacity-90 text-xs font-semibold text-white transition-opacity whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
               >
                 <AlertOctagon className="h-3.5 w-3.5" />
-                <span>紧急熔断平仓</span>
+                <span className="sm:hidden">熔断</span>
+                <span className="hidden sm:inline">紧急熔断平仓</span>
               </motion.button>
             )}
           </div>
         </div>
-
-        {/* Clean Mobile Navigation Strip (< md only) */}
-        <nav
-          aria-label="移动端主导航"
-          className="md:hidden flex items-center gap-5 px-4 border-t border-[var(--qd-border)] overflow-x-auto no-scrollbar"
-        >
-          {NAV_ITEMS.map((item) => {
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`relative py-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  active
-                    ? 'text-[var(--qd-text)]'
-                    : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
-                }`}
-              >
-                <span>{item.label}</span>
-                {active && <SlidingTabUnderline layoutId="app-mobile-nav-underline" />}
-              </button>
-            );
-          })}
-        </nav>
       </header>
 
       {state.circuitBreakerTripped && (
         <div
           role="alert"
-          className="px-6 py-2.5 bg-rose-950/75 border-b border-rose-500/40 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-200"
+          className="px-4 md:px-6 py-2.5 bg-rose-950/75 border-b border-rose-500/40 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200"
         >
           <span>
-            全局风控熔断已激活：自动下单引擎已停机，所有跨市场持仓已强平，新开仓委托将被风控网关自动拦截。
+            全局风控熔断已激活：自动下单引擎已停机，新开仓委托将被风控网关自动拦截。
           </span>
           <button
             type="button"
@@ -2749,7 +2726,7 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 flex flex-col min-h-0" aria-label={activeNavLabel}>
+      <main className="flex-1 flex flex-col min-h-0 pb-16 md:pb-0" aria-label={activeNavLabel}>
         <WorkbenchViewTransition viewKey={activeTab}>
         {activeTab === 'terminal' && (
           <MarketTerminalView
@@ -3066,6 +3043,52 @@ export default function App() {
         {activeTab === 'architecture' && <ArchitectureView />}
         </WorkbenchViewTransition>
       </main>
+
+      {/* Native Mobile Fixed Bottom Tab Bar (< md only, thumb-zone ergonomic navigation) */}
+      <nav
+        aria-label="移动端底部主导航"
+        data-testid="mobile-bottom-nav"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-[var(--qd-border)] bg-[var(--qd-header-bg)] backdrop-blur-xl pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="grid grid-cols-5 h-14 items-center">
+          {(
+            [
+              { id: 'terminal' as WorkspaceTab, label: '盯盘', icon: Activity },
+              { id: 'account' as WorkspaceTab, label: '资产', icon: Wallet },
+              { id: 'strategy' as WorkspaceTab, label: '回测', icon: FlaskConical },
+              { id: 'exchanges' as WorkspaceTab, label: '网关', icon: Plug },
+              { id: 'risk' as WorkspaceTab, label: '风控', icon: ShieldAlert },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                aria-current={active ? 'page' : undefined}
+                className={`relative flex flex-col items-center justify-center min-h-[44px] h-full gap-0.5 transition-colors cursor-pointer ${
+                  active
+                    ? 'text-[var(--qd-accent-text)]'
+                    : 'text-[var(--qd-text-muted)] active:text-[var(--qd-text)]'
+                }`}
+              >
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0 inset-x-4 h-[2px] rounded-full bg-[var(--qd-accent)]"
+                  />
+                )}
+                <Icon className="h-[19px] w-[19px]" strokeWidth={active ? 2.25 : 1.8} />
+                <span className={`text-[10.5px] leading-none tracking-tight ${active ? 'font-semibold' : 'font-medium'}`}>
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       <GlobalAgentCopilotDrawer
         open={agentDrawerOpen}

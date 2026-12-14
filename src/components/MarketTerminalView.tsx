@@ -65,6 +65,7 @@ import { STRATEGY_MODE_LABELS } from '../quant/backtest';
 import {
   DEFAULT_RADAR_SYMBOLS,
   DEFAULT_RADAR_THRESHOLDS,
+  MAINSTREAM_US_RADAR_SYMBOLS,
   countActiveRadarBadgeSignals,
   isEquitySessionClosed,
   isTradableRadarSymbol,
@@ -134,6 +135,7 @@ import {
 } from '../quant/livePositionFilter';
 import { summarizeChartSentiment } from '../quant/sentiment';
 import { calculateATR } from '../quant/indicators';
+import { resolveTokenizedEquityAnchor } from '../quant/equityAnchor';
 import {
   getCompatibleVenuesForSymbol,
   isBinanceTradFiUsSymbol,
@@ -295,7 +297,16 @@ interface MarketTerminalViewProps {
 const TIMEFRAMES: Timeframe[] = ALL_TIMEFRAMES;
 const FAVORITES_STORAGE_KEY = 'quantdesk_favorite_symbols_v1';
 const RADAR_SYMBOLS_STORAGE_KEY = 'quantdesk_radar_symbols_v1';
-const DEFAULT_FAVORITES: SymbolId[] = ['BTC/USDT', 'NVDA.US', 'AAPL.US', '600519.SH'];
+const RADAR_US_CORE_SEED_KEY = 'quantdesk_radar_us_core_v2_seeded';
+const DEFAULT_FAVORITES: SymbolId[] = [
+  'BTC/USDT',
+  'NVDA.US',
+  'AVGO.US',
+  'AAPL.US',
+  'MSFT.US',
+  'TSLA.US',
+  '600519.SH',
+];
 
 function loadFavoriteSymbols(): SymbolId[] {
   if (typeof window === 'undefined') return DEFAULT_FAVORITES;
@@ -313,11 +324,22 @@ function loadRadarSymbols(): SymbolId[] {
   if (typeof window === 'undefined') return DEFAULT_RADAR_SYMBOLS;
   try {
     const raw = window.localStorage.getItem(RADAR_SYMBOLS_STORAGE_KEY);
-    if (!raw) return DEFAULT_RADAR_SYMBOLS;
+    const seededUsCore = window.localStorage.getItem(RADAR_US_CORE_SEED_KEY) === '1';
+    if (!raw) {
+      window.localStorage.setItem(RADAR_US_CORE_SEED_KEY, '1');
+      return DEFAULT_RADAR_SYMBOLS;
+    }
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return DEFAULT_RADAR_SYMBOLS;
     const filtered = (parsed as string[]).filter((s) => isTradableRadarSymbol(s)) as SymbolId[];
-    return filtered.length > 0 ? filtered : DEFAULT_RADAR_SYMBOLS;
+    if (filtered.length === 0) return DEFAULT_RADAR_SYMBOLS;
+    if (!seededUsCore) {
+      const merged = Array.from(new Set<SymbolId>([...filtered, ...MAINSTREAM_US_RADAR_SYMBOLS]));
+      window.localStorage.setItem(RADAR_SYMBOLS_STORAGE_KEY, JSON.stringify(merged));
+      window.localStorage.setItem(RADAR_US_CORE_SEED_KEY, '1');
+      return merged;
+    }
+    return filtered;
   } catch {
     return DEFAULT_RADAR_SYMBOLS;
   }
@@ -460,6 +482,46 @@ export function MarketTerminalView({
   const [rightDockTab, setRightDockTab] = useState<'order' | 'radar'>('order');
   const [sidebarLayout, setSidebarLayout] = useState<SidebarLayoutState>(() => loadSidebarLayout());
 
+  // Focused mobile/tablet (< xl) workspace tab state (keeps desktop 1440px 3-column grid untouched)
+  const [mobileSection, setMobileSection] = useState<
+    'chart' | 'radar' | 'order' | 'blotter' | 'watchlist'
+  >('chart');
+  const [isXlViewport, setIsXlViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 1280px)').matches : true
+  );
+  const [isMobileSm, setIsMobileSm] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 639px)').matches : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const xlMq = window.matchMedia('(min-width: 1280px)');
+    const smMq = window.matchMedia('(max-width: 639px)');
+    const syncVp = () => {
+      setIsXlViewport(xlMq.matches);
+      setIsMobileSm(smMq.matches);
+    };
+    syncVp();
+    xlMq.addEventListener('change', syncVp);
+    smMq.addEventListener('change', syncVp);
+    return () => {
+      xlMq.removeEventListener('change', syncVp);
+      smMq.removeEventListener('change', syncVp);
+    };
+  }, []);
+
+  const handleSelectMobileSection = useCallback(
+    (section: 'chart' | 'radar' | 'order' | 'blotter' | 'watchlist') => {
+      setMobileSection(section);
+      if (section === 'order') setRightDockTab('order');
+      if (section === 'radar') setRightDockTab('radar');
+      if (section === 'chart') {
+        window.setTimeout(() => window.dispatchEvent(new Event('resize')), 60);
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     saveSidebarLayout(sidebarLayout);
     // Notify Lightweight Charts & responsive canvases smoothly after CSS grid-template-columns settles
@@ -492,6 +554,7 @@ export function MarketTerminalView({
 
   const openRightDockTab = useCallback((tab: 'order' | 'radar') => {
     setRightDockTab(tab);
+    setMobileSection(tab === 'radar' ? 'radar' : 'order');
     setSidebarLayout((prev) => (prev.rightCollapsed ? { ...prev, rightCollapsed: false } : prev));
   }, []);
 
@@ -877,6 +940,98 @@ export function MarketTerminalView({
     }, 30_000);
     return () => window.clearInterval(timer);
   }, [fetchDerivativesNow]);
+
+  // Unified underlying US/HK stock anchor + live underlying equity quote for Binance tokenized stocks & stock perps
+  const activeEquityAnchor = useMemo(
+    () => resolveTokenizedEquityAnchor(activeSymbol),
+    [activeSymbol]
+  );
+  const [anchoredEquityQuote, setAnchoredEquityQuote] = useState<{
+    symbol: SymbolId;
+    price: number;
+    change24hPct: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const quoteSym = activeEquityAnchor?.quoteSymbol ?? null;
+    if (!quoteSym) {
+      setAnchoredEquityQuote(null);
+      return;
+    }
+    let cancelled = false;
+    setAnchoredEquityQuote((prev) => (prev?.symbol === quoteSym ? prev : null));
+
+    const loadUnderlyingQuote = async () => {
+      try {
+        const res = await fetch(`/api/market/tickers?symbols=${encodeURIComponent(quoteSym)}`);
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          tickers?: Record<string, { price?: number; change24hPct?: number }>;
+        };
+        const live = data?.tickers?.[quoteSym];
+        if (!cancelled && live && Number.isFinite(live.price) && (live.price ?? 0) > 0) {
+          setAnchoredEquityQuote({
+            symbol: quoteSym,
+            price: live.price as number,
+            change24hPct: Number.isFinite(live.change24hPct) ? (live.change24hPct as number) : 0,
+          });
+        }
+      } catch {
+        // Non-blocking underlying equity quote lookup
+      }
+    };
+
+    void loadUnderlyingQuote();
+    const timer = window.setInterval(() => {
+      void loadUnderlyingQuote();
+    }, 20_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeEquityAnchor?.quoteSymbol]);
+
+  const effectiveAnchorQuote = useMemo(() => {
+    const quoteSym = activeEquityAnchor?.quoteSymbol;
+    if (!quoteSym) return null;
+    if (anchoredEquityQuote && anchoredEquityQuote.symbol === quoteSym) {
+      return anchoredEquityQuote;
+    }
+    const existing = tickers[quoteSym];
+    if (existing && Number.isFinite(existing.price) && existing.price > 0) {
+      return {
+        symbol: quoteSym,
+        price: existing.price,
+        change24hPct: existing.change24hPct,
+      };
+    }
+    return null;
+  }, [activeEquityAnchor?.quoteSymbol, anchoredEquityQuote, tickers]);
+
+  const handleOpenAnchoredEquity = useCallback(() => {
+    if (!activeEquityAnchor?.quoteSymbol) return;
+    const targetSym = activeEquityAnchor.quoteSymbol;
+    if (catalogSymbols.some((s) => s.symbol === targetSym)) {
+      onSelectSymbol(targetSym);
+      return;
+    }
+    const inferred = inferSymbolMeta(targetSym, { name: activeEquityAnchor.displayName });
+    onSelectRemoteHit({
+      symbol: inferred.symbol,
+      name: inferred.name,
+      assetClass: inferred.assetClass,
+      currency: inferred.currency,
+      defaultVenue: inferred.defaultVenue,
+      exchangeLabel: targetSym.endsWith('.HK') ? '港股 HKEX' : '美股 US',
+      lotSize: inferred.lotSize,
+      precision: inferred.precision,
+      qtyPrecision: inferred.qtyPrecision,
+      contractMultiplier: inferred.contractMultiplier,
+      settlementRule: inferred.settlementRule,
+      tradingHours: inferred.tradingHours,
+      provider: 'yahoo',
+    });
+  }, [activeEquityAnchor, catalogSymbols, onSelectRemoteHit, onSelectSymbol]);
 
   const overlayVerdict = useMemo(() => {
     const atrSeries = candles.length >= 15 ? calculateATR(candles, 14) : [];
@@ -1511,7 +1666,7 @@ export function MarketTerminalView({
     for (const h of radarHoldings) {
       set.add(h.symbol);
     }
-    return Array.from(set).slice(0, 24);
+    return Array.from(set).slice(0, 30);
   }, [radarMonitoredSymbols, radarHoldings]);
 
   const radarAvailableSymbols = useMemo(() => {
@@ -1792,6 +1947,7 @@ export function MarketTerminalView({
         reason: prefillNotes.join(' · '),
       });
       setRightDockTab('order');
+      setMobileSection('order');
       setFeedback(null);
     },
     [
@@ -2044,6 +2200,7 @@ export function MarketTerminalView({
           onToggleIndicator('radar_plan');
         }
       }
+      setMobileSection('chart');
     },
     [
       activeIndicators,
@@ -2968,17 +3125,80 @@ export function MarketTerminalView({
   }, [liveAccountSnapshot, liveHoldingsPartition, manualCostOverrides]);
 
   return (
-    <div
-      data-testid="terminal-workbench-grid"
-      data-workspace-mode={workspaceMode}
-      data-left-collapsed={sidebarLayout.leftCollapsed ? 'true' : 'false'}
-      data-right-collapsed={sidebarLayout.rightCollapsed ? 'true' : 'false'}
-      style={{ '--qd-grid-cols': computeTerminalGridCols(sidebarLayout) } as CSSProperties}
-      className="qd-workbench-grid flex-1 min-h-0 xl:p-2.5 xl:gap-2.5"
-    >
+    <div className="flex flex-col flex-1 min-h-0">
+      {/* Focused Mobile/Tablet (< xl) Terminal Workspace Switcher — prevents 4000px vertical stacking */}
+      <div
+        data-testid="mobile-terminal-tabs"
+        className="xl:hidden px-2.5 py-2 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] shrink-0"
+      >
+        <div
+          className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-[var(--qd-input-bg)] border border-[var(--qd-border)]"
+          role="tablist"
+          aria-label="移动端盯盘工作区切换"
+        >
+          {(
+            [
+              { id: 'chart', label: '行情' },
+              {
+                id: 'radar',
+                label: denoisedRadarBadgeCount > 0 ? `盯盘 ${denoisedRadarBadgeCount}` : '盯盘',
+              },
+              { id: 'order', label: '下单' },
+              {
+                id: 'blotter',
+                label:
+                  (isLiveWorkspace
+                    ? hasLiveAccount
+                      ? liveHoldingsPartition.totalTradingPositionCount
+                      : 0
+                    : positions.length) > 0
+                    ? `持仓 ${
+                        isLiveWorkspace
+                          ? liveHoldingsPartition.totalTradingPositionCount
+                          : positions.length
+                      }`
+                    : '持仓',
+              },
+              { id: 'watchlist', label: '自选' },
+            ] as const
+          ).map((item) => {
+            const active = mobileSection === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                data-testid={`mobile-section-${item.id}`}
+                aria-selected={active}
+                onClick={() => handleSelectMobileSection(item.id)}
+                className={`relative min-h-[36px] px-1 rounded-lg text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer tabular-nums ${
+                  active
+                    ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-xs font-semibold'
+                    : 'text-[var(--qd-text-muted)] active:text-[var(--qd-text)]'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div
+        data-testid="terminal-workbench-grid"
+        data-workspace-mode={workspaceMode}
+        data-left-collapsed={sidebarLayout.leftCollapsed ? 'true' : 'false'}
+        data-right-collapsed={sidebarLayout.rightCollapsed ? 'true' : 'false'}
+        style={{ '--qd-grid-cols': computeTerminalGridCols(sidebarLayout) } as CSSProperties}
+        className="qd-workbench-grid flex-1 min-h-0 xl:p-2.5 xl:gap-2.5"
+      >
       {/* Left Multi-Asset Watchlist Rail (Collapsible with Sleek Icon Rail) */}
-      <aside className="qd-panel xl:rounded-2xl overflow-hidden flex flex-col min-w-0 min-h-0 border-x-0 border-t-0 xl:border">
-        {sidebarLayout.leftCollapsed ? (
+      <aside
+        className={`qd-panel xl:rounded-2xl overflow-hidden flex-col min-w-0 min-h-0 border-x-0 border-t-0 xl:border ${
+          mobileSection === 'watchlist' ? 'flex' : 'hidden xl:flex'
+        }`}
+      >
+        {sidebarLayout.leftCollapsed && isXlViewport ? (
           <motion.div
             key="left-rail-collapsed"
             data-testid="left-sidebar-rail"
@@ -3084,7 +3304,7 @@ export function MarketTerminalView({
                   onClick={() => handleToggleSidebar('left')}
                   aria-label="收起左侧自选栏"
                   title="收起左侧自选栏 (Alt+[)"
-                  className="qd-rail-btn h-7 w-7 shrink-0 cursor-pointer"
+                  className="hidden xl:inline-flex qd-rail-btn h-7 w-7 shrink-0 cursor-pointer"
                 >
                   <PanelLeftClose className="h-3.5 w-3.5" />
                 </motion.button>
@@ -3181,7 +3401,10 @@ export function MarketTerminalView({
                       >
                         <button
                           type="button"
-                          onClick={() => handleSelectSymbolWithDefaultQty(sym.symbol)}
+                          onClick={() => {
+                            handleSelectSymbolWithDefaultQty(sym.symbol);
+                            if (!isXlViewport) handleSelectMobileSection('chart');
+                          }}
                           className="flex-1 text-left pl-2.5 pr-1 py-2.5 flex items-center justify-between gap-2 min-w-0 cursor-pointer"
                         >
                           <div className="min-w-0">
@@ -3248,7 +3471,10 @@ export function MarketTerminalView({
                             <button
                               key={`wl-remote-${hit.symbol}`}
                               type="button"
-                              onClick={() => handlePickRemoteHit(hit)}
+                              onClick={() => {
+                                handlePickRemoteHit(hit);
+                                if (!isXlViewport) handleSelectMobileSection('chart');
+                              }}
                               data-testid={`wl-remote-hit-${hit.symbol}`}
                               className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
                             >
@@ -3499,11 +3725,19 @@ export function MarketTerminalView({
       </aside>
 
       {/* Center Main TradingView Chart + Unified Blotter */}
-      <section className="qd-panel xl:rounded-2xl overflow-hidden flex flex-col min-w-0 min-h-0 border-x-0 border-t-0 xl:border">
+      <section
+        className={`qd-panel xl:rounded-2xl overflow-hidden flex-col min-w-0 min-h-0 border-x-0 border-t-0 xl:border ${
+          mobileSection === 'chart' || mobileSection === 'blotter' ? 'flex' : 'hidden xl:flex'
+        }`}
+      >
         {/* Instrument Header Bar with Quick Switcher & Immersive Mode Trigger */}
-        <div className="px-4 py-3 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-            <div>
+        <div
+          className={`px-3 py-2 sm:px-4 sm:py-3 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex-wrap items-center justify-between gap-2 sm:gap-3 ${
+            mobileSection === 'chart' ? 'flex' : 'hidden xl:flex'
+          }`}
+        >
+          <div className="w-full sm:w-auto flex items-center justify-between sm:justify-start sm:flex-wrap gap-x-3 sm:gap-x-4 gap-y-1.5">
+            <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <div className="inline-flex items-center rounded-xl border border-[var(--qd-border-strong)] bg-[var(--qd-surface-alt)] overflow-hidden">
                   <button
@@ -3520,16 +3754,16 @@ export function MarketTerminalView({
                     onClick={() => setQuickSwitcherOpen(true)}
                     aria-label="打开标的快速搜索与切换"
                     title="快速搜索切换标的 (⌘K / /)"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 hover:bg-[var(--qd-surface-hover)] transition-colors border-x border-[var(--qd-border)] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 hover:bg-[var(--qd-surface-hover)] transition-colors border-x border-[var(--qd-border)] cursor-pointer"
                   >
-                    <Search className="h-3.5 w-3.5 text-[var(--qd-accent-text)]" />
-                    <h1 className="text-[15px] font-bold font-mono text-[var(--qd-text)] tracking-tight">
+                    <Search className="h-3.5 w-3.5 text-[var(--qd-accent-text)] shrink-0" />
+                    <h1 className="text-[14px] sm:text-[15px] font-bold font-mono text-[var(--qd-text)] tracking-tight">
                       {activeSymbol}
                     </h1>
                     <span className="text-xs text-[var(--qd-text-secondary)] hidden sm:inline">
                       {meta.name}
                     </span>
-                    <span className="text-[10px] font-mono text-[var(--qd-text-muted)] pl-0.5">
+                    <span className="hidden sm:inline text-[10px] font-mono text-[var(--qd-text-muted)] pl-0.5">
                       ⌘K
                     </span>
                   </button>
@@ -3544,35 +3778,96 @@ export function MarketTerminalView({
                   </button>
                 </div>
               </div>
-              <div className="text-[11px] text-[var(--qd-text-muted)] mt-1">
-                {ASSET_CLASS_LABELS[meta.assetClass]} · {meta.settlementRule} · 最小手数{' '}
-                {meta.lotSize} · {meta.tradingHours}
+              <div className="hidden sm:flex items-center flex-wrap gap-x-2 gap-y-1 text-[11px] text-[var(--qd-text-muted)] mt-1">
+                <span>
+                  {ASSET_CLASS_LABELS[meta.assetClass]} · {meta.settlementRule} · 最小手数{' '}
+                  {meta.lotSize} · {meta.tradingHours}
+                </span>
               </div>
             </div>
 
-            <div className="font-mono tabular-nums pl-1">
+            <div className="font-mono tabular-nums text-right sm:text-left pl-1 shrink-0">
               <div
-                className={`text-lg font-semibold leading-tight ${
+                className={`text-[15px] sm:text-lg font-semibold leading-tight ${
                   (activeTicker?.change24hPct ?? 0) >= 0
                     ? 'text-[var(--qd-up)]'
                     : 'text-[var(--qd-down)]'
                 }`}
               >
                 <LiveTickValue numericValue={currentPrice}>{fmtPrice(currentPrice)}</LiveTickValue>{' '}
-                <span className="text-xs font-normal text-[var(--qd-text-muted)]">
+                <span className="hidden sm:inline text-xs font-normal text-[var(--qd-text-muted)]">
                   {meta.currency}
                 </span>
               </div>
-              <div className="text-[11px] text-[var(--qd-text-muted)] mt-0.5">
-                24H高 {fmtPrice(activeTicker?.high24h ?? currentPrice * 1.02)} · 低{' '}
-                {fmtPrice(activeTicker?.low24h ?? currentPrice * 0.98)}
+              <div className="text-[10.5px] sm:text-[11px] text-[var(--qd-text-muted)] mt-0.5">
+                <span className="sm:hidden">
+                  {(activeTicker?.change24hPct ?? 0) >= 0 ? '+' : ''}
+                  {(activeTicker?.change24hPct ?? 0).toFixed(2)}%
+                </span>
+                <span className="hidden sm:inline">
+                  24H高 {fmtPrice(activeTicker?.high24h ?? currentPrice * 1.02)} · 低{' '}
+                  {fmtPrice(activeTicker?.low24h ?? currentPrice * 0.98)}
+                </span>
               </div>
             </div>
+
+            {activeEquityAnchor && (() => {
+              const isUsdEquity = Boolean(activeEquityAnchor.quoteSymbol?.endsWith('.US'));
+              const currencyPrefix = activeEquityAnchor.quoteSymbol?.endsWith('.HK') ? 'HK$' : '$';
+              const anchorPrice = effectiveAnchorQuote?.price ?? null;
+              const basisPct =
+                isUsdEquity && anchorPrice && anchorPrice > 0 && currentPrice > 0
+                  ? ((currentPrice - anchorPrice) / anchorPrice) * 100
+                  : null;
+              return (
+                <button
+                  type="button"
+                  data-testid="anchored-equity-badge"
+                  onClick={handleOpenAnchoredEquity}
+                  title={`点击切换查看底层正股 ${activeEquityAnchor.displayName} (${activeEquityAnchor.saTicker})`}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-sky-500/30 bg-sky-500/8 hover:bg-sky-500/15 transition-colors text-[11px] font-mono tabular-nums text-left cursor-pointer max-w-full"
+                >
+                  <span className="font-sans text-[10.5px] text-sky-400 font-medium shrink-0">
+                    {isUsdEquity ? '锚定美股' : '锚定正股'}
+                  </span>
+                  <span className="font-semibold text-[var(--qd-text)]">
+                    {activeEquityAnchor.saTicker}
+                  </span>
+                  {anchorPrice !== null ? (
+                    <>
+                      <span className="text-[var(--qd-text-secondary)]">
+                        {currencyPrefix}
+                        {anchorPrice.toFixed(2)}
+                      </span>
+                      {basisPct !== null && (
+                        <span
+                          className={`text-[10.5px] ${
+                            Math.abs(basisPct) >= 1.2
+                              ? 'text-amber-400 font-medium'
+                              : basisPct >= 0
+                                ? 'text-[var(--qd-up)]'
+                                : 'text-[var(--qd-down)]'
+                          }`}
+                        >
+                          {basisPct >= 0 ? '溢价 +' : '折价 '}
+                          {basisPct.toFixed(2)}%
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="font-sans text-[10.5px] text-[var(--qd-text-muted)] truncate">
+                      {activeEquityAnchor.displayName}
+                    </span>
+                  )}
+                  <ArrowUpRight className="h-3 w-3 text-sky-400 shrink-0" />
+                </button>
+              );
+            })()}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="w-full sm:w-auto flex flex-nowrap sm:flex-wrap items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 sm:pb-0">
             <div
-              className="flex items-center bg-[var(--qd-input-bg)] border border-[var(--qd-border)] rounded-xl p-0.5"
+              className="flex items-center bg-[var(--qd-input-bg)] border border-[var(--qd-border)] rounded-xl p-0.5 shrink-0"
               role="group"
               aria-label="K线周期切换"
             >
@@ -3668,7 +3963,7 @@ export function MarketTerminalView({
               }}
               aria-label="切换右侧盯盘雷达与触价提醒工作栏"
               title="在右侧停靠栏打开盯盘雷达与触价提醒，完全不遮挡 K 线主图"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 rightDockTab === 'radar' && !sidebarLayout.rightCollapsed
                   ? 'border-[var(--qd-up)]/50 bg-[var(--qd-up-soft)] text-[var(--qd-up)] font-medium'
                   : (radarResult?.signals.some((s) => s.kind === 'REDUCE_RISK') ?? false)
@@ -3691,13 +3986,17 @@ export function MarketTerminalView({
               className="qd-card-surface inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-xl text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Expand className="h-3.5 w-3.5 text-[var(--qd-text-muted)]" />
-              <span>全屏</span>
+              <span className="hidden sm:inline">全屏</span>
             </motion.button>
           </div>
         </div>
 
         {/* TradingView Lightweight Charts Canvas + Dockable AI Chart Interpreter */}
-        <div className="border-b border-[var(--qd-border)]">
+        <div
+          className={`border-b border-[var(--qd-border)] ${
+            mobileSection === 'chart' ? 'block' : 'hidden xl:block'
+          }`}
+        >
           <TradingViewChart
             candles={candles}
             fastMa={backtestPreview.fastMa}
@@ -3770,18 +4069,54 @@ export function MarketTerminalView({
             onChartQuickOrder={(intent) => {
               if (intent.action === 'PREFILL_LIMIT') {
                 setRightDockTab('order');
+                setMobileSection('order');
               }
               handleChartQuickOrder(intent);
             }}
             precision={meta.precision}
-            height={440}
+            height={isMobileSm ? 320 : 440}
             isImmersive={immersiveMode}
             onToggleImmersive={() => setImmersiveMode((v) => !v)}
           />
+
+          {/* Ergonomic Mobile Quick Buy/Sell Action Strip right below the chart */}
+          <div
+            data-testid="mobile-chart-quick-actions"
+            className="xl:hidden grid grid-cols-2 gap-2.5 p-3 border-t border-[var(--qd-border)] bg-[var(--qd-surface)]"
+          >
+            <button
+              type="button"
+              data-solid-cta="true"
+              onClick={() => {
+                setSide('BUY');
+                setFuturesAction('OPEN_LONG');
+                handleSelectMobileSection('order');
+              }}
+              className="h-11 rounded-xl bg-[var(--qd-up)] active:opacity-90 text-white text-sm font-semibold tracking-tight transition-opacity cursor-pointer"
+            >
+              {effectiveMarketType === 'FUTURES' ? '开多 / 买入' : '买入'} {activeSymbol.split('/')[0]}
+            </button>
+            <button
+              type="button"
+              data-solid-cta="true"
+              onClick={() => {
+                setSide('SELL');
+                setFuturesAction('OPEN_SHORT');
+                handleSelectMobileSection('order');
+              }}
+              className="h-11 rounded-xl bg-[var(--qd-down)] active:opacity-90 text-white text-sm font-semibold tracking-tight transition-opacity cursor-pointer"
+            >
+              {effectiveMarketType === 'FUTURES' ? '开空 / 卖出' : '卖出'} {activeSymbol.split('/')[0]}
+            </button>
+          </div>
         </div>
 
         {/* Bottom Unified Positions, Orders & Seeking Alpha Sentiment Blotter */}
-        <div className="flex-1 flex flex-col bg-[var(--qd-surface-alt)] min-h-[280px]">
+        <div
+          className={`flex-1 flex-col bg-[var(--qd-surface-alt)] min-h-[280px] ${
+            mobileSection === 'blotter' ? 'flex' : 'hidden xl:flex'
+          }`}
+        >
           <div className="px-4 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex items-center justify-between gap-4 overflow-x-auto no-scrollbar">
             <div className="flex items-center gap-5" role="tablist">
               {(
@@ -5245,8 +5580,12 @@ export function MarketTerminalView({
       </section>
 
       {/* Unified Right-Side Workspace Dock: 委托下单 | 盯盘 & 🔔 (Collapsible with Sleek Rail) */}
-      <aside className="qd-panel xl:rounded-2xl overflow-hidden flex flex-col min-h-0 min-w-0 border-x-0 border-b-0 xl:border">
-        {sidebarLayout.rightCollapsed ? (
+      <aside
+        className={`qd-panel xl:rounded-2xl overflow-hidden flex-col min-h-0 min-w-0 border-x-0 border-b-0 xl:border ${
+          mobileSection === 'order' || mobileSection === 'radar' ? 'flex' : 'hidden xl:flex'
+        }`}
+      >
+        {sidebarLayout.rightCollapsed && isXlViewport ? (
           <motion.div
             key="right-rail-collapsed"
             data-testid="right-sidebar-rail"
@@ -5321,8 +5660,8 @@ export function MarketTerminalView({
             transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
             className="flex flex-col flex-1 min-h-0"
           >
-            {/* TradingView-Style Dock Mode Switcher + Collapse Toggle */}
-            <div className="px-3 py-2 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex items-center gap-1.5">
+            {/* TradingView-Style Dock Mode Switcher + Collapse Toggle (desktop xl+; mobile uses top workspace tabs) */}
+            <div className="hidden xl:flex px-3 py-2 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] items-center gap-1.5">
               <div
                 className="flex-1 grid grid-cols-2 gap-0.5 p-0.5 rounded-xl bg-[var(--qd-input-bg)] border border-[var(--qd-border)]"
                 role="tablist"
@@ -6973,7 +7312,7 @@ export function MarketTerminalView({
             animate={{ opacity: 1, x: 0, scale: 1 }}
             exit={{ opacity: 0, x: 18, scale: 0.97 }}
             transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
-            className={`qd-glass-popover fixed z-50 top-15 right-4 w-80 rounded-2xl p-3.5 text-xs space-y-2 ${
+            className={`qd-glass-popover fixed z-50 top-14 left-3 right-3 sm:left-auto sm:right-4 sm:w-80 rounded-2xl p-3.5 text-xs space-y-2 ${
               liveAlertToast.kind === 'RADAR_RISK' || liveAlertToast.kind === 'ORDER_GUARDIAN'
                 ? 'border-[var(--qd-down)]/50'
                 : 'border-[var(--qd-warn)]/50'
@@ -7057,6 +7396,7 @@ export function MarketTerminalView({
           </motion.div>
         )}
       </AnimatePresence>
+      </div>
     </div>
   );
 }

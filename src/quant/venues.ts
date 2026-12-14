@@ -1,4 +1,5 @@
 import { getSymbolMeta, isPerpetualSymbol } from './marketGenerator.ts';
+import { BINANCE_TOKENIZED_STOCK_TO_FUTURES } from './equityAnchor.ts';
 import type {
   AssetClass,
   ExchangeAdapterInfo,
@@ -215,23 +216,6 @@ export function buildVenueCatalog(env: Record<string, string | undefined> = {}):
     },
   ];
 }
-
-const BINANCE_TOKENIZED_STOCK_TO_FUTURES: Record<string, string> = {
-  AAPLB: 'AAPL',
-  GOOGLB: 'GOOGL',
-  NVDAB: 'NVDA',
-  TSLAB: 'TSLA',
-  MSFTB: 'MSFT',
-  AMZNB: 'AMZN',
-  METAB: 'META',
-  COINB: 'COIN',
-  MSTRB: 'MSTR',
-  QQQB: 'QQQ',
-  SPYB: 'SPY',
-  TQQQB: 'TQQQ',
-  SQQQB: 'SQQQ',
-  SOXLB: 'SOXL',
-};
 
 /**
  * Returns true when a canonical symbol is a US equity ticker (.US) that can route

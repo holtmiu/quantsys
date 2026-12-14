@@ -913,13 +913,13 @@ async function startServer() {
       if (!isValidCanonicalSymbol(sym) || !isTradableRadarSymbol(sym) || seen.has(sym)) continue;
       seen.add(sym);
       validSymbols.push(sym);
-      if (validSymbols.length >= 24) break;
+      if (validSymbols.length >= 30) break;
     }
     const targetSymbols = validSymbols.length > 0 ? validSymbols : DEFAULT_RADAR_SYMBOLS;
 
     const holdings: RadarHoldingInput[] = Array.isArray(body.holdings)
       ? body.holdings
-          .slice(0, 24)
+          .slice(0, 30)
           .map((h: Record<string, unknown>) => {
             const sym = String(h?.symbol ?? '').trim().toUpperCase();
             const qty = Number(h?.quantity ?? 0);

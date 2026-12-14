@@ -98,18 +98,34 @@ export async function fetchSeekingAlphaFeed(
       });
 
     let res = await fetchFeed(activeTicker);
+    let xml = res.ok ? await res.text() : '';
+    let events = res.ok ? parseSeekingAlphaRssXml(xml, symbol, activeTicker, 24) : [];
 
-    // Fallback for unlisted tokenized stocks (e.g. XYZB-USD -> XYZ) when primary Seeking Alpha RSS returns 404
-    if (res.status === 404 && activeTicker.endsWith('-USD')) {
+    // Future-proof fallback for unlisted tokenized stocks or stock perpetuals
+    // (e.g. XYZB-USD -> XYZ, or NEWCO-USD -> NEWCO) when primary -USD RSS returns 404 or 0 items
+    if ((!res.ok || events.length === 0) && activeTicker.endsWith('-USD')) {
       const base = activeTicker.slice(0, -4);
-      const stripped = base.length >= 4 && /[BCX]$/.test(base) ? base.slice(0, -1) : null;
-      if (stripped && SAFE_TICKER_REGEX.test(stripped)) {
-        const retryRes = await fetchFeed(stripped);
-        if (retryRes.ok) {
+      const candidates: string[] = [];
+      if (base.length >= 4 && /[BCX]$/.test(base)) {
+        candidates.push(base.slice(0, -1));
+      }
+      if (base.length >= 2 && base.length <= 6) {
+        candidates.push(base);
+      }
+      for (const candidate of candidates) {
+        if (!SAFE_TICKER_REGEX.test(candidate)) continue;
+        const retryRes = await fetchFeed(candidate);
+        if (!retryRes.ok) continue;
+        const retryXml = await retryRes.text();
+        const retryEvents = parseSeekingAlphaRssXml(retryXml, symbol, candidate, 24);
+        if (retryEvents.length > 0 || !res.ok) {
           res = retryRes;
-          activeTicker = stripped;
-          activeLabel = `${symbol} 对应正股映射 (${stripped})`;
+          xml = retryXml;
+          events = retryEvents;
+          activeTicker = candidate;
+          activeLabel = `锚定美股映射 (${candidate})`;
           activeIsProxy = true;
+          if (retryEvents.length > 0) break;
         }
       }
     }
@@ -130,8 +146,6 @@ export async function fetchSeekingAlphaFeed(
       };
     }
 
-    const xml = await res.text();
-    const events = parseSeekingAlphaRssXml(xml, symbol, activeTicker, 24);
     const fetchedAt = Date.now();
     feedCache.set(cacheKey, { fetchedAt, events, sourceMode: 'live-seeking-alpha' });
 

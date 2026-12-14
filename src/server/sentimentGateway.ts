@@ -1,3 +1,4 @@
+import { resolveTokenizedEquityAnchor } from '../quant/equityAnchor.ts';
 import {
   OPINION_SENTIMENT_DISCOUNT,
   decodeXmlEntities,
@@ -183,6 +184,28 @@ function getSymbolQueryProfile(symbol: SymbolId): {
       };
     default: {
       const upper = symbol.trim().toUpperCase();
+      const equityAnchor = resolveTokenizedEquityAnchor(upper);
+      if (equityAnchor) {
+        return {
+          finnhubTicker: equityAnchor.saTicker,
+          finnhubIsCrypto: false,
+          avTicker: equityAnchor.saTicker,
+          cryptoCurrency: null,
+          newsQuery: `${equityAnchor.saTicker} OR ${equityAnchor.displayName} stock`,
+          benzingaTicker: equityAnchor.saTicker,
+        };
+      }
+      if (upper.endsWith('/USDT:PERP')) {
+        const base = upper.replace('/USDT:PERP', '');
+        return {
+          finnhubTicker: base,
+          finnhubIsCrypto: true,
+          avTicker: `CRYPTO:${base}`,
+          cryptoCurrency: base,
+          newsQuery: `${base} crypto`,
+          benzingaTicker: null,
+        };
+      }
       if (upper.endsWith('/USDT')) {
         const base = upper.replace('/USDT', '');
         return {

@@ -197,13 +197,6 @@ export function RightRadarAlertsDock({
 
   const watchlistPopoverRef = useRef<HTMLDivElement | null>(null);
 
-  const riskBudgetPct = resolveEffectiveRiskBudgetPct(
-    deploymentStore?.globalOverlays,
-    scanTimeframe
-  );
-  const maxRiskLossUsd =
-    effectiveEquityUsd > 0 ? Math.max(0.5, (effectiveEquityUsd * riskBudgetPct) / 100) : 0;
-
   useEffect(() => {
     setDetailsExpanded(false);
     setEntryTierChoice('CONSERVATIVE');
@@ -254,6 +247,13 @@ export function RightRadarAlertsDock({
       return b.score - a.score;
     })[0];
   }, [signals, activeSymbol, projectedPlan]);
+
+  const riskBudgetPct = resolveEffectiveRiskBudgetPct(
+    deploymentStore?.globalOverlays,
+    activeSymbolSignal?.timeframe ?? scanTimeframe
+  );
+  const maxRiskLossUsd =
+    effectiveEquityUsd > 0 ? Math.max(0.5, (effectiveEquityUsd * riskBudgetPct) / 100) : 0;
 
   const activeAggressiveTier = activeSymbolSignal?.tradeSetup?.aggressiveEntryTier;
   const usingAggressiveTier = Boolean(
@@ -429,7 +429,10 @@ export function RightRadarAlertsDock({
           useAgg && agg
             ? agg.tp2Price
             : (sig.tradeSetup.tp2Price ?? sig.tradeSetup.targetPrice),
-        riskBudgetPct,
+        riskBudgetPct: resolveEffectiveRiskBudgetPct(
+          deploymentStore?.globalOverlays,
+          sig.timeframe
+        ),
         badge:
           useAgg && agg
             ? agg.label
@@ -448,7 +451,10 @@ export function RightRadarAlertsDock({
         orderType: 'LIMIT',
         limitPrice: sig.addPlan.tiers[0].price,
         stopLossPrice: sig.addPlan.invalidationPrice,
-        riskBudgetPct,
+        riskBudgetPct: resolveEffectiveRiskBudgetPct(
+          deploymentStore?.globalOverlays,
+          sig.timeframe
+        ),
         badge: '1档回调低吸',
         reason: sig.headline,
       };
@@ -486,6 +492,8 @@ export function RightRadarAlertsDock({
     const ts = activeSymbolSignal.tradeSetup;
     if (ts.entryMode === 'MOMENTUM_BREAKOUT' && ts.breakoutContext) {
       tags.push(`放量 ${ts.breakoutContext.breakoutVolumeRatio.toFixed(1)}x 真突破`);
+    } else if (ts.vpvrContext?.downsideLvnVacuum) {
+      tags.push('⚠ 下方筹码真空（跌破 POC 易加速下杀）');
     } else if (ts.vpvrContext?.steppingAnchorActive) {
       tags.push('POC 动态支撑');
     } else if (ts.vpvrContext?.overheadLvnVacuum) {
@@ -794,13 +802,21 @@ export function RightRadarAlertsDock({
                   >
                     {activeSymbolSignal?.timeframe ?? scanTimeframe}
                   </span>
-                  {activeSymbolSignal?.inStrikeZone && (
+                  {activeSymbolSignal?.inStrikeZone && !activeSymbolSignal?.negativeExpectancy && (
                     <span
                       data-testid="dock-strike-zone-badge"
                       className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--qd-warn)]"
                     >
                       <Flame className="h-3 w-3" />
                       击球区
+                    </span>
+                  )}
+                  {activeSymbolSignal?.negativeExpectancy && (
+                    <span
+                      data-testid="dock-negative-expectancy-badge"
+                      className="text-[11px] font-medium text-[var(--qd-text-muted)]"
+                    >
+                      回测负期望
                     </span>
                   )}
                   {activeSymbolSignal?.marketClosed && (
@@ -840,11 +856,24 @@ export function RightRadarAlertsDock({
               {activeSymbolPlan ? (
                 <div className="text-right shrink-0">
                   <span
+                    title={
+                      activeSymbolSignal?.scoreBreakdown
+                        ? `综合评分 = 技术形态 ${activeSymbolSignal.scoreBreakdown.techScore} (60%) + 历史回测 ${activeSymbolSignal.scoreBreakdown.backtestScore} (25%) + 入场紧迫度 ${activeSymbolSignal.scoreBreakdown.proximityScore} (15%)${
+                            activeSymbolSignal.scoreBreakdown.negativeExpectancyCapped
+                              ? ' · PF<1.0 回测负期望 0.6× 折算且封顶 50 分'
+                              : activeSymbolSignal.scoreBreakdown.highPfBonus > 0
+                                ? ` + 高 PF 奖励 +${activeSymbolSignal.scoreBreakdown.highPfBonus}`
+                                : ''
+                          }`
+                        : undefined
+                    }
                     className={cn(
                       'inline-flex items-center px-2 py-0.5 rounded-lg text-[12px] font-bold tabular-nums',
-                      activeSymbolPlan.direction === 'LONG'
-                        ? 'bg-[var(--qd-up-soft)] text-[var(--qd-up)]'
-                        : 'bg-[var(--qd-down-soft)] text-[var(--qd-down)]'
+                      activeSymbolSignal?.negativeExpectancy
+                        ? 'bg-[var(--qd-surface-alt)] text-[var(--qd-text-muted)]'
+                        : activeSymbolPlan.direction === 'LONG'
+                          ? 'bg-[var(--qd-up-soft)] text-[var(--qd-up)]'
+                          : 'bg-[var(--qd-down-soft)] text-[var(--qd-down)]'
                     )}
                   >
                     {activeSymbolPlan.convictionScore} 分
@@ -1612,11 +1641,13 @@ export function RightRadarAlertsDock({
                       }}
                       className={cn(
                         'rounded-2xl p-3.5 border cursor-pointer transition-all space-y-2 shadow-[var(--qd-shadow-card)]',
-                        sig.inStrikeZone
-                          ? 'bg-[var(--qd-warn-soft)]/55 border-[var(--qd-warn)]/30'
-                          : isSelected
-                            ? 'bg-[var(--qd-accent-soft)]/60 border-[var(--qd-accent)]/35'
-                            : 'bg-[var(--qd-surface)] border-[var(--qd-border)] hover:border-[var(--qd-border-strong)]'
+                        sig.negativeExpectancy
+                          ? 'bg-[var(--qd-surface)] border-[var(--qd-border)] opacity-75 hover:opacity-95'
+                          : sig.inStrikeZone
+                            ? 'bg-[var(--qd-warn-soft)]/55 border-[var(--qd-warn)]/30'
+                            : isSelected
+                              ? 'bg-[var(--qd-accent-soft)]/60 border-[var(--qd-accent)]/35'
+                              : 'bg-[var(--qd-surface)] border-[var(--qd-border)] hover:border-[var(--qd-border-strong)]'
                       )}
                     >
                       <div className="flex items-center justify-between gap-2 tabular-nums">
@@ -1628,10 +1659,15 @@ export function RightRadarAlertsDock({
                             {sig.timeframe}
                           </span>
                           <span className="text-[var(--qd-text-muted)]">·</span>
-                          <span className={cn('text-[11.5px] font-semibold', kindMeta.cls)}>
+                          <span
+                            className={cn(
+                              'text-[11.5px] font-semibold',
+                              sig.negativeExpectancy ? 'text-[var(--qd-text-muted)]' : kindMeta.cls
+                            )}
+                          >
                             {kindMeta.label}
                           </span>
-                          {sig.inStrikeZone && (
+                          {sig.inStrikeZone && !sig.negativeExpectancy && (
                             <span
                               data-testid="dock-feed-strike-zone-badge"
                               className="inline-flex items-center gap-0.5 text-[10.5px] font-semibold text-[var(--qd-warn)] shrink-0"
@@ -1640,12 +1676,32 @@ export function RightRadarAlertsDock({
                               击球区
                             </span>
                           )}
+                          {sig.negativeExpectancy && (
+                            <span
+                              data-testid="dock-feed-negative-expectancy-badge"
+                              className="text-[10.5px] font-medium text-[var(--qd-text-muted)] shrink-0"
+                            >
+                              回测负期望
+                            </span>
+                          )}
                         </div>
                         <span
+                          title={
+                            sig.scoreBreakdown
+                              ? `综合评分 = 技术形态 ${sig.scoreBreakdown.techScore} (60%) + 历史回测 ${sig.scoreBreakdown.backtestScore} (25%) + 入场紧迫度 ${sig.scoreBreakdown.proximityScore} (15%)${
+                                  sig.scoreBreakdown.negativeExpectancyCapped
+                                    ? ' · PF<1.0 回测负期望 0.6× 折算且封顶 50 分'
+                                    : sig.scoreBreakdown.highPfBonus > 0
+                                      ? ` + 高 PF 奖励 +${sig.scoreBreakdown.highPfBonus}`
+                                      : ''
+                                }`
+                              : undefined
+                          }
                           className={cn(
                             'px-1.5 py-0.5 rounded-md text-[11px] font-bold shrink-0',
-                            kindMeta.bg,
-                            kindMeta.cls
+                            sig.negativeExpectancy
+                              ? 'bg-[var(--qd-surface-alt)] text-[var(--qd-text-muted)]'
+                              : cn(kindMeta.bg, kindMeta.cls)
                           )}
                         >
                           {sig.score}
@@ -1658,6 +1714,7 @@ export function RightRadarAlertsDock({
                           {sig.strategyBenchmark && sig.strategyBenchmark.totalTrades > 0
                             ? ` · 胜率 ${sig.strategyBenchmark.winRatePct.toFixed(0)}% · PF ${sig.strategyBenchmark.profitFactor.toFixed(2)}`
                             : ''}
+                          {sig.negativeExpectancy ? ' · 回测负期望(已折算)' : ''}
                         </div>
                       )}
                       {sig.plainSummary && (

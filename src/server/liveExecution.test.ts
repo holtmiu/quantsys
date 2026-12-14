@@ -9,8 +9,10 @@ import {
   cancelUnifiedOrder,
   evaluateExecutionStatus,
   executeUnifiedOrder,
+  fetchBinanceSymbolFilters,
   parseBinanceProxyBaseUrl,
   parseBridgeUrl,
+  quantizeToExchangeStep,
   testVenueConnectivity,
 } from './liveExecution.ts';
 import { DEFAULT_RISK_CONFIG } from '../quant/risk.ts';
@@ -1404,6 +1406,253 @@ test('cancelUnifiedOrder reconciles Binance -2011 Unknown order sent via GET ord
   assert.equal(canceledRes.ok, true);
   assert.equal(canceledRes.alreadyClosed, true);
   assert.equal(canceledRes.resolvedStatus, 'CANCELED');
+});
+
+test('quantizeToExchangeStep and Binance Futures/PAPI order alignment quantize BTCUSDT price & stopPrice to tickSize 0.1', async () => {
+  assert.equal(quantizeToExchangeStep(47073.54, '0.10', 2, 'ROUND'), '47073.5');
+  assert.equal(quantizeToExchangeStep(48802.37, '0.10', 2, 'ROUND'), '48802.4');
+  assert.equal(quantizeToExchangeStep(0.0854, '0.001000', 4, 'FLOOR'), '0.085');
+
+  // Verify live exchangeInfo parser caches custom tickSize/stepSize
+  const parsedSpec = await fetchBinanceSymbolFilters({
+    marketType: 'FUTURES',
+    nativeSymbol: 'TESTTICKUSDT',
+    useTestnet: false,
+    forceRefresh: true,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          symbols: [
+            {
+              symbol: 'TESTTICKUSDT',
+              filters: [
+                { filterType: 'PRICE_FILTER', tickSize: '0.05' },
+                { filterType: 'LOT_SIZE', stepSize: '0.1' },
+              ],
+            },
+          ],
+        }),
+        { status: 200 }
+      ),
+  });
+  assert.deepEqual(parsedSpec, { tickSize: '0.05', stepSize: '0.1' });
+  assert.equal(quantizeToExchangeStep(12.34, parsedSpec?.tickSize, 2, 'ROUND'), '12.35');
+
+  // Verify PAPI BTCUSDT LIMIT order + TP/SL conditional orders quantize 2-decimal prices to 0.1 tickSize
+  const capturedUrls: string[] = [];
+  const mockFetch: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    capturedUrls.push(url);
+    if (url.includes('/papi/v1/um/leverage')) {
+      return new Response(JSON.stringify({ leverage: 3 }), { status: 200 });
+    }
+    if (url.includes('/papi/v1/um/conditional/order')) {
+      return new Response(JSON.stringify({ strategyId: 77881 }), { status: 200 });
+    }
+    if (url.includes('/papi/v1/um/order')) {
+      return new Response(
+        JSON.stringify({ orderId: 991122, status: 'NEW', executedQty: '0' }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ code: -2015, msg: 'Portfolio Margin required' }), {
+      status: 401,
+    });
+  };
+
+  const res = await executeUnifiedOrder({
+    venueId: 'binance',
+    symbol: 'BTC/USDT:PERP',
+    side: 'BUY',
+    marketType: 'FUTURES',
+    futuresAction: 'OPEN_LONG',
+    leverage: 3,
+    type: 'LIMIT',
+    quantity: 0.085,
+    price: 47073.54,
+    takeProfitPrice: 48802.37,
+    stopLossPrice: 46326.97,
+    executionMode: 'LIVE',
+    source: 'MANUAL',
+    riskContext: {
+      accountEquityUsdt: 10000,
+      dailyPnlPct: 0,
+      positions: [],
+      riskConfig: DEFAULT_RISK_CONFIG,
+      circuitBreakerTripped: false,
+    },
+    env: {
+      LIVE_TRADING_ENABLED: 'true',
+      BINANCE_USE_TESTNET: 'false',
+      BINANCE_API_KEY: 'k'.repeat(64),
+      BINANCE_API_SECRET: 's'.repeat(64),
+      BINANCE_PAPI_BASE_URL: 'https://papi-relay.example.com',
+      SERVER_MAX_LIVE_NOTIONAL_USD: '50000',
+    },
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.approved, true);
+  assert.equal(res.executed, true);
+  const orderUrl = capturedUrls.find((u) => u.includes('/papi/v1/um/order?')) ?? '';
+  assert.ok(orderUrl.includes('price=47073.5&'), `Expected BTCUSDT limit price quantized to 47073.5, got ${orderUrl}`);
+  assert.ok(orderUrl.includes('quantity=0.085&'), `Expected BTCUSDT qty quantized to 0.085, got ${orderUrl}`);
+  const condUrls = capturedUrls.filter((u) => u.includes('/papi/v1/um/conditional/order?'));
+  assert.equal(condUrls.length, 2);
+  assert.ok(condUrls.some((u) => u.includes('stopPrice=48802.4&')), `Expected TP stopPrice quantized to 48802.4`);
+  assert.ok(condUrls.some((u) => u.includes('stopPrice=46327.0&')), `Expected SL stopPrice quantized to 46327.0`);
+  // Split-TP compatibility: protective orders use exact quantity + reduceOnly=true rather than closePosition=true
+  assert.ok(
+    condUrls.every((u) => u.includes('quantity=0.085&') && u.includes('reduceOnly=true&') && !u.includes('closePosition=true')),
+    `Expected protective conditional orders to send quantity + reduceOnly=true without closePosition=true, got ${condUrls.join(' | ')}`
+  );
+});
+
+test('fetchLiveAccountSnapshot syncs Binance PAPI and Spot openOrders and sets openOrdersSynced=true', async () => {
+  const { fetchLiveAccountSnapshot } = await import('./liveExecution.ts');
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('/api/v3/account')) {
+      return new Response(
+        JSON.stringify({ canTrade: true, balances: [{ asset: 'USDT', free: '100', locked: '0' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/api/v3/openOrders')) {
+      return new Response(
+        JSON.stringify([
+          {
+            orderId: 93374867,
+            symbol: 'GOOGLBUSDT',
+            side: 'SELL',
+            type: 'LIMIT',
+            price: '271.30',
+            origQty: '0.31',
+            executedQty: '0',
+            status: 'NEW',
+            time: 1765600000000,
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/papi/v1/account')) {
+      return new Response(
+        JSON.stringify({
+          uniMMR: '99.9',
+          accountEquity: '3672.38',
+          actualEquity: '3672.38',
+          accountInitialMargin: '0',
+          totalAvailableBalance: '3672.38',
+          accountStatus: 'NORMAL',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/papi/v1/balance')) {
+      return new Response(
+        JSON.stringify([{ asset: 'USDT', totalWalletBalance: '3672.38', umWalletBalance: '3672.38', umUnrealizedPNL: '0' }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/papi/v1/um/positionRisk')) {
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/papi/v1/um/openOrders')) {
+      return new Response(
+        JSON.stringify([
+          {
+            orderId: 88220011,
+            symbol: 'SOLUSDT',
+            side: 'SELL',
+            type: 'LIMIT',
+            price: '59.33',
+            origQty: '15.32',
+            executedQty: '0',
+            status: 'NEW',
+            reduceOnly: false,
+            time: 1765600100000,
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/api/v3/ticker/price')) {
+      return new Response(JSON.stringify([{ symbol: 'SOLUSDT', price: '58.50' }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const snap = await fetchLiveAccountSnapshot(
+    'binance',
+    {
+      BINANCE_API_KEY: 'a'.repeat(64),
+      BINANCE_API_SECRET: 'b'.repeat(64),
+      BINANCE_USE_TESTNET: 'false',
+    },
+    mockFetch
+  );
+
+  assert.equal(snap.ok, true);
+  assert.equal(snap.openOrdersSynced, true);
+  assert.equal(snap.openOrders?.length, 2);
+  const spotOrd = snap.openOrders?.find((o) => o.exchangeOrderId === '93374867');
+  assert.equal(spotOrd?.marketType, 'SPOT');
+  assert.equal(spotOrd?.symbol, 'GOOGLB/USDT');
+  const futOrd = snap.openOrders?.find((o) => o.exchangeOrderId === '88220011');
+  assert.equal(futOrd?.marketType, 'FUTURES');
+  assert.equal(futOrd?.symbol, 'SOL/USDT');
+  assert.equal(futOrd?.quantity, 15.32);
+  assert.equal(futOrd?.price, 59.33);
+});
+
+test('validateOrderRisk futures leverage rejection includes position + open orders + new order notional breakdown', async () => {
+  const { validateOrderRisk } = await import('../quant/risk.ts');
+  const decision = validateOrderRisk({
+    order: {
+      symbol: 'SOL/USDT:PERP',
+      exchange: 'binance',
+      side: 'SELL',
+      type: 'LIMIT',
+      quantity: 30,
+      price: 60,
+      marketType: 'FUTURES',
+      futuresAction: 'OPEN_SHORT',
+      leverage: 1,
+      source: 'MANUAL',
+    },
+    accountEquityUsdt: 4000,
+    dailyPnlPct: 0,
+    positions: [],
+    riskConfig: { ...DEFAULT_RISK_CONFIG, maxEffectiveLeverage: 3 },
+    circuitBreakerTripped: false,
+    openOrders: [
+      {
+        id: 'ghost-1',
+        symbol: 'BTC/USDT:PERP',
+        exchange: 'binance',
+        nativeSymbol: 'BTCUSDT',
+        side: 'BUY',
+        type: 'LIMIT',
+        marketType: 'FUTURES',
+        futuresAction: 'OPEN_LONG',
+        quantity: 0.3,
+        price: 50000,
+        notionalUsdt: 15000,
+        feeUsdt: 0,
+        status: 'OPEN',
+        timestamp: Date.now(),
+        source: 'MANUAL',
+      },
+    ],
+  });
+
+  assert.equal(decision.approved, false);
+  assert.equal(decision.code, 'MAX_FUTURES_LEVERAGE_EXCEEDED');
+  assert.match(decision.reason, /未成交挂单 \$15000 \+ 本单 \$1800/);
 });
 
 

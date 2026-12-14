@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   ArrowUpRight,
   Bell,
@@ -110,8 +111,11 @@ import {
 import { getAdjacentSymbol, searchSymbols } from '../quant/symbolSearch';
 import { validateOrderRisk } from '../quant/risk';
 import {
+  classifyRiskRewardSeverity,
+  computeBlendedTpSlSummary,
   computePresetTpSlPrice,
   resolveOpeningDirection,
+  resolveSingleOrderTpFallback,
   validateTpSlLevels,
 } from '../quant/tpSl';
 import {
@@ -593,6 +597,7 @@ export function MarketTerminalView({
   const [takeProfitInput, setTakeProfitInput] = useState('');
   const [takeProfit2Input, setTakeProfit2Input] = useState('');
   const [splitTpEnabled, setSplitTpEnabled] = useState(false);
+  const savedSplitTp1Ref = useRef<string>('');
   const [stopLossInput, setStopLossInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [cancelingId, setCancelingId] = useState<string | null>(null);
@@ -813,48 +818,31 @@ export function MarketTerminalView({
     ) {
       return null;
     }
-    if (!Number.isFinite(parsedTakeProfit2) || parsedTakeProfit2 <= 0) {
-      return { valid: false, error: 'TP2 远端止盈价无效，请输入大于 0 的有效价格。', blendedProfitUsd: null, blendedRr: null };
-    }
-    if (openingDirection === 'LONG' && parsedTakeProfit2 <= effectivePrice) {
-      return { valid: false, error: '做多 TP2 远端止盈价必须高于入场价。', blendedProfitUsd: null, blendedRr: null };
-    }
-    if (openingDirection === 'SHORT' && parsedTakeProfit2 >= effectivePrice) {
-      return { valid: false, error: '做空 TP2 远端止盈价必须低于入场价。', blendedProfitUsd: null, blendedRr: null };
-    }
     const qty =
       Number.isFinite(parsedQty) && parsedQty > 0
         ? normalizedPreview.normalizedQty
         : meta.lotSize;
-    const mult = meta.contractMultiplier || 1;
-    const tp2ProfitUsd = Math.abs(parsedTakeProfit2 - effectivePrice) * qty * mult;
-    const tp1ProfitUsd =
-      tpSlValidation?.valid && tpSlValidation.estimatedProfitUsd !== null
-        ? tpSlValidation.estimatedProfitUsd
-        : tp2ProfitUsd;
-    const blendedProfitUsd = 0.5 * tp1ProfitUsd + 0.5 * tp2ProfitUsd;
-    const lossUsd = tpSlValidation?.valid ? tpSlValidation.estimatedLossUsd : null;
-    const blendedRr =
-      lossUsd !== null && lossUsd > 1e-8
-        ? Number((blendedProfitUsd / lossUsd).toFixed(2))
-        : null;
-    return {
-      valid: true,
-      error: undefined,
-      blendedProfitUsd,
-      blendedRr,
-    };
+    return computeBlendedTpSlSummary({
+      positionSide: openingDirection,
+      entryPrice: effectivePrice,
+      takeProfit1Price: parsedTakeProfit,
+      takeProfit2Price: parsedTakeProfit2,
+      stopLossPrice: parsedStopLoss,
+      quantity: qty,
+      contractMultiplier: meta.contractMultiplier,
+    });
   }, [
     tpSlEnabled,
     splitTpEnabled,
     openingDirection,
+    parsedTakeProfit,
     parsedTakeProfit2,
+    parsedStopLoss,
     effectivePrice,
     parsedQty,
     normalizedPreview.normalizedQty,
     meta.lotSize,
     meta.contractMultiplier,
-    tpSlValidation,
   ]);
 
   const [derivativesSnapshot, setDerivativesSnapshot] =
@@ -1034,6 +1022,60 @@ export function MarketTerminalView({
   ]);
 
   const preTradePreview = useMemo(() => {
+    const livePositionsForRisk: PositionRecord[] =
+      !isPaperWorkspace && showLiveAccount && liveAccountSnapshot
+        ? (liveAccountSnapshot.positions ?? [])
+            .filter((p) => Number.isFinite(p.quantity) && Math.abs(p.quantity) > 0)
+            .map((p) => {
+              const absQty = Math.abs(p.quantity);
+              const inferredPx =
+                p.avgEntryPrice > 0
+                  ? p.avgEntryPrice
+                  : p.marketValue && p.marketValue > 0 && absQty > 0
+                    ? p.marketValue / absQty
+                    : 0;
+              return {
+                symbol: p.symbol as SymbolId,
+                exchange: liveAccountSnapshot.venueId,
+                side: p.side === 'SHORT' ? 'SHORT' : 'LONG',
+                marketType: p.marketType,
+                leverage: p.leverage,
+                quantity: absQty,
+                avgEntryPrice: inferredPx,
+                stopLossPrice: 0,
+                takeProfitPrice: 0,
+                openedAt: liveAccountSnapshot.timestamp,
+              };
+            })
+        : positions;
+
+    const liveOpenOrdersForRisk: OrderRecord[] =
+      !isPaperWorkspace && showLiveAccount && liveAccountSnapshot?.openOrdersSynced
+        ? (liveAccountSnapshot.openOrders ?? []).map(
+            (ro): OrderRecord => ({
+              id: `EXT-${ro.exchangeOrderId}`,
+              symbol: ro.symbol,
+              exchange: liveAccountSnapshot.venueId,
+              side: ro.side,
+              type: ro.type,
+              quantity: ro.quantity,
+              price: ro.price,
+              marketType: ro.marketType,
+              futuresAction: ro.futuresAction,
+              reduceOnly: ro.reduceOnly,
+              source: 'MANUAL',
+              executionMode: 'LIVE',
+              exchangeOrderId: ro.exchangeOrderId,
+              clientOrderId: ro.clientOrderId,
+              nativeSymbol: ro.nativeSymbol,
+              timestamp: ro.timestamp,
+              notionalUsdt: ro.notionalUsdt,
+              feeUsdt: 0,
+              status: 'OPEN',
+            })
+          )
+        : workspaceOrders.filter((o) => o.status === 'OPEN');
+
     return validateOrderRisk({
       order: {
         symbol: activeSymbol,
@@ -1053,8 +1095,8 @@ export function MarketTerminalView({
         source: 'MANUAL',
       },
       accountEquityUsdt: effectiveAccountEquityUsd,
-      positions: isPaperWorkspace ? positions : [],
-      openOrders: workspaceOrders,
+      positions: livePositionsForRisk,
+      openOrders: liveOpenOrdersForRisk,
       dailyPnlPct,
       riskConfig,
       circuitBreakerTripped,
@@ -1077,6 +1119,8 @@ export function MarketTerminalView({
     effectiveExecutionMode,
     effectiveAccountEquityUsd,
     isPaperWorkspace,
+    showLiveAccount,
+    liveAccountSnapshot,
     positions,
     workspaceOrders,
     dailyPnlPct,
@@ -1162,6 +1206,9 @@ export function MarketTerminalView({
       setLimitPriceInput('');
       setTpSlEnabled(false);
       setTakeProfitInput('');
+      setTakeProfit2Input('');
+      setSplitTpEnabled(false);
+      savedSplitTp1Ref.current = '';
       setStopLossInput('');
       setFeedback(null);
       if (m.lotSize >= 100) {
@@ -1200,6 +1247,9 @@ export function MarketTerminalView({
       setLimitPriceInput('');
       setTpSlEnabled(false);
       setTakeProfitInput('');
+      setTakeProfit2Input('');
+      setSplitTpEnabled(false);
+      savedSplitTp1Ref.current = '';
       setStopLossInput('');
       setFeedback(null);
       if (hit.lotSize >= 100) {
@@ -1667,7 +1717,12 @@ export function MarketTerminalView({
         requestedFuturesAction: prefill.futuresAction,
         entryPrice: prefill.limitPrice,
         stopLossPrice: prefill.stopLossPrice,
-        riskBudgetPct: prefill.riskBudgetPct ?? globalRiskBudgetPct,
+        riskBudgetPct:
+          prefill.riskBudgetPct ??
+          resolveEffectiveRiskBudgetPct(
+            deploymentStore.globalOverlays,
+            prefill.timeframe ?? activeTimeframe
+          ),
         accountEquityUsd: effectiveAccountEquityUsd,
         leverage: requestedLev,
         lotSize: targetLotSize,
@@ -1704,7 +1759,9 @@ export function MarketTerminalView({
           setStopLossInput(String(prefill.stopLossPrice));
         }
         if (prefill.takeProfitPrice && Number.isFinite(prefill.takeProfitPrice) && prefill.takeProfitPrice > 0) {
-          setTakeProfitInput(String(prefill.takeProfitPrice));
+          const tp1Str = String(prefill.takeProfitPrice);
+          setTakeProfitInput(tp1Str);
+          savedSplitTp1Ref.current = tp1Str;
         }
         if (
           prefill.takeProfit2Price &&
@@ -2400,7 +2457,7 @@ export function MarketTerminalView({
         }
         setFeedback({
           ok: true,
-          text: `已按 TP1 / TP2 拆分为两笔 50% 委托发送：第 1 笔 ${leg1Qty} (TP1 ${parsedTakeProfit}) + 第 2 笔 ${leg2Qty} (TP2 ${parsedTakeProfit2})`,
+          text: `已按 TP1 / TP2 拆分为两笔 50% 委托发送：第 1 笔 ${leg1Qty} (TP1 ${parsedTakeProfit})：${leg1Res.message} ｜ 第 2 笔 ${leg2Qty} (TP2 ${parsedTakeProfit2})：${leg2Res.message}`,
         });
         return;
       }
@@ -6012,9 +6069,20 @@ export function MarketTerminalView({
                       type="button"
                       data-testid="split-tp-toggle"
                       onClick={() => {
-                        setSplitTpEnabled((prev) => {
-                          const next = !prev;
-                          if (next && takeProfit2Input.trim() === '' && effectivePrice > 0) {
+                        const next = !splitTpEnabled;
+                        if (next) {
+                          if (savedSplitTp1Ref.current.trim() !== '') {
+                            const restored = Number(savedSplitTp1Ref.current);
+                            const validRestored =
+                              Number.isFinite(restored) &&
+                              restored > 0 &&
+                              ((openingDirection === 'LONG' && restored > effectivePrice) ||
+                                (openingDirection === 'SHORT' && restored < effectivePrice));
+                            if (validRestored) {
+                              setTakeProfitInput(savedSplitTp1Ref.current);
+                            }
+                          }
+                          if (takeProfit2Input.trim() === '' && effectivePrice > 0) {
                             const px = computePresetTpSlPrice({
                               positionSide: openingDirection,
                               entryPrice: effectivePrice,
@@ -6024,8 +6092,22 @@ export function MarketTerminalView({
                             });
                             setTakeProfit2Input(px.toFixed(meta.precision));
                           }
-                          return next;
-                        });
+                        } else {
+                          savedSplitTp1Ref.current = takeProfitInput;
+                          const tp1Num = takeProfitInput.trim() !== '' ? Number(takeProfitInput) : null;
+                          const tp2Num = takeProfit2Input.trim() !== '' ? Number(takeProfit2Input) : null;
+                          const singleFallback = resolveSingleOrderTpFallback({
+                            positionSide: openingDirection,
+                            tp1Price: tp1Num,
+                            tp2Price: tp2Num,
+                            precision: meta.precision,
+                            mode: 'MIDPOINT',
+                          });
+                          if (singleFallback !== null) {
+                            setTakeProfitInput(singleFallback.toFixed(meta.precision));
+                          }
+                        }
+                        setSplitTpEnabled(next);
                         setFeedback(null);
                       }}
                       className="w-full flex items-center justify-between text-[11px] text-[var(--qd-text-secondary)] hover:text-[var(--qd-text)] transition-colors cursor-pointer"
@@ -6172,22 +6254,65 @@ export function MarketTerminalView({
                                   </span>
                                 )}
                             </div>
-                            {blendedTpSlSummary?.valid && blendedTpSlSummary.blendedRr !== null ? (
-                              <span
-                                data-testid="tpsl-blended-rr"
-                                className="text-[var(--qd-accent-text)] font-semibold"
-                              >
-                                综合盈亏比 1 : {blendedTpSlSummary.blendedRr}
-                              </span>
-                            ) : (
-                              tpSlValidation?.riskRewardRatio !== null &&
-                              tpSlValidation?.riskRewardRatio !== undefined && (
-                                <span className="text-[var(--qd-accent-text)] font-semibold">
-                                  盈亏比 1 : {tpSlValidation.riskRewardRatio}
+                            {(() => {
+                              const isBlendedActive = Boolean(
+                                blendedTpSlSummary?.valid && blendedTpSlSummary.blendedRr !== null
+                              );
+                              const displayedRr = isBlendedActive
+                                ? blendedTpSlSummary!.blendedRr
+                                : tpSlValidation?.riskRewardRatio ?? null;
+                              if (displayedRr === null || displayedRr === undefined) return null;
+                              const assessment = classifyRiskRewardSeverity({
+                                riskRewardRatio: displayedRr,
+                                positionSide: openingDirection,
+                                splitTpEnabled: isBlendedActive,
+                              });
+                              const rrToneClass =
+                                assessment.severity === 'DANGER'
+                                  ? 'text-[var(--qd-down)] font-bold'
+                                  : assessment.severity === 'WARN'
+                                    ? 'text-amber-500 font-bold'
+                                    : assessment.severity === 'GREAT'
+                                      ? 'text-[var(--qd-up)] font-semibold'
+                                      : 'text-[var(--qd-accent-text)] font-semibold';
+                              return (
+                                <span
+                                  data-testid={isBlendedActive ? 'tpsl-blended-rr' : 'tpsl-single-rr'}
+                                  data-rr-severity={assessment.severity}
+                                  className={rrToneClass}
+                                >
+                                  {isBlendedActive ? '综合盈亏比' : '盈亏比'} 1 : {displayedRr}
                                 </span>
-                              )
-                            )}
+                              );
+                            })()}
                           </div>
+                          {(() => {
+                            const isBlendedActive = Boolean(
+                              blendedTpSlSummary?.valid && blendedTpSlSummary.blendedRr !== null
+                            );
+                            const displayedRr = isBlendedActive
+                              ? blendedTpSlSummary!.blendedRr
+                              : tpSlValidation?.riskRewardRatio ?? null;
+                            const assessment = classifyRiskRewardSeverity({
+                              riskRewardRatio: displayedRr,
+                              positionSide: openingDirection,
+                              splitTpEnabled: isBlendedActive,
+                            });
+                            if (!assessment.warningText) return null;
+                            return (
+                              <div
+                                data-testid="tpsl-rr-warning"
+                                className={`flex items-start gap-1.5 rounded-md px-2 py-1 text-[10.5px] font-sans leading-snug border ${
+                                  assessment.severity === 'DANGER'
+                                    ? 'bg-[var(--qd-down-soft)] border-[var(--qd-down)]/40 text-[var(--qd-down)]'
+                                    : 'bg-amber-500/10 border-amber-500/35 text-amber-500'
+                                }`}
+                              >
+                                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                                <span>{assessment.warningText}</span>
+                              </div>
+                            );
+                          })()}
                           {parsedStopLoss !== undefined &&
                             Number.isFinite(parsedStopLoss) &&
                             parsedStopLoss > 0 &&

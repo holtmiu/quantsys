@@ -327,6 +327,97 @@ export default function App() {
     activeTab,
     customSymbols,
   });
+
+  // Authoritatively reconcile local LIVE OPEN orders whenever the exchange account snapshot syncs openOrders.
+  // Eliminates stale/ghost OPEN orders that were already filled or canceled directly on the exchange
+  // (which previously inflated projected futures leverage e.g. 7.18x and blocked new orders),
+  // and surfaces any live orders placed outside QuantDesk (e.g. Binance mobile app).
+  useEffect(() => {
+    if (!liveAccountSnapshot?.ok || !liveAccountSnapshot.openOrdersSynced) return;
+    const venueId = liveAccountSnapshot.venueId;
+    const remoteOrders = liveAccountSnapshot.openOrders ?? [];
+    const remoteByExId = new Set(
+      remoteOrders.map((o) => o.exchangeOrderId).filter((id) => Boolean(id))
+    );
+    const remoteByClientId = new Set(
+      remoteOrders.map((o) => o.clientOrderId).filter((id): id is string => Boolean(id))
+    );
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    setState((prev) => {
+      let changed = false;
+      const existingExIds = new Set<string>();
+      const existingClientIds = new Set<string>();
+
+      const reconciled = prev.orders.map((ord) => {
+        if (ord.exchangeOrderId) existingExIds.add(ord.exchangeOrderId);
+        if (ord.clientOrderId) existingClientIds.add(ord.clientOrderId);
+
+        const isLiveOnVenue =
+          ord.status === 'OPEN' &&
+          ord.executionMode === 'LIVE' &&
+          ord.exchange === venueId &&
+          ord.executionChannel !== 'PAPER_SIM';
+        if (!isLiveOnVenue) return ord;
+
+        const matchesRemote =
+          (ord.exchangeOrderId ? remoteByExId.has(ord.exchangeOrderId) : false) ||
+          (ord.clientOrderId ? remoteByClientId.has(ord.clientOrderId) : false);
+        if (matchesRemote) return ord;
+
+        // 12s grace window for brand-new orders just placed before the snapshot settled
+        if (nowSec - ord.timestamp < 12) return ord;
+
+        changed = true;
+        return {
+          ...ord,
+          status: 'CANCELED' as const,
+          venueMessage: '交易所已无此挂单（已成交或已撤单，已自动同步清理）',
+        };
+      });
+
+      const imported: OrderRecord[] = [];
+      for (const ro of remoteOrders) {
+        if (
+          (ro.exchangeOrderId && existingExIds.has(ro.exchangeOrderId)) ||
+          (ro.clientOrderId && existingClientIds.has(ro.clientOrderId))
+        ) {
+          continue;
+        }
+        changed = true;
+        imported.push({
+          id: `EXT-${ro.exchangeOrderId || `${ro.nativeSymbol}-${ro.timestamp}`}`,
+          symbol: ro.symbol,
+          exchange: venueId,
+          side: ro.side,
+          type: ro.type,
+          quantity: ro.quantity,
+          price: ro.price,
+          marketType: ro.marketType,
+          futuresAction: ro.futuresAction,
+          reduceOnly: ro.reduceOnly,
+          source: 'MANUAL',
+          executionMode: 'LIVE',
+          executionChannel: liveAccountSnapshot.environment === 'MAINNET' ? 'LIVE_API' : 'TESTNET_API',
+          exchangeOrderId: ro.exchangeOrderId,
+          clientOrderId: ro.clientOrderId,
+          nativeSymbol: ro.nativeSymbol,
+          timestamp: ro.timestamp,
+          notionalUsdt: ro.notionalUsdt,
+          feeUsdt: 0,
+          status: 'OPEN',
+          venueMessage: '已从交易所实盘同步的在途挂单',
+        });
+      }
+
+      if (!changed) return prev;
+      return {
+        ...prev,
+        orders: [...imported, ...reconciled].slice(0, 60),
+      };
+    });
+  }, [liveAccountSnapshot]);
+
   const [accountPresetDirection, setAccountPresetDirection] = useState<WalletTransferDirection | null>(
     null
   );
@@ -1519,6 +1610,47 @@ export default function App() {
             })
         : cur.positions;
 
+      const modeFilteredLocalOpenOrders = cur.orders.filter(
+        (o) => o.status === 'OPEN' && (o.executionMode ?? 'PAPER') === mode
+      );
+      const effectiveRiskOpenOrders: OrderRecord[] =
+        mode === 'LIVE' && liveSnap?.ok && liveSnap.openOrdersSynced
+          ? [
+              ...(liveSnap.openOrders ?? []).map(
+                (ro): OrderRecord => ({
+                  id: `EXT-${ro.exchangeOrderId}`,
+                  symbol: ro.symbol,
+                  exchange: liveSnap.venueId,
+                  side: ro.side,
+                  type: ro.type,
+                  quantity: ro.quantity,
+                  price: ro.price,
+                  marketType: ro.marketType,
+                  futuresAction: ro.futuresAction,
+                  reduceOnly: ro.reduceOnly,
+                  source: 'MANUAL',
+                  executionMode: 'LIVE',
+                  exchangeOrderId: ro.exchangeOrderId,
+                  clientOrderId: ro.clientOrderId,
+                  nativeSymbol: ro.nativeSymbol,
+                  timestamp: ro.timestamp,
+                  notionalUsdt: ro.notionalUsdt,
+                  feeUsdt: 0,
+                  status: 'OPEN',
+                })
+              ),
+              ...modeFilteredLocalOpenOrders.filter(
+                (o) =>
+                  now - o.timestamp < 12 &&
+                  !(liveSnap.openOrders ?? []).some(
+                    (ro) =>
+                      (o.exchangeOrderId && ro.exchangeOrderId === o.exchangeOrderId) ||
+                      (o.clientOrderId && ro.clientOrderId === o.clientOrderId)
+                  )
+              ),
+            ]
+          : modeFilteredLocalOpenOrders;
+
       let serverResult: OrderExecuteResponse | null = null;
       try {
         const res = await fetch('/api/orders/execute', {
@@ -1545,7 +1677,7 @@ export default function App() {
               accountEquityUsdt: effectiveRiskEquityUsd,
               dailyPnlPct: dailyPnlRef.current,
               positions: effectiveRiskPositions,
-              openOrders: cur.orders.filter((o) => o.status === 'OPEN'),
+              openOrders: effectiveRiskOpenOrders,
               riskConfig: cur.riskConfig,
               circuitBreakerTripped: cur.circuitBreakerTripped,
             },
@@ -1567,7 +1699,9 @@ export default function App() {
           order: finalReq,
           accountEquityUsdt: equityRef.current,
           positions: cur.positions,
-          openOrders: cur.orders.filter((o) => o.status === 'OPEN'),
+          openOrders: cur.orders.filter(
+            (o) => o.status === 'OPEN' && (o.executionMode ?? 'PAPER') === 'PAPER'
+          ),
           dailyPnlPct: dailyPnlRef.current,
           riskConfig: cur.riskConfig,
           circuitBreakerTripped: cur.circuitBreakerTripped,

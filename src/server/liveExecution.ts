@@ -34,6 +34,7 @@ import type {
   VenueBalanceItem,
   VenueConnectivityResult,
   VenueDiagnosticCheck,
+  VenueOpenOrderItem,
   VenuePositionItem,
   VenueReadinessItem,
   WalletTransferDirection,
@@ -492,6 +493,7 @@ export function buildBinanceSignedRequest(params: {
   path:
     | '/api/v3/account'
     | '/api/v3/order'
+    | '/api/v3/openOrders'
     | '/api/v3/myTrades'
     | '/sapi/v1/convert/tradeFlow'
     | '/sapi/v1/asset/transfer'
@@ -499,6 +501,7 @@ export function buildBinanceSignedRequest(params: {
     | '/sapi/v1/portfolio/account'
     | '/sapi/v1/account/apiRestrictions'
     | '/fapi/v1/order'
+    | '/fapi/v1/openOrders'
     | '/fapi/v1/leverage'
     | '/fapi/v1/marginType'
     | '/fapi/v2/account'
@@ -510,6 +513,7 @@ export function buildBinanceSignedRequest(params: {
     | '/papi/v1/um/account'
     | '/papi/v1/um/positionRisk'
     | '/papi/v1/um/order'
+    | '/papi/v1/um/openOrders'
     | '/papi/v1/um/conditional/order'
     | '/papi/v1/um/leverage'
     | '/papi/v1/um/income'
@@ -552,6 +556,193 @@ export function buildBinanceSignedRequest(params: {
     method: params.method,
     headers,
   };
+}
+
+export interface BinanceSymbolFilterSpec {
+  tickSize?: string;
+  stepSize?: string;
+}
+
+/**
+ * Fallback tickSize & stepSize specs for major Binance USD-M Futures / PAPI contracts
+ * when live /fapi/v1/exchangeInfo is unavailable (e.g., offline or mocked tests).
+ * Notably BTCUSDT Futures tickSize is 0.1 (1 decimal), NOT Spot's 0.01 (2 decimals).
+ */
+export const BINANCE_FUTURES_FALLBACK_FILTERS: Record<string, BinanceSymbolFilterSpec> = {
+  BTCUSDT: { tickSize: '0.1', stepSize: '0.001' },
+  ETHUSDT: { tickSize: '0.01', stepSize: '0.001' },
+  BNBUSDT: { tickSize: '0.01', stepSize: '0.01' },
+  SOLUSDT: { tickSize: '0.01', stepSize: '0.01' },
+  XRPUSDT: { tickSize: '0.0001', stepSize: '0.1' },
+  DOGEUSDT: { tickSize: '0.00001', stepSize: '1' },
+  ADAUSDT: { tickSize: '0.0001', stepSize: '1' },
+  AVAXUSDT: { tickSize: '0.01', stepSize: '0.1' },
+  LINKUSDT: { tickSize: '0.001', stepSize: '0.01' },
+  LTCUSDT: { tickSize: '0.01', stepSize: '0.001' },
+  SUIUSDT: { tickSize: '0.0001', stepSize: '0.1' },
+  PAXGUSDT: { tickSize: '0.1', stepSize: '0.001' },
+};
+
+const binanceFilterCache = new Map<string, { spec: BinanceSymbolFilterSpec; fetchedAt: number }>();
+const BINANCE_FILTER_TTL_MS = 15 * 60 * 1000;
+
+function countDecimalsFromStep(stepSize: string | number): number {
+  const raw = String(stepSize).trim();
+  if (!raw) return 2;
+  if (/e-/i.test(raw)) {
+    const exp = Number(raw.split(/e-/i)[1]);
+    return Number.isFinite(exp) ? Math.max(0, Math.min(8, exp)) : 2;
+  }
+  const dotIdx = raw.indexOf('.');
+  if (dotIdx === -1) return 0;
+  const frac = raw.slice(dotIdx + 1).replace(/0+$/, '');
+  return Math.max(0, Math.min(8, frac.length));
+}
+
+/**
+ * Quantizes a numeric price or quantity onto an exact multiple of Binance's
+ * PRICE_FILTER tickSize or LOT_SIZE stepSize so orders never fail with
+ * -4014 ("Price not increased by tick size.") or -1111 precision errors.
+ */
+export function quantizeToExchangeStep(
+  value: number,
+  stepSize: string | number | undefined,
+  fallbackDecimals: number,
+  mode: 'ROUND' | 'FLOOR' = 'ROUND'
+): string {
+  const safeFallbackDec = Math.max(0, Math.min(8, fallbackDecimals));
+  if (!Number.isFinite(value) || value <= 0) {
+    return (0).toFixed(safeFallbackDec);
+  }
+  const step = stepSize !== undefined ? Number(stepSize) : NaN;
+  if (!Number.isFinite(step) || step <= 0) {
+    return value.toFixed(safeFallbackDec);
+  }
+  const decimals = countDecimalsFromStep(stepSize as string | number);
+  const ratio = value / step;
+  const steps =
+    mode === 'FLOOR'
+      ? Math.floor(ratio + 1e-9)
+      : Math.round(ratio);
+  const aligned = Math.max(step, steps * step);
+  return aligned.toFixed(decimals);
+}
+
+function parseBinanceExchangeInfoFilters(
+  symbolsList: unknown
+): Map<string, BinanceSymbolFilterSpec> {
+  const map = new Map<string, BinanceSymbolFilterSpec>();
+  if (!Array.isArray(symbolsList)) return map;
+  for (const item of symbolsList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const sym = String(rec.symbol ?? '').toUpperCase();
+    if (!sym) continue;
+    const filters = Array.isArray(rec.filters) ? rec.filters : [];
+    let tickSize: string | undefined;
+    let stepSize: string | undefined;
+    for (const f of filters) {
+      if (!f || typeof f !== 'object') continue;
+      const fr = f as Record<string, unknown>;
+      if (fr.filterType === 'PRICE_FILTER' && typeof fr.tickSize === 'string') {
+        tickSize = fr.tickSize;
+      } else if (fr.filterType === 'LOT_SIZE' && typeof fr.stepSize === 'string') {
+        stepSize = fr.stepSize;
+      }
+    }
+    if (tickSize || stepSize) {
+      map.set(sym, { tickSize, stepSize });
+    }
+  }
+  return map;
+}
+
+export async function fetchBinanceSymbolFilters(params: {
+  marketType: 'FUTURES' | 'SPOT';
+  nativeSymbol: string;
+  baseUrl?: string;
+  proxyToken?: string;
+  useTestnet: boolean;
+  fetchImpl?: typeof fetch;
+  forceRefresh?: boolean;
+}): Promise<BinanceSymbolFilterSpec | null> {
+  const sym = params.nativeSymbol.toUpperCase();
+  const cacheKey = `${params.marketType}:${params.useTestnet ? 'TEST' : 'MAIN'}:${sym}`;
+  const now = Date.now();
+  if (!params.forceRefresh) {
+    const cached = binanceFilterCache.get(cacheKey);
+    if (cached && now - cached.fetchedAt < BINANCE_FILTER_TTL_MS) {
+      return cached.spec;
+    }
+  }
+
+  const fallback =
+    params.marketType === 'FUTURES' ? BINANCE_FUTURES_FALLBACK_FILTERS[sym] ?? null : null;
+
+  const isRealFetch = !params.fetchImpl || params.fetchImpl === fetch;
+  const doFetch = params.fetchImpl ?? fetch;
+
+  // When running with a custom mock fetch in unrelated order tests, only invoke live exchangeInfo
+  // when explicitly forced or using the real runtime fetch.
+  if (!isRealFetch && !params.forceRefresh) {
+    return fallback;
+  }
+
+  const candidateBases: string[] = [];
+  if (params.baseUrl) {
+    candidateBases.push(params.baseUrl.replace(/\/+$/, ''));
+  }
+  if (params.marketType === 'FUTURES') {
+    const direct = params.useTestnet
+      ? 'https://testnet.binancefuture.com'
+      : 'https://fapi.binance.com';
+    if (!candidateBases.includes(direct)) candidateBases.push(direct);
+  } else {
+    const direct = params.useTestnet
+      ? 'https://testnet.binance.vision'
+      : 'https://api.binance.com';
+    if (!candidateBases.includes(direct)) candidateBases.push(direct);
+  }
+
+  const path =
+    params.marketType === 'FUTURES'
+      ? '/fapi/v1/exchangeInfo'
+      : `/api/v3/exchangeInfo?symbol=${encodeURIComponent(sym)}`;
+
+  for (const base of candidateBases) {
+    try {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (params.proxyToken && params.baseUrl && base === params.baseUrl.replace(/\/+$/, '')) {
+        headers['X-Proxy-Token'] = params.proxyToken;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
+      try {
+        const res = await doFetch(`${base}${path}`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+        if (!res.ok) continue;
+        const json = (await res.json()) as Record<string, unknown>;
+        const parsed = parseBinanceExchangeInfoFilters(json.symbols);
+        for (const [k, spec] of parsed.entries()) {
+          binanceFilterCache.set(
+            `${params.marketType}:${params.useTestnet ? 'TEST' : 'MAIN'}:${k}`,
+            { spec, fetchedAt: now }
+          );
+        }
+        const exact = parsed.get(sym);
+        if (exact) return exact;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // Try next candidate base or fallback table
+    }
+  }
+
+  return fallback;
 }
 
 export function buildOkxSignedRequest(params: {
@@ -1824,6 +2015,8 @@ export async function fetchLiveAccountSnapshot(
   let portfolioMarginUniMMR: number | undefined;
   let portfolioMarginStatus: string | undefined;
   let earnUsd: number | undefined;
+  const openOrders: VenueOpenOrderItem[] = [];
+  let openOrdersSynced = false;
 
   if (venueId === 'binance') {
     const binanceCfg = resolveBinanceConfig(env);
@@ -2065,6 +2258,80 @@ export async function fetchLiveAccountSnapshot(
         return out;
       };
 
+      const parseBinanceOpenOrders = (
+        rawText: string,
+        marketType: MarketType
+      ): VenueOpenOrderItem[] => {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (!Array.isArray(parsed)) return [];
+        const out: VenueOpenOrderItem[] = [];
+        for (const row of parsed as Array<Record<string, unknown>>) {
+          const nativeSym = String(row.symbol ?? '').toUpperCase();
+          if (!nativeSym) continue;
+          const origQty = Number(row.origQty ?? 0);
+          const execQty = Number(row.executedQty ?? 0);
+          const remainingQty = Math.max(0, origQty - (Number.isFinite(execQty) ? execQty : 0));
+          const price = Number(row.price ?? 0) || Number(row.stopPrice ?? 0);
+          if (!Number.isFinite(remainingQty) || remainingQty <= 0 || !Number.isFinite(price) || price <= 0) {
+            continue;
+          }
+          const canonicalSym: SymbolId = nativeSym.endsWith('USDT')
+            ? `${nativeSym.slice(0, -4)}/USDT`
+            : nativeSym.endsWith('USDC')
+              ? `${nativeSym.slice(0, -4)}/USDC`
+              : `${nativeSym}/USDT`;
+          const side: OrderSide = String(row.side ?? '').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+          const reduceOnly = row.reduceOnly === true || String(row.reduceOnly ?? '').toLowerCase() === 'true';
+          const posSide = String(row.positionSide ?? 'BOTH').toUpperCase();
+          let futuresAction: FuturesOrderAction | undefined;
+          if (marketType === 'FUTURES') {
+            if (posSide === 'SHORT') {
+              futuresAction = side === 'SELL' ? 'OPEN_SHORT' : 'CLOSE_SHORT';
+            } else if (posSide === 'LONG') {
+              futuresAction = side === 'BUY' ? 'OPEN_LONG' : 'CLOSE_LONG';
+            } else if (reduceOnly) {
+              futuresAction = side === 'BUY' ? 'CLOSE_SHORT' : 'CLOSE_LONG';
+            } else {
+              futuresAction = side === 'BUY' ? 'OPEN_LONG' : 'OPEN_SHORT';
+            }
+          }
+          const rawType = String(row.type ?? 'LIMIT').toUpperCase();
+          const orderType: OrderType = rawType === 'MARKET' ? 'MARKET' : 'LIMIT';
+          const tsMs = Number(row.updateTime ?? row.time ?? now * 1000);
+          out.push({
+            exchangeOrderId: String(row.orderId ?? ''),
+            clientOrderId: typeof row.clientOrderId === 'string' ? row.clientOrderId : undefined,
+            symbol: canonicalSym,
+            nativeSymbol: nativeSym,
+            marketType,
+            side,
+            futuresAction,
+            type: orderType,
+            price,
+            quantity: Number(remainingQty.toFixed(6)),
+            notionalUsdt: Number((remainingQty * price).toFixed(2)),
+            reduceOnly,
+            timestamp: Number.isFinite(tsMs) && tsMs > 1e11 ? Math.floor(tsMs / 1000) : now,
+          });
+        }
+        return out;
+      };
+
+      // Fetch real Spot open orders in parallel (best-effort)
+      const spotOpenOrdersPromise = sendSignedRequest(
+        buildBinanceSignedRequest({
+          method: 'GET',
+          path: '/api/v3/openOrders',
+          queryParams: {},
+          apiKey: binanceApiKey,
+          apiSecret: binanceApiSecret,
+          useTestnet: binanceCfg.useTestnet,
+          baseUrlOverride: binanceCfg.baseUrl,
+          proxyToken: binanceCfg.proxyToken,
+        }),
+        fetchImpl
+      ).catch(() => null);
+
       let syncedViaPapi = false;
       let syncedViaFapi = false;
       let papiDiagDetail = '';
@@ -2072,7 +2339,7 @@ export async function fetchLiveAccountSnapshot(
       // Tier 1: Probe Binance Portfolio Margin (统一账户 PAPI) on Mainnet
       if (binanceCfg.environment === 'MAINNET') {
         const tryPapiHost = async (baseUrl: string, proxyToken?: string) => {
-          const [acctRes, balRes, posRes] = await Promise.allSettled([
+          const [acctRes, balRes, posRes, openOrdRes] = await Promise.allSettled([
             sendSignedRequest(
               buildBinanceSignedRequest({
                 method: 'GET',
@@ -2112,8 +2379,21 @@ export async function fetchLiveAccountSnapshot(
               }),
               fetchImpl
             ),
+            sendSignedRequest(
+              buildBinanceSignedRequest({
+                method: 'GET',
+                path: '/papi/v1/um/openOrders',
+                queryParams: {},
+                apiKey: binanceApiKey,
+                apiSecret: binanceApiSecret,
+                useTestnet: false,
+                baseUrlOverride: baseUrl,
+                proxyToken,
+              }),
+              fetchImpl
+            ),
           ]);
-          return { acctRes, balRes, posRes };
+          return { acctRes, balRes, posRes, openOrdRes };
         };
 
         let papiProbe = await tryPapiHost(papiCfg.baseUrl, papiCfg.proxyToken);
@@ -2309,6 +2589,14 @@ export async function fetchLiveAccountSnapshot(
             for (const p of papiUmPositions) {
               positions.push(p);
             }
+            if (papiProbe.openOrdRes.status === 'fulfilled' && papiProbe.openOrdRes.value.ok) {
+              try {
+                openOrders.push(...parseBinanceOpenOrders(papiProbe.openOrdRes.value.text, 'FUTURES'));
+                openOrdersSynced = true;
+              } catch {
+                // Ignore malformed openOrders payload
+              }
+            }
           }
         }
       }
@@ -2335,9 +2623,20 @@ export async function fetchLiveAccountSnapshot(
           baseUrlOverride: futuresCfg.baseUrl,
           proxyToken: futuresCfg.proxyToken,
         });
-        const [posSettled, acctSettled] = await Promise.allSettled([
+        const openOrdReq = buildBinanceSignedRequest({
+          method: 'GET',
+          path: '/fapi/v1/openOrders',
+          queryParams: {},
+          apiKey: binanceApiKey,
+          apiSecret: binanceApiSecret,
+          useTestnet: futuresCfg.useTestnet,
+          baseUrlOverride: futuresCfg.baseUrl,
+          proxyToken: futuresCfg.proxyToken,
+        });
+        const [posSettled, acctSettled, fapiOpenOrdSettled] = await Promise.allSettled([
           sendSignedRequest(posReq, fetchImpl),
           sendSignedRequest(acctReq, fetchImpl),
+          sendSignedRequest(openOrdReq, fetchImpl),
         ]);
 
         if (acctSettled.status === 'fulfilled' && acctSettled.value.ok) {
@@ -2416,6 +2715,14 @@ export async function fetchLiveAccountSnapshot(
             }
             for (const p of fapiPositions) {
               positions.push(p);
+            }
+            if (fapiOpenOrdSettled.status === 'fulfilled' && fapiOpenOrdSettled.value.ok) {
+              try {
+                openOrders.push(...parseBinanceOpenOrders(fapiOpenOrdSettled.value.text, 'FUTURES'));
+                openOrdersSynced = true;
+              } catch {
+                // Ignore malformed fapi openOrders
+              }
             }
           } else {
             // Classic FAPI returned 200 OK with $0 — still allow Tier 3 SAPI check in case user upgraded to Portfolio Margin!
@@ -2617,6 +2924,15 @@ export async function fetchLiveAccountSnapshot(
               : `已通过币安主站 SAPI 同步合约钱包余额 $${futuresWalletBalanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}；如需直接发合约单与同步持仓明细，请配置 BINANCE_FUTURES_BASE_URL。`;
         }
       }
+      const spotOpenOrdRes = await spotOpenOrdersPromise;
+      if (spotOpenOrdRes && spotOpenOrdRes.ok) {
+        try {
+          openOrders.push(...parseBinanceOpenOrders(spotOpenOrdRes.text, 'SPOT'));
+          openOrdersSynced = true;
+        } catch {
+          // Ignore malformed spot openOrders
+        }
+      }
     } catch {
       // Optional Futures / Portfolio Margin sync (never blocks Spot sync)
     }
@@ -2678,6 +2994,8 @@ export async function fetchLiveAccountSnapshot(
     earnUsd,
     balances,
     positions,
+    openOrders,
+    openOrdersSynced,
     message: testRes.message,
   };
 }
@@ -3005,7 +3323,25 @@ export async function executeUnifiedOrder(
         const preferPapi =
           preferredMode === 'PORTFOLIO_MARGIN' && futuresCfg.environment === 'MAINNET';
 
-        const submitBinanceFuturesOnChannel = async (usePapi: boolean) => {
+        const symFilters = await fetchBinanceSymbolFilters({
+          marketType: 'FUTURES',
+          nativeSymbol: normalized.nativeSymbol,
+          baseUrl: futuresCfg.baseUrl,
+          proxyToken: futuresCfg.proxyToken,
+          useTestnet: futuresCfg.useTestnet,
+          fetchImpl,
+        });
+        const formatFuturesPrice = (px: number, filters: BinanceSymbolFilterSpec | null) =>
+          quantizeToExchangeStep(px, filters?.tickSize, meta.precision, 'ROUND');
+        const formatFuturesQty = (qtyVal: number, filters: BinanceSymbolFilterSpec | null) =>
+          filters?.stepSize
+            ? quantizeToExchangeStep(qtyVal, filters.stepSize, meta.qtyPrecision, 'FLOOR')
+            : String(qtyVal);
+
+        const submitBinanceFuturesOnChannel = async (
+          usePapi: boolean,
+          activeFilters: BinanceSymbolFilterSpec | null
+        ) => {
           const cfg = usePapi ? papiCfg : futuresCfg;
           const levPath = usePapi ? '/papi/v1/um/leverage' : '/fapi/v1/leverage';
           const orderPath = usePapi ? '/papi/v1/um/order' : '/fapi/v1/order';
@@ -3030,15 +3366,16 @@ export async function executeUnifiedOrder(
             // Non-fatal if leverage already matches
           }
 
+          const alignedQtyStr = formatFuturesQty(finalQty, activeFilters);
           const baseQuery: Record<string, string | number> = {
             symbol: normalized.nativeSymbol,
             side: effectiveSide,
             type: params.type,
-            quantity: finalQty,
+            quantity: alignedQtyStr,
             newClientOrderId: clientOrderId,
           };
           if (params.type === 'LIMIT') {
-            baseQuery.price = params.price.toFixed(meta.precision);
+            baseQuery.price = formatFuturesPrice(params.price, activeFilters);
             baseQuery.timeInForce = 'GTC';
           }
           if (effectiveReduceOnly) {
@@ -3085,7 +3422,28 @@ export async function executeUnifiedOrder(
           return { res: orderRes, cfg, usedPapi: usePapi };
         };
 
-        let attempt = await submitBinanceFuturesOnChannel(preferPapi);
+        let activeSymFilters = symFilters;
+        let attempt = await submitBinanceFuturesOnChannel(preferPapi, activeSymFilters);
+
+        // Auto-retry once with live-refreshed exchangeInfo filters if Binance returns -4014 (tick size) or -1111 (precision)
+        if (
+          !attempt.res.ok &&
+          (Number(attempt.res.data.code) === -4014 || Number(attempt.res.data.code) === -1111)
+        ) {
+          const refreshed = await fetchBinanceSymbolFilters({
+            marketType: 'FUTURES',
+            nativeSymbol: normalized.nativeSymbol,
+            baseUrl: futuresCfg.baseUrl,
+            proxyToken: futuresCfg.proxyToken,
+            useTestnet: futuresCfg.useTestnet,
+            fetchImpl,
+            forceRefresh: true,
+          });
+          if (refreshed && (refreshed.tickSize || refreshed.stepSize)) {
+            activeSymFilters = refreshed;
+            attempt = await submitBinanceFuturesOnChannel(attempt.usedPapi, activeSymFilters);
+          }
+        }
 
         // Automatic fallback from Classic FAPI -> Portfolio Margin PAPI on Mainnet
         // when Binance indicates Portfolio Margin / unified account or permission mismatch on FAPI.
@@ -3099,7 +3457,7 @@ export async function executeUnifiedOrder(
             errCode === -4003 ||
             errCode === -4059;
           if (shouldTryPapi) {
-            const papiAttempt = await submitBinanceFuturesOnChannel(true);
+            const papiAttempt = await submitBinanceFuturesOnChannel(true, activeSymFilters);
             if (papiAttempt.res.ok) {
               attempt = papiAttempt;
               detectedBinanceAccountModeCache.set(
@@ -3144,6 +3502,8 @@ export async function executeUnifiedOrder(
                 ? '（合约可用保证金不足：请调小数量/调高杠杆，或在「账户资产」页将现货资金划转至统一账户/合约钱包）'
                 : code === -4164 || rawMsg.includes('notional')
                   ? '（低于币安 U本位合约最小名义下单额，例如 BTCUSDT 永续最低需 100 USDT 名义价值，可调高数量或切换现货下单）'
+                  : code === -4014 || rawMsg.includes('tick size')
+                    ? `（委托价精度未对齐币安合约最小跳动单位 tickSize${activeSymFilters?.tickSize ? ` (${activeSymFilters.tickSize})` : ''}，请按该步长微调价格后重试）`
                   : code === -1111 || rawMsg.includes('precision')
                     ? '（数量或价格精度超出币安合约步长限制，请按 0.001 步长调整后重试）'
                     : '';
@@ -3190,27 +3550,33 @@ export async function executeUnifiedOrder(
         const tpSlWarnings: string[] = [];
         if (openingDir && (safeTp !== undefined || safeSl !== undefined)) {
           const closeSide: OrderSide = openingDir === 'SHORT' ? 'BUY' : 'SELL';
+          const alignedProtectiveQty = formatFuturesQty(finalQty, activeSymFilters);
+          const hasProtectiveQty = Number(alignedProtectiveQty) > 0;
           const submitProtectiveOrder = async (
             kind: 'TAKE_PROFIT_MARKET' | 'STOP_MARKET',
             stopPriceVal: number
           ): Promise<string | null> => {
             const condPath = usedPapi ? '/papi/v1/um/conditional/order' : '/fapi/v1/order';
+            const alignedStopPrice = formatFuturesPrice(stopPriceVal, activeSymFilters);
+            const qtyParams: Record<string, string | number> = hasProtectiveQty
+              ? { quantity: alignedProtectiveQty, reduceOnly: 'true' }
+              : { closePosition: 'true' };
             const condQuery: Record<string, string | number> = usedPapi
               ? {
                   symbol: normalized.nativeSymbol,
                   side: closeSide,
                   strategyType: kind,
-                  stopPrice: stopPriceVal.toFixed(meta.precision),
-                  closePosition: 'true',
+                  stopPrice: alignedStopPrice,
                   workingType: 'MARK_PRICE',
+                  ...qtyParams,
                 }
               : {
                   symbol: normalized.nativeSymbol,
                   side: closeSide,
                   type: kind,
-                  stopPrice: stopPriceVal.toFixed(meta.precision),
-                  closePosition: 'true',
+                  stopPrice: alignedStopPrice,
                   workingType: 'MARK_PRICE',
+                  ...qtyParams,
                 };
             let condRes = await sendSignedRequest(
               buildBinanceSignedRequest({
@@ -3226,11 +3592,16 @@ export async function executeUnifiedOrder(
               fetchImpl
             );
             if (!condRes.ok && Number(condRes.data.code) === -4061) {
+              const hedgeCondQuery: Record<string, string | number> = {
+                ...condQuery,
+                positionSide: openingDir,
+              };
+              delete hedgeCondQuery.reduceOnly;
               condRes = await sendSignedRequest(
                 buildBinanceSignedRequest({
                   method: 'POST',
                   path: condPath,
-                  queryParams: { ...condQuery, positionSide: openingDir },
+                  queryParams: hedgeCondQuery,
                   apiKey,
                   apiSecret,
                   useTestnet: activeFuturesCfg.useTestnet,
@@ -3289,18 +3660,28 @@ export async function executeUnifiedOrder(
         };
       }
 
+      const binanceCfg = resolveBinanceConfig(env);
+      const spotFilters = await fetchBinanceSymbolFilters({
+        marketType: 'SPOT',
+        nativeSymbol: normalized.nativeSymbol,
+        baseUrl: binanceCfg.baseUrl,
+        proxyToken: binanceCfg.proxyToken,
+        useTestnet: binanceCfg.useTestnet,
+        fetchImpl,
+      });
       const q: Record<string, string | number> = {
         symbol: normalized.nativeSymbol,
         side: effectiveSide,
         type: params.type,
-        quantity: finalQty,
+        quantity: spotFilters?.stepSize
+          ? quantizeToExchangeStep(finalQty, spotFilters.stepSize, meta.qtyPrecision, 'FLOOR')
+          : finalQty,
         newClientOrderId: clientOrderId,
       };
       if (params.type === 'LIMIT') {
-        q.price = params.price.toFixed(meta.precision);
+        q.price = quantizeToExchangeStep(params.price, spotFilters?.tickSize, meta.precision, 'ROUND');
         q.timeInForce = 'GTC';
       }
-      const binanceCfg = resolveBinanceConfig(env);
       const signedReq = buildBinanceSignedRequest({
         method: 'POST',
         path: '/api/v3/order',

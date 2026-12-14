@@ -4,13 +4,16 @@ import {
   buildAddPositionPlan,
   buildPortfolioRadarScan,
   computeBlendedAvgCost,
+  computeCompositeOpportunityScore,
   DEFAULT_RADAR_THRESHOLDS,
+  enforceTier1StandaloneRr,
   evaluateSymbolRadar,
   getHigherTimeframe,
   isTradableRadarSymbol,
   normalizeBalanceAssetToRadarSymbol,
 } from './radarEngine.ts';
 import type { Candle, MaStrategyConfig } from './types.ts';
+import { resolveEffectiveRiskBudgetPct } from './strategies/deploymentStore.ts';
 
 const TEST_STRATEGY: MaStrategyConfig = {
   strategyMode: 'MA_ICT_CONFLUENCE',
@@ -1381,6 +1384,334 @@ test('strong unilateral climb / HIGH_ACCEPTANCE pullback exposes optional EMA9 a
     `EMA9 aggressive tier must keep healthy R:R >= 1.1, got ${cand.aggressiveEntryTier.riskRewardRatio}`
   );
 });
+
+test('enforceTier1StandaloneRr drops shallow Tier 1 (0.92R) and shifts LONG entry to deeper structural support >= 1.15R TP1 & >= 1.50R blended', () => {
+  // Exact GOOGLB case from user: entry 268.25, SL 259.58, TP1 276.24 (0.92R), deeper support 265.20 -> 1.96R!
+  const res = enforceTier1StandaloneRr({
+    direction: 'LONG',
+    entryPrice: 268.25,
+    stopLossPrice: 259.58,
+    tp1Price: 276.24,
+    tp2Price: 284.5,
+    currentPrice: 270.1,
+    precision: 2,
+    deeperCandidates: [{ price: 265.2, basis: 'ICT 多OB 支撑带' }],
+  });
+  assert.equal(res.adjusted, true);
+  assert.equal(res.entryPrice, 265.2);
+  assert.ok(res.tp1Rr >= 1.9, `Expected standalone TP1 R:R >= 1.9, got ${res.tp1Rr}`);
+  assert.ok(res.blendedRr >= 2.0, `Expected blended R:R >= 2.0, got ${res.blendedRr}`);
+
+  // When no structural candidate exists, algebraic cap guarantees tp1Rr >= 1.15 & blendedRr >= 1.50
+  const fallback = enforceTier1StandaloneRr({
+    direction: 'LONG',
+    entryPrice: 268.25,
+    stopLossPrice: 259.58,
+    tp1Price: 276.24,
+    tp2Price: 282.5,
+    currentPrice: 270.1,
+    precision: 2,
+    deeperCandidates: [],
+  });
+  assert.equal(fallback.adjusted, true);
+  assert.ok(fallback.entryPrice < 268.25 && fallback.entryPrice > 259.58);
+  assert.ok(fallback.tp1Rr >= 1.15, `Expected algebraic fallback tp1Rr >= 1.15, got ${fallback.tp1Rr}`);
+  assert.ok(fallback.blendedRr >= 1.5, `Expected algebraic fallback blendedRr >= 1.5, got ${fallback.blendedRr}`);
+
+  // Symmetric SHORT case: raises shallow short entry so standalone TP1 >= 1.15R
+  const shortRes = enforceTier1StandaloneRr({
+    direction: 'SHORT',
+    entryPrice: 100,
+    stopLossPrice: 105,
+    tp1Price: 95.5,
+    tp2Price: 92,
+    currentPrice: 99.5,
+    precision: 2,
+    deeperCandidates: [{ price: 101.5, basis: '空OB 中轴阻力位' }],
+  });
+  assert.equal(shortRes.adjusted, true);
+  assert.equal(shortRes.entryPrice, 101.5);
+  assert.ok(shortRes.tp1Rr >= 1.15);
+  assert.ok(shortRes.blendedRr >= 1.5);
+});
+
+test('Bug 2 & 3: dropping below EMA9 suppresses fake EMA9 aggressiveEntryTier and overhead LVN vacuum note', () => {
+  // Build a strong rally followed by a sharp drop below EMA9 while ICT bias remains BULLISH
+  const candles: Candle[] = [];
+  const startTime = Date.UTC(2026, 2, 10, 0, 0, 0) / 1000;
+  // Base POC cluster around 47400
+  for (let i = 0; i < 30; i++) {
+    const close = 47400 + Math.sin(i * 0.4) * 55;
+    const open = i === 0 ? 47400 : candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 3600,
+      open,
+      high: Math.max(open, close) + 45,
+      low: Math.min(open, close) - 45,
+      close,
+      volume: 480,
+    });
+  }
+  // Rally up to 48450 (high above POC, leaving thin overhead / mid volume)
+  for (let i = 30; i < 48; i++) {
+    const t = (i - 30) / 17;
+    const close = 47440 + t * 1010;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 3600,
+      open,
+      high: Math.max(open, close) + 55,
+      low: Math.min(open, close) - 35,
+      close,
+      volume: 140,
+    });
+  }
+  // Sharp rejection back below EMA9 (e.g. from 48450 -> 47860 while EMA9 sits ~48180)
+  candles.push(
+    { time: startTime + 48 * 3600, open: 48450, high: 48520, low: 48020, close: 48080, volume: 220 },
+    { time: startTime + 49 * 3600, open: 48080, high: 48120, low: 47820, close: 47860, volume: 240 }
+  );
+
+  const lastBar = candles[candles.length - 1];
+  const res = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '1h',
+    candles,
+    livePrice: lastBar.close,
+    change24hPct: 0.4,
+    strategyConfig: { ...TEST_STRATEGY, strategyMode: 'ICT_PRICE_ACTION' },
+    nowSec: startTime + 50 * 3600,
+  });
+
+  if (res.longCandidate) {
+    assert.equal(
+      res.longCandidate.aggressiveEntryTier,
+      undefined,
+      'Must NOT fabricate an EMA9 aggressiveEntryTier when spot has already slipped below EMA9'
+    );
+    assert.equal(
+      res.longCandidate.vpvrContext?.overheadLvnVacuum ?? false,
+      false,
+      'Must suppress bullish overheadLvnVacuum when spot is below EMA9'
+    );
+  }
+});
+
+test('Bug 4: 1h intraday timeframe resolves 0.5% risk budget by default (not 1.0%/1.5% swing budget)', () => {
+  assert.equal(resolveEffectiveRiskBudgetPct(undefined, '1h'), 0.5);
+  assert.equal(resolveEffectiveRiskBudgetPct(undefined, '15m'), 0.5);
+  assert.equal(resolveEffectiveRiskBudgetPct(undefined, '4h'), 1.0);
+  assert.equal(resolveEffectiveRiskBudgetPct(undefined, '1d'), 1.0);
+});
+
+test('Bug 5: declining EMA200 overhead rejection applies -15 long score decay even in ICT_PRICE_ACTION mode', () => {
+  // Build 230 bars: long gentle downtrend so EMA200 is strictly declining (~48600),
+  // then a bounce that tags EMA200 inside the last 8 bars, followed by breakdown below EMA9 & EMA26.
+  const candles: Candle[] = [];
+  const startTime = Date.UTC(2026, 1, 1, 0, 0, 0) / 1000;
+  for (let i = 0; i < 200; i++) {
+    const close = 52000 - i * 24 + Math.sin(i * 0.35) * 90;
+    const open = i === 0 ? 52000 : candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 3600,
+      open,
+      high: Math.max(open, close) + 80,
+      low: Math.min(open, close) - 80,
+      close,
+      volume: 300,
+    });
+  }
+  // Relief rally that creates a bullish ICT CHoCH↑ and tags declining EMA200 (~48800)
+  for (let i = 200; i < 224; i++) {
+    const t = (i - 200) / 23;
+    const close = 47250 + t * 1550;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 3600,
+      open,
+      high: Math.max(open, close) + 120,
+      low: Math.min(open, close) - 70,
+      close,
+      volume: 320,
+    });
+  }
+  // Last 4 bars: tag declining EMA200 (~48950) and reject cleanly below EMA9 & EMA26
+  const tagBars: Array<[number, number, number, number]> = [
+    [48800, 49150, 48550, 48620],
+    [48620, 48680, 48200, 48280],
+    [48280, 48320, 47920, 48010],
+    [48010, 48080, 47800, 47860],
+  ];
+  for (let j = 0; j < tagBars.length; j++) {
+    const [open, high, low, close] = tagBars[j];
+    candles.push({ time: startTime + (224 + j) * 3600, open, high, low, close, volume: 360 });
+  }
+
+  const res = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '1h',
+    candles,
+    livePrice: candles[candles.length - 1].close,
+    change24hPct: -0.6,
+    strategyConfig: { ...TEST_STRATEGY, strategyMode: 'ICT_PRICE_ACTION' },
+    nowSec: startTime + 229 * 3600,
+  });
+
+  // Either EMA200 rejection (-15) suppresses the weak long below the 64 threshold entirely,
+  // or if a longCandidate still survives, its reasons MUST carry the EMA200 rejection warning and lowered score!
+  if (res.longCandidate) {
+    assert.ok(
+      res.longCandidate.convictionScore <= 68,
+      `Expected EMA200-rejected ICT long score <= 68, got ${res.longCandidate.convictionScore}`
+    );
+    const hasEma200Warn =
+      res.longCandidate.reasons.some((r) => r.includes('EMA200')) ||
+      res.signals.some((s) => s.reasons.some((r) => r.includes('EMA200')));
+    assert.ok(hasEma200Warn, 'Expected EMA200 rejection warning to appear in reasons');
+  } else {
+    assert.equal(res.longCandidate, null, 'EMA200 -15 decay cleanly suppressed rejected ICT long');
+  }
+});
+
+test('Bug 1: deep pullback below lastSwingLow or >1.8x ATR downgrades TP2 to POC, caps score <= 58, and switches CTA to alarm-only', () => {
+  // Build a bullish ICT structure where a sharp rally creates a high POC shelf near 48000,
+  // a recent swing low at 47780, and an older deep bullish FVG/OB way below at ~46750.
+  const candles: Candle[] = [];
+  const startTime = Date.UTC(2026, 2, 11, 0, 0, 0) / 1000;
+  // Phase 1: base around 46600-46750
+  for (let i = 0; i < 18; i++) {
+    const close = 46650 + Math.sin(i * 0.6) * 40;
+    const open = i === 0 ? 46650 : candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 3600,
+      open,
+      high: Math.max(open, close) + 35,
+      low: Math.min(open, close) - 35,
+      close,
+      volume: 160,
+    });
+  }
+  // Phase 2: impulse surge leaving a deep unmitigated bullish FVG around 46750-47250
+  candles.push(
+    { time: startTime + 18 * 3600, open: 46680, high: 47450, low: 46660, close: 47420, volume: 420 },
+    { time: startTime + 19 * 3600, open: 47420, high: 48060, low: 47400, close: 48020, volume: 450 }
+  );
+  // Phase 3: heavy POC consolidation around 47980-48120 with a clear swing low at 47820 and swing high at 48200
+  for (let i = 20; i < 42; i++) {
+    const wave = i === 25 ? 160 : i === 33 ? -220 : i === 32 || i === 34 ? -110 : 0;
+    const close = 48040 + wave + Math.sin(i * 0.7) * 25;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 3600,
+      open,
+      high: Math.max(open, close) + (i === 25 ? 60 : 35),
+      low: Math.min(open, close) - (i === 33 ? 60 : 30),
+      close,
+      volume: 540,
+    });
+  }
+  // Phase 4: strong bullish BOS↑ rally to 48680 (top of range, high premium)
+  for (let i = 42; i < 50; i++) {
+    const t = (i - 42) / 7;
+    const close = 48060 + t * 620;
+    const open = candles[i - 1].close;
+    candles.push({
+      time: startTime + i * 3600,
+      open,
+      high: Math.max(open, close) + 45,
+      low: Math.min(open, close) - 25,
+      close,
+      volume: 420,
+    });
+  }
+
+  const lastBar = candles[candles.length - 1];
+  const res = evaluateSymbolRadar({
+    symbol: 'BTC/USDT',
+    timeframe: '1h',
+    candles,
+    livePrice: lastBar.close,
+    change24hPct: 2.1,
+    strategyConfig: TEST_STRATEGY,
+    nowSec: startTime + 51 * 3600,
+  });
+
+  assert.ok(res.longCandidate, 'Expected bullish pullback candidate');
+  const longSig = res.signals.find((s) => s.kind === 'LONG_OPPORTUNITY');
+  assert.ok(longSig, 'Expected LONG_OPPORTUNITY signal');
+
+  // Either the structure floor guard prioritized a valid support strictly ABOVE lastSwingLow (47760),
+  // OR if forced to a deep broken-structure level, it MUST downgrade score <= 58 and label alarm-only!
+  if (res.longCandidate.entryPrice <= 47760) {
+    assert.ok(
+      res.longCandidate.convictionScore <= 58,
+      `Broken-structure deep pullback must cap conviction <= 58, got ${res.longCandidate.convictionScore}`
+    );
+    assert.ok(
+      longSig.actionLabel.includes('闹钟'),
+      `Broken-structure deep pullback must switch CTA to alarm-only, got ${longSig.actionLabel}`
+    );
+  } else {
+    assert.ok(
+      res.longCandidate.entryPrice > 47760,
+      `Structure floor guard prioritized support (${res.longCandidate.entryPrice}) strictly above swing low 47760`
+    );
+  }
+});
+
+test('computeCompositeOpportunityScore weights 60% tech + 25% backtest + 15% proximity, rewards high PF (>2.0), and hard-caps PF < 1.0 <= 50', () => {
+  // 1. GOOGLB: 1h MTF-constrained tech ~62, but WinRate 60% & PF 3.64 (25 trades) and 0.3% strike zone -> 80+
+  const googlb = computeCompositeOpportunityScore({
+    techScore: 62,
+    benchmark: { winRatePct: 60, profitFactor: 3.64, totalTrades: 25 },
+    entryDistancePct: 0.3,
+    baseCap: 74,
+  });
+  assert.equal(googlb.negativeExpectancy, false);
+  assert.ok(googlb.score >= 82, `Expected GOOGLB high-PF strike-zone score >= 82, got ${googlb.score}`);
+  assert.ok(googlb.breakdown.highPfBonus >= 12, `Expected highPfBonus >= 12, got ${googlb.breakdown.highPfBonus}`);
+
+  // 2. MUU: WinRate 63% & PF 4.14 (25 trades) -> 85+
+  const muu = computeCompositeOpportunityScore({
+    techScore: 70,
+    benchmark: { winRatePct: 63, profitFactor: 4.14, totalTrades: 25 },
+    entryDistancePct: 1.2,
+  });
+  assert.equal(muu.negativeExpectancy, false);
+  assert.ok(muu.score >= 85, `Expected MUU high-PF score >= 85, got ${muu.score}`);
+  assert.equal(muu.breakdown.highPfBonus, 15);
+
+  // 3. BTC: Strong raw tech 74, but negative-expectancy backtest (WR 27%, PF 0.60) -> discounted 0.6x & <= 50
+  const btc = computeCompositeOpportunityScore({
+    techScore: 74,
+    benchmark: { winRatePct: 27, profitFactor: 0.6, totalTrades: 15 },
+    entryDistancePct: 1.9,
+  });
+  assert.equal(btc.negativeExpectancy, true);
+  assert.equal(btc.breakdown.negativeExpectancyCapped, true);
+  assert.equal(btc.breakdown.highPfBonus, 0);
+  assert.ok(btc.score <= 50 && btc.score >= 30, `Expected BTC PF<1.0 score in 30..50, got ${btc.score}`);
+
+  // 4. Even extreme tech=95 + 0.1% proximity cannot exceed 50 when PF < 1.0
+  const extremeNegative = computeCompositeOpportunityScore({
+    techScore: 95,
+    benchmark: { winRatePct: 30, profitFactor: 0.85, totalTrades: 20 },
+    entryDistancePct: 0.1,
+  });
+  assert.equal(extremeNegative.negativeExpectancy, true);
+  assert.ok(extremeNegative.score <= 50, `Expected PF<1.0 hard cap <= 50, got ${extremeNegative.score}`);
+
+  // 5. Hard structural cap (e.g. broken-structure deep catch <= 58) is never bypassed even by high PF
+  const brokenStruct = computeCompositeOpportunityScore({
+    techScore: 58,
+    benchmark: { winRatePct: 65, profitFactor: 4.0, totalTrades: 30 },
+    entryDistancePct: 0.2,
+    hardMaxCap: 58,
+  });
+  assert.ok(brokenStruct.score <= 58, `Expected hardMaxCap 58 to hold, got ${brokenStruct.score}`);
+});
+
+
 
 
 

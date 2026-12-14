@@ -161,6 +161,186 @@ export function validateTpSlLevels(input: TpSlValidationInput): TpSlValidationRe
   };
 }
 
+export interface BlendedTpSlInput {
+  positionSide: 'LONG' | 'SHORT';
+  entryPrice: number;
+  takeProfit1Price?: number | null;
+  takeProfit2Price?: number | null;
+  stopLossPrice?: number | null;
+  quantity?: number;
+  contractMultiplier?: number;
+}
+
+export interface BlendedTpSlResult {
+  valid: boolean;
+  error?: string;
+  blendedProfitUsd: number | null;
+  blendedRr: number | null;
+  tp1ProfitUsd: number | null;
+  tp2ProfitUsd: number | null;
+}
+
+export function computeBlendedTpSlSummary(input: BlendedTpSlInput): BlendedTpSlResult {
+  const { positionSide, entryPrice, takeProfit1Price, takeProfit2Price, stopLossPrice } = input;
+  if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
+    return {
+      valid: false,
+      error: '入场价格必须大于 0',
+      blendedProfitUsd: null,
+      blendedRr: null,
+      tp1ProfitUsd: null,
+      tp2ProfitUsd: null,
+    };
+  }
+  if (takeProfit2Price === undefined || takeProfit2Price === null || !Number.isFinite(takeProfit2Price) || takeProfit2Price <= 0) {
+    return {
+      valid: false,
+      error: 'TP2 远端止盈价无效，请输入大于 0 的有效价格。',
+      blendedProfitUsd: null,
+      blendedRr: null,
+      tp1ProfitUsd: null,
+      tp2ProfitUsd: null,
+    };
+  }
+  if (positionSide === 'LONG' && takeProfit2Price <= entryPrice) {
+    return {
+      valid: false,
+      error: '做多 TP2 远端止盈价必须高于入场价。',
+      blendedProfitUsd: null,
+      blendedRr: null,
+      tp1ProfitUsd: null,
+      tp2ProfitUsd: null,
+    };
+  }
+  if (positionSide === 'SHORT' && takeProfit2Price >= entryPrice) {
+    return {
+      valid: false,
+      error: '做空 TP2 远端止盈价必须低于入场价。',
+      blendedProfitUsd: null,
+      blendedRr: null,
+      tp1ProfitUsd: null,
+      tp2ProfitUsd: null,
+    };
+  }
+
+  const qty = Number.isFinite(input.quantity) && (input.quantity ?? 0) > 0 ? (input.quantity as number) : 0;
+  const mult =
+    Number.isFinite(input.contractMultiplier) && (input.contractMultiplier ?? 0) > 0
+      ? (input.contractMultiplier as number)
+      : 1;
+
+  const tp1Validation = validateTpSlLevels({
+    positionSide,
+    entryPrice,
+    takeProfitPrice: takeProfit1Price,
+    stopLossPrice,
+    quantity: qty,
+    contractMultiplier: mult,
+  });
+
+  const tp2Diff =
+    positionSide === 'LONG' ? takeProfit2Price - entryPrice : entryPrice - takeProfit2Price;
+  const tp2ProfitUsd = qty > 0 ? Number((tp2Diff * qty * mult).toFixed(2)) : null;
+  const hasValidTp1 =
+    takeProfit1Price !== undefined &&
+    takeProfit1Price !== null &&
+    tp1Validation.valid &&
+    tp1Validation.rewardPct !== null;
+
+  const tp1Diff = hasValidTp1
+    ? positionSide === 'LONG'
+      ? (takeProfit1Price as number) - entryPrice
+      : entryPrice - (takeProfit1Price as number)
+    : tp2Diff;
+  const tp1ProfitUsd = qty > 0 ? Number((tp1Diff * qty * mult).toFixed(2)) : null;
+
+  const blendedDiff = 0.5 * tp1Diff + 0.5 * tp2Diff;
+  const blendedProfitUsd = qty > 0 ? Number((blendedDiff * qty * mult).toFixed(2)) : null;
+
+  const hasValidSl =
+    stopLossPrice !== undefined &&
+    stopLossPrice !== null &&
+    Number.isFinite(stopLossPrice) &&
+    stopLossPrice > 0 &&
+    ((positionSide === 'LONG' && stopLossPrice < entryPrice) ||
+      (positionSide === 'SHORT' && stopLossPrice > entryPrice));
+  const riskDiff = hasValidSl
+    ? positionSide === 'LONG'
+      ? entryPrice - (stopLossPrice as number)
+      : (stopLossPrice as number) - entryPrice
+    : null;
+  const blendedRr =
+    riskDiff !== null && riskDiff > 1e-8 ? Number((blendedDiff / riskDiff).toFixed(2)) : null;
+
+  return {
+    valid: true,
+    blendedProfitUsd,
+    blendedRr,
+    tp1ProfitUsd,
+    tp2ProfitUsd,
+  };
+}
+
+/**
+ * When a user unchecks the TP1/TP2 50/50 split toggle to revert to a single-order TP,
+ * shift the single TP from near TP1 up to the (TP1 + TP2) / 2 midpoint (or TP2)
+ * so single-order R:R does not collapse to the conservative TP1 scalp level.
+ */
+export function resolveSingleOrderTpFallback(params: {
+  positionSide: 'LONG' | 'SHORT';
+  tp1Price?: number | null;
+  tp2Price?: number | null;
+  precision: number;
+  mode?: 'MIDPOINT' | 'TP2';
+}): number | null {
+  const { positionSide, tp1Price, tp2Price, precision, mode = 'MIDPOINT' } = params;
+  if (tp2Price === undefined || tp2Price === null || !Number.isFinite(tp2Price) || tp2Price <= 0) {
+    return null;
+  }
+  const decimals = Math.max(0, Math.min(8, precision));
+  const hasTp1 = tp1Price !== undefined && tp1Price !== null && Number.isFinite(tp1Price) && tp1Price > 0;
+  if (!hasTp1) {
+    return Number(tp2Price.toFixed(decimals));
+  }
+  const tp2IsFurther =
+    positionSide === 'LONG' ? tp2Price > (tp1Price as number) : tp2Price < (tp1Price as number);
+  if (!tp2IsFurther) {
+    return null;
+  }
+  const target = mode === 'TP2' ? tp2Price : ((tp1Price as number) + tp2Price) / 2;
+  return Number(target.toFixed(decimals));
+}
+
+export type RiskRewardSeverity = 'DANGER' | 'WARN' | 'OK' | 'GREAT';
+
+export interface RiskRewardAssessment {
+  severity: RiskRewardSeverity;
+  warningText: string | null;
+}
+
+export function classifyRiskRewardSeverity(params: {
+  riskRewardRatio: number | null | undefined;
+  positionSide: 'LONG' | 'SHORT';
+  splitTpEnabled: boolean;
+}): RiskRewardAssessment {
+  const { riskRewardRatio, positionSide, splitTpEnabled } = params;
+  if (riskRewardRatio === null || riskRewardRatio === undefined || !Number.isFinite(riskRewardRatio)) {
+    return { severity: 'OK', warningText: null };
+  }
+  if (riskRewardRatio >= 1.5) {
+    return { severity: 'GREAT', warningText: null };
+  }
+  if (riskRewardRatio >= 1.2) {
+    return { severity: 'OK', warningText: null };
+  }
+  const severity: RiskRewardSeverity = riskRewardRatio < 1.0 ? 'DANGER' : 'WARN';
+  const adjustEntryPhrase = positionSide === 'SHORT' ? '抬高委托卖价' : '压低委托买价';
+  const warningText = splitTpEnabled
+    ? `当前综合盈亏比偏低（< 1.2R），建议${adjustEntryPhrase}或扩大止盈目标`
+    : `单笔止盈过近，建议勾选上方 TP1/TP2 拆单或${adjustEntryPhrase}`;
+  return { severity, warningText };
+}
+
 export function computePresetTpSlPrice(params: {
   positionSide: 'LONG' | 'SHORT';
   entryPrice: number;

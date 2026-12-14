@@ -32,6 +32,10 @@ export interface VisibleVolumeProfile {
   overheadDensityRatio: number;
   /** True when price holds above POC while overhead bins up to VAH form a thin LVN vacuum */
   overheadLvnVacuum: boolean;
+  /** Mean volume density relative to average bin volume strictly below current price down to VAL/support */
+  downsideDensityRatio: number;
+  /** True when downside bins below current price form a thin (< 0.4x mean) air-pocket cliff */
+  downsideLvnVacuum: boolean;
 }
 
 /**
@@ -202,6 +206,28 @@ export function computeVisibleVolumeProfile(
     }
   }
 
+  // Compute downside Low-Volume Node (LVN / Air-Pocket) density strictly below the POC/VAL shelf
+  // when spot is hugging or slipping below POC (lastClose <= pocPrice * 1.005).
+  // When VAL sits tightly against POC (a narrow support shelf), inspect bins immediately beneath VAL
+  // so the air-pocket directly below the shelf is detected rather than hidden inside the POC shoulder.
+  const meanBinVolume = totalVolume / Math.max(1, binCount);
+  let downsideDensityRatio = 1;
+  let downsideLvnVacuum = false;
+  const shelfEdge =
+    pocPrice - valPrice <= (maxPrice - minPrice) * 0.12
+      ? Math.min(lastClose, valPrice)
+      : Math.min(lastClose, pocPrice);
+  const downsideBins = bins.filter((b) => b.midPrice < shelfEdge && !b.isPoc);
+  if (downsideBins.length >= 2 && meanBinVolume > 0) {
+    // Check immediate 4 bins right beneath the support shelf edge (or all downsideBins if fewer)
+    const immediateBelow = downsideBins.slice(-Math.min(downsideBins.length, 4));
+    const meanImmediateDownVol =
+      immediateBelow.reduce((sum, b) => sum + b.totalVolume, 0) / immediateBelow.length;
+    downsideDensityRatio = Number((meanImmediateDownVol / meanBinVolume).toFixed(3));
+    // Air-pocket threshold: immediate bins below POC/VAL shelf have < 0.40x mean bin volume while spot hugs/breaks POC
+    downsideLvnVacuum = downsideDensityRatio < 0.4 && lastClose <= pocPrice * 1.005;
+  }
+
   return {
     bins,
     minPrice,
@@ -220,5 +246,7 @@ export function computeVisibleVolumeProfile(
     currentPriceZone,
     overheadDensityRatio,
     overheadLvnVacuum,
+    downsideDensityRatio,
+    downsideLvnVacuum,
   };
 }

@@ -114,3 +114,57 @@ test('computeVisibleVolumeProfile detects overhead LVN vacuum when price holds a
   assert.ok(vp.overheadDensityRatio <= 0.42, `expected thin overhead density <= 0.42, got ${vp.overheadDensityRatio}`);
 });
 
+test('computeVisibleVolumeProfile detects downside LVN air-pocket beneath POC when spot hugs POC, and suppresses it far above POC', () => {
+  const candles: Candle[] = [];
+  const baseTs = 1710000000;
+  // Lower support shelf around 46500-46700
+  for (let i = 0; i < 14; i++) {
+    candles.push({
+      time: baseTs + i * 3600,
+      open: 46520,
+      high: 46680,
+      low: 46500,
+      close: 46620,
+      volume: 380,
+    });
+  }
+  // Thin LVN air-pocket between 46750 and 47600 (only 2 low-volume bars)
+  candles.push(
+    { time: baseTs + 14 * 3600, open: 46700, high: 47250, low: 46680, close: 47200, volume: 35 },
+    { time: baseTs + 15 * 3600, open: 47200, high: 47760, low: 47180, close: 47740, volume: 35 }
+  );
+  // Heavy POC cluster around 47750-47880
+  for (let i = 16; i < 42; i++) {
+    candles.push({
+      time: baseTs + i * 3600,
+      open: 47770,
+      high: 47880,
+      low: 47740,
+      close: 47815,
+      volume: 520,
+    });
+  }
+
+  const vpNearPoc = computeVisibleVolumeProfile(candles, { binCount: 36, valueAreaPct: 0.7 });
+  assert.ok(vpNearPoc, 'expected valid profile near POC');
+  assert.equal(vpNearPoc.downsideLvnVacuum, true, 'expected downside LVN air-pocket below POC to trigger when spot hugs POC');
+  assert.ok(
+    vpNearPoc.downsideDensityRatio < 0.4,
+    `expected thin downside density < 0.4, got ${vpNearPoc.downsideDensityRatio}`
+  );
+
+  // If spot rallies strongly > 1% above POC, downside breakdown air-pocket should NOT fire
+  const rallied = [
+    ...candles,
+    { time: baseTs + 42 * 3600, open: 47820, high: 48650, low: 47810, close: 48600, volume: 220 },
+  ];
+  const vpFarAbove = computeVisibleVolumeProfile(rallied, { binCount: 36, valueAreaPct: 0.7 });
+  assert.ok(vpFarAbove);
+  assert.equal(
+    vpFarAbove.downsideLvnVacuum,
+    false,
+    'expected downsideLvnVacuum to stay false when spot has rallied well above POC'
+  );
+});
+
+

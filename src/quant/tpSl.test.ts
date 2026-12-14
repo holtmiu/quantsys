@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import {
   checkPaperPositionTpSlTrigger,
   clampChartContextMenuPosition,
+  classifyRiskRewardSeverity,
+  computeBlendedTpSlSummary,
   computePresetTpSlPrice,
   resolveOpeningDirection,
+  resolveSingleOrderTpFallback,
   shouldPaperLimitOrderFill,
   validateTpSlLevels,
 } from './tpSl';
@@ -208,3 +211,96 @@ test('clampChartContextMenuPosition prevents overflow past chart canvas boundari
   assert.equal(clampedTopLeft.left, 8);
   assert.equal(clampedTopLeft.top, 8);
 });
+
+test('computeBlendedTpSlSummary computes exact 50% TP1 + 50% TP2 blended profit and R:R', () => {
+  // User GOOGLB case: entry 268.25, SL 259.58 (risk 8.67), TP1 276.24 (0.92R), TP2 285.59 (2.0R), qty 7.33
+  const res = computeBlendedTpSlSummary({
+    positionSide: 'LONG',
+    entryPrice: 268.25,
+    takeProfit1Price: 276.24,
+    takeProfit2Price: 285.59,
+    stopLossPrice: 259.58,
+    quantity: 7.33,
+  });
+  assert.equal(res.valid, true);
+  // Blended diff = 0.5 * 7.99 + 0.5 * 17.34 = 12.665 -> 12.665 / 8.67 = 1.46
+  assert.equal(res.blendedRr, 1.46);
+  assert.equal(res.blendedProfitUsd, Number((12.665 * 7.33).toFixed(2)));
+
+  // Rejects inverted TP2 for LONG
+  const bad = computeBlendedTpSlSummary({
+    positionSide: 'LONG',
+    entryPrice: 268.25,
+    takeProfit1Price: 276.24,
+    takeProfit2Price: 265,
+    stopLossPrice: 259.58,
+    quantity: 7.33,
+  });
+  assert.equal(bad.valid, false);
+});
+
+test('resolveSingleOrderTpFallback upgrades single TP from TP1 to (TP1+TP2)/2 midpoint for LONG and SHORT', () => {
+  assert.equal(
+    resolveSingleOrderTpFallback({
+      positionSide: 'LONG',
+      tp1Price: 276.24,
+      tp2Price: 285.6,
+      precision: 2,
+    }),
+    280.92
+  );
+  assert.equal(
+    resolveSingleOrderTpFallback({
+      positionSide: 'SHORT',
+      tp1Price: 95,
+      tp2Price: 89,
+      precision: 2,
+    }),
+    92
+  );
+  assert.equal(
+    resolveSingleOrderTpFallback({
+      positionSide: 'LONG',
+      tp1Price: 276.24,
+      tp2Price: 285.6,
+      precision: 2,
+      mode: 'TP2',
+    }),
+    285.6
+  );
+});
+
+test('classifyRiskRewardSeverity classifies <1.0 DANGER, 1.0-1.2 WARN, 1.2-1.5 OK, >=1.5 GREAT', () => {
+  const danger = classifyRiskRewardSeverity({
+    riskRewardRatio: 0.92,
+    positionSide: 'LONG',
+    splitTpEnabled: false,
+  });
+  assert.equal(danger.severity, 'DANGER');
+  assert.match(danger.warningText ?? '', /单笔止盈过近/);
+
+  const warn = classifyRiskRewardSeverity({
+    riskRewardRatio: 1.1,
+    positionSide: 'SHORT',
+    splitTpEnabled: false,
+  });
+  assert.equal(warn.severity, 'WARN');
+  assert.match(warn.warningText ?? '', /抬高委托卖价/);
+
+  const ok = classifyRiskRewardSeverity({
+    riskRewardRatio: 1.35,
+    positionSide: 'LONG',
+    splitTpEnabled: true,
+  });
+  assert.equal(ok.severity, 'OK');
+  assert.equal(ok.warningText, null);
+
+  const great = classifyRiskRewardSeverity({
+    riskRewardRatio: 1.85,
+    positionSide: 'LONG',
+    splitTpEnabled: true,
+  });
+  assert.equal(great.severity, 'GREAT');
+  assert.equal(great.warningText, null);
+});
+

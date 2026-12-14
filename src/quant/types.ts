@@ -482,6 +482,22 @@ export interface VenueConnectivityResult {
   diagnostics?: VenueDiagnosticCheck[];
 }
 
+export interface VenueOpenOrderItem {
+  exchangeOrderId: string;
+  clientOrderId?: string;
+  symbol: SymbolId;
+  nativeSymbol: string;
+  marketType: MarketType;
+  side: OrderSide;
+  futuresAction?: FuturesOrderAction;
+  type: OrderType;
+  price: number;
+  quantity: number;
+  notionalUsdt: number;
+  reduceOnly?: boolean;
+  timestamp: number;
+}
+
 export interface LiveAccountSnapshot {
   venueId: ExchangeId;
   ok: boolean;
@@ -501,6 +517,8 @@ export interface LiveAccountSnapshot {
   earnUsd?: number;
   balances: VenueBalanceItem[];
   positions: VenuePositionItem[];
+  openOrders?: VenueOpenOrderItem[];
+  openOrdersSynced?: boolean;
   message: string;
   missingEnvVars?: string[];
 }
@@ -1142,6 +1160,9 @@ export interface RadarVpvrContext {
   overheadLvnVacuum: boolean;
   overheadDensityRatio: number;
   vacuumNote?: string;
+  downsideLvnVacuum?: boolean;
+  downsideDensityRatio?: number;
+  downsideVacuumNote?: string;
 }
 
 export type RadarEntryMode = 'DIRECT' | 'PULLBACK_LIMIT' | 'MOMENTUM_BREAKOUT';
@@ -1273,6 +1294,16 @@ export interface RadarSignalItem {
     profitFactor: number;
     totalTrades: number;
     totalReturnPct?: number;
+  };
+  /** True when active strategy historical backtest PF < 1.0 (negative expectancy circuit breaker applied) */
+  negativeExpectancy?: boolean;
+  /** Transparent breakdown of the composite 0-100 opportunity score (60% tech + 25% backtest + 15% proximity) */
+  scoreBreakdown?: {
+    techScore: number;
+    backtestScore: number;
+    proximityScore: number;
+    highPfBonus: number;
+    negativeExpectancyCapped: boolean;
   };
   /** True when US/HK/CN equity session is currently closed (folded out of active badge count) */
   marketClosed?: boolean;

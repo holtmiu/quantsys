@@ -257,10 +257,20 @@ export function validateOrderRisk(params: {
       const effectiveLeverage =
         accountEquityUsdt > 0 ? projectedAllFuturesNotional / accountEquityUsdt : 99;
       if (effectiveLeverage > maxEffectiveLeverage + 1e-6) {
+        const breakdownParts: string[] = [];
+        if (existingAllFuturesNotional > 1) {
+          breakdownParts.push(`持仓 $${existingAllFuturesNotional.toFixed(0)}`);
+        }
+        if (pendingAllFuturesNotional > 1) {
+          breakdownParts.push(`未成交挂单 $${pendingAllFuturesNotional.toFixed(0)}`);
+        }
+        breakdownParts.push(`本单 $${orderNotional.toFixed(0)}`);
+        const breakdownText =
+          breakdownParts.length > 1 ? `（${breakdownParts.join(' + ')}）` : '';
         return {
           approved: false,
           code: 'MAX_FUTURES_LEVERAGE_EXCEEDED',
-          reason: `下单后账户合约总有效杠杆将达 ${effectiveLeverage.toFixed(2)}x（名义 $${projectedAllFuturesNotional.toFixed(0)} / 总权益 $${accountEquityUsdt.toFixed(0)}），超出当前上限 ${maxEffectiveLeverage.toFixed(1)}x（可在账号设置放宽或设为不限制）。`,
+          reason: `下单后账户合约总有效杠杆将达 ${effectiveLeverage.toFixed(2)}x（名义 $${projectedAllFuturesNotional.toFixed(0)}${breakdownText} / 总权益 $${accountEquityUsdt.toFixed(0)}），超出当前上限 ${maxEffectiveLeverage.toFixed(1)}x（可在账号设置放宽或设为不限制）。`,
           projectedExposurePct,
         };
       }

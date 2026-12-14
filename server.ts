@@ -75,6 +75,7 @@ import type {
   FuturesOrderAction,
   MaType,
   MarketType,
+  OrderRecord,
   OrderSide,
   OrderType,
   PositionRecord,
@@ -295,6 +296,7 @@ async function startServer() {
         accountEquityUsdt?: number;
         dailyPnlPct?: number;
         positions?: PositionRecord[];
+        openOrders?: OrderRecord[];
         riskConfig?: Partial<RiskConfig>;
         circuitBreakerTripped?: boolean;
       };
@@ -378,6 +380,19 @@ async function startServer() {
         )
       : [];
 
+    const safeOpenOrders: OrderRecord[] = Array.isArray(rc.openOrders)
+      ? rc.openOrders.filter(
+          (o) =>
+            o &&
+            o.status === 'OPEN' &&
+            isValidCanonicalSymbol(o.symbol) &&
+            Number.isFinite(o.quantity) &&
+            o.quantity > 0 &&
+            Number.isFinite(o.price) &&
+            o.price > 0
+        )
+      : [];
+
     const result = await executeUnifiedOrder({
       symbol: body.symbol,
       venueId: body.venueId,
@@ -402,6 +417,7 @@ async function startServer() {
             : 100000,
         dailyPnlPct: Number.isFinite(Number(rc.dailyPnlPct)) ? Number(rc.dailyPnlPct) : 0,
         positions: safePositions,
+        openOrders: safeOpenOrders,
         riskConfig: mergedRiskConfig,
         circuitBreakerTripped: Boolean(rc.circuitBreakerTripped),
       },

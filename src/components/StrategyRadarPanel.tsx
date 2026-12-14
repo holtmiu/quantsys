@@ -185,6 +185,7 @@ export function StrategyRadarPanel({
       allowFuturesAutoRoute: !isShort && !overrideMarketType,
       stopLossPrice: cand.stopLossPrice,
       takeProfitPrice: cand.tp1Price ?? cand.targetPrice,
+      takeProfit2Price: cand.tp2Price ?? cand.targetPrice,
       badge: isShort
         ? '反抽遇阻短空观察 (合约 1x · 自动带止损)'
         : resolvedMarketType === 'FUTURES'
@@ -749,6 +750,7 @@ export function StrategyRadarPanel({
                                   allocationPct: 0.25,
                                   stopLossPrice: sig.tradeSetup!.stopLossPrice,
                                   takeProfitPrice: sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice,
+                                  takeProfit2Price: sig.tradeSetup!.tp2Price ?? sig.tradeSetup!.targetPrice,
                                   badge: '合约开空预填 (默认 1x · 自动带止损)',
                                   reason: sig.headline,
                                   pinLevel: {
@@ -783,6 +785,7 @@ export function StrategyRadarPanel({
                                     allowFuturesAutoRoute: true,
                                     stopLossPrice: sig.tradeSetup!.stopLossPrice,
                                     takeProfitPrice: sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice,
+                                    takeProfit2Price: sig.tradeSetup!.tp2Price ?? sig.tradeSetup!.targetPrice,
                                     badge: isAdd
                                       ? '支撑位限价加仓 (自动带止损)'
                                       : isPullbackLong
@@ -828,6 +831,7 @@ export function StrategyRadarPanel({
                                       allocationPct: 0.25,
                                       stopLossPrice: sig.tradeSetup!.stopLossPrice,
                                       takeProfitPrice: sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice,
+                                      takeProfit2Price: sig.tradeSetup!.tp2Price ?? sig.tradeSetup!.targetPrice,
                                       badge: '永续合约开多 (2x · 自动带结构止损)',
                                       reason: `${sig.headline}（已切换 U本位合约开多）`,
                                       pinLevel: {
@@ -1009,6 +1013,7 @@ export function StrategyRadarPanel({
                                         allowFuturesAutoRoute: true,
                                         stopLossPrice: sig.tradeSetup!.stopLossPrice,
                                         takeProfitPrice: sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice,
+                                        takeProfit2Price: sig.tradeSetup!.tp2Price ?? sig.tradeSetup!.targetPrice,
                                         badge: `分批第${tr.tranche}档 (${tr.ratioPct}%) · 回调限价挂单`,
                                         reason: `${sig.symbol} 分批接单第${tr.tranche}档 (${tr.basis})，止损 ${fmtNum(sig.tradeSetup!.stopLossPrice, sig.precision)} / TP1 ${fmtNum(sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice, sig.precision)}`,
                                         pinLevel: {

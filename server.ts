@@ -30,6 +30,7 @@ import {
   fetchUnifiedVenuePnlLedger,
   fetchVenueSymbolTrades,
   fetchVenueTransferHistory,
+  submitStandaloneProtectiveTpSl,
   testVenueConnectivity,
 } from './src/server/liveExecution.ts';
 import {
@@ -512,6 +513,103 @@ async function startServer() {
     res.json(result);
   });
 
+  app.post('/api/orders/protect', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      venueId?: ExchangeId;
+      symbol?: SymbolId;
+      positionSide?: 'LONG' | 'SHORT';
+      quantity?: number;
+      markPrice?: number;
+      stopLossPrice?: number | null;
+      takeProfitPrice?: number | null;
+      provenanceId?: string;
+    };
+
+    if (
+      !body.venueId ||
+      !VALID_EXCHANGES.has(body.venueId) ||
+      !body.symbol ||
+      !isValidCanonicalSymbol(body.symbol)
+    ) {
+      res.status(400).json({ ok: false, message: '保护单参数无效：交易所或标的不合法。' });
+      return;
+    }
+
+    const positionSide: 'LONG' | 'SHORT' = body.positionSide === 'SHORT' ? 'SHORT' : 'LONG';
+    const quantity = Number(body.quantity);
+    const markPrice = Number(body.markPrice);
+    const stopLossPrice =
+      body.stopLossPrice !== undefined && body.stopLossPrice !== null && String(body.stopLossPrice) !== ''
+        ? Number(body.stopLossPrice)
+        : undefined;
+    const takeProfitPrice =
+      body.takeProfitPrice !== undefined && body.takeProfitPrice !== null && String(body.takeProfitPrice) !== ''
+        ? Number(body.takeProfitPrice)
+        : undefined;
+
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      res.status(400).json({ ok: false, message: '保护单数量必须大于 0。' });
+      return;
+    }
+    if (!Number.isFinite(markPrice) || markPrice <= 0) {
+      res.status(400).json({ ok: false, message: '缺少有效的参考市价。' });
+      return;
+    }
+    if (
+      (stopLossPrice !== undefined && (!Number.isFinite(stopLossPrice) || stopLossPrice <= 0)) ||
+      (takeProfitPrice !== undefined && (!Number.isFinite(takeProfitPrice) || takeProfitPrice <= 0))
+    ) {
+      res.status(400).json({ ok: false, message: '止损/止盈触发价必须为正数。' });
+      return;
+    }
+
+    const result = await submitStandaloneProtectiveTpSl({
+      venueId: body.venueId,
+      symbol: body.symbol,
+      positionSide,
+      quantity,
+      markPrice,
+      stopLossPrice,
+      takeProfitPrice,
+      env: process.env,
+    });
+
+    if (result.ok) {
+      try {
+        const patch: Partial<TradeStrategyProvenance> = {};
+        if (stopLossPrice !== undefined && result.stopLossOrderId) {
+          patch.plannedStopLoss = stopLossPrice;
+          patch.invalidationPrice = stopLossPrice;
+          patch.hasExchangeStopLoss = true;
+        }
+        if (takeProfitPrice !== undefined && result.takeProfitOrderId) {
+          patch.plannedTp1 = takeProfitPrice;
+          patch.hasExchangeTakeProfit = true;
+        }
+        if (Object.keys(patch).length > 0) {
+          const allRecords = listProvenanceRecords().records;
+          const targetId =
+            typeof body.provenanceId === 'string' && body.provenanceId.trim()
+              ? body.provenanceId.trim()
+              : allRecords.find(
+                  (r) =>
+                    r.executionMode === 'LIVE' &&
+                    r.status === 'ACTIVE' &&
+                    r.positionSide === positionSide &&
+                    r.symbol.toUpperCase() === body.symbol!.toUpperCase()
+                )?.id;
+          if (targetId) {
+            updateProvenanceRecord(targetId, patch);
+          }
+        }
+      } catch {
+        // Non-blocking provenance sync
+      }
+    }
+
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
   // ============================================================================
   // Trade Strategy Provenance Ledger & Independent Thesis Health Evaluation
   // ============================================================================
@@ -879,7 +977,12 @@ async function startServer() {
     const strategyMode: StrategyMode =
       rawStrategyMode === 'MA_ONLY' ||
       rawStrategyMode === 'ICT_PRICE_ACTION' ||
-      rawStrategyMode === 'MA_ICT_CONFLUENCE'
+      rawStrategyMode === 'MA_ICT_CONFLUENCE' ||
+      rawStrategyMode === 'SWING_VOL_TREND' ||
+      rawStrategyMode === 'INTRADAY_ICT_SNIPER' ||
+      rawStrategyMode === 'ORB_VWAP' ||
+      rawStrategyMode === 'CONNORS_RSI2' ||
+      rawStrategyMode === 'EWMAC_VOL_TARGET'
         ? rawStrategyMode
         : 'MA_ICT_CONFLUENCE';
     const maType: MaType = body.strategy?.maType === 'SMA' ? 'SMA' : 'EMA';
@@ -1275,7 +1378,10 @@ async function startServer() {
       rawCfg.strategyMode === 'ICT_PRICE_ACTION' ||
       rawCfg.strategyMode === 'MA_ICT_CONFLUENCE' ||
       rawCfg.strategyMode === 'SWING_VOL_TREND' ||
-      rawCfg.strategyMode === 'INTRADAY_ICT_SNIPER'
+      rawCfg.strategyMode === 'INTRADAY_ICT_SNIPER' ||
+      rawCfg.strategyMode === 'ORB_VWAP' ||
+      rawCfg.strategyMode === 'CONNORS_RSI2' ||
+      rawCfg.strategyMode === 'EWMAC_VOL_TARGET'
         ? rawCfg.strategyMode
         : 'MA_ICT_CONFLUENCE';
     const maType: MaType = rawCfg.maType === 'SMA' ? 'SMA' : 'EMA';

@@ -30,6 +30,9 @@ export const SHORT_STRATEGY_LABELS: Record<StrategyMode, string> = {
   MA_ICT_CONFLUENCE: '均线+ICT共振',
   SWING_VOL_TREND: '波动率趋势',
   INTRADAY_ICT_SNIPER: 'ICT 日内狙击',
+  ORB_VWAP: 'ORB+VWAP 突破',
+  CONNORS_RSI2: 'RSI(2) 极端均值回归',
+  EWMAC_VOL_TARGET: 'EWMAC 波动率动量',
 };
 
 const STRATEGY_CLIENT_CODES: Record<StrategyMode, string> = {
@@ -38,6 +41,9 @@ const STRATEGY_CLIENT_CODES: Record<StrategyMode, string> = {
   MA_ICT_CONFLUENCE: 'mic',
   SWING_VOL_TREND: 'swg',
   INTRADAY_ICT_SNIPER: 'snp',
+  ORB_VWAP: 'orb',
+  CONNORS_RSI2: 'rsi',
+  EWMAC_VOL_TARGET: 'ewm',
 };
 
 export const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
@@ -378,10 +384,27 @@ function resolveStrategyParamsForHealth(provenance: TradeStrategyProvenance): {
         ? INTRADAY_ICT_SNIPER_PRESET
         : DEFAULT_MA_STRATEGY;
   const snap = provenance.strategyParamsSnapshot ?? {};
+  const defaultFast =
+    provenance.strategyMode === 'EWMAC_VOL_TARGET'
+      ? 16
+      : provenance.strategyMode === 'CONNORS_RSI2'
+        ? 5
+        : basePreset.fastPeriod;
+  const defaultSlow =
+    provenance.strategyMode === 'EWMAC_VOL_TARGET'
+      ? 64
+      : provenance.strategyMode === 'CONNORS_RSI2'
+        ? 200
+        : basePreset.slowPeriod;
   return {
-    fastPeriod: Math.max(2, Math.round(snap.fastPeriod ?? basePreset.fastPeriod)),
-    slowPeriod: Math.max(5, Math.round(snap.slowPeriod ?? basePreset.slowPeriod)),
-    maType: snap.maType === 'SMA' ? 'SMA' : basePreset.maType,
+    fastPeriod: Math.max(2, Math.round(snap.fastPeriod ?? defaultFast)),
+    slowPeriod: Math.max(5, Math.round(snap.slowPeriod ?? defaultSlow)),
+    maType:
+      provenance.strategyMode === 'CONNORS_RSI2'
+        ? 'SMA'
+        : snap.maType === 'SMA'
+          ? 'SMA'
+          : basePreset.maType,
     ictSwingLookback: Math.max(2, Math.round(snap.ictSwingLookback ?? basePreset.ictSwingLookback ?? 3)),
   };
 }
@@ -639,13 +662,22 @@ export function evaluateProvenanceHealth(params: {
             : `现价与快线均站上慢均线(${stratParams.slowPeriod})`
         );
       }
-    } else if (provenance.strategyMode === 'SWING_VOL_TREND') {
+    } else if (
+      provenance.strategyMode === 'SWING_VOL_TREND' ||
+      provenance.strategyMode === 'EWMAC_VOL_TARGET' ||
+      provenance.strategyMode === 'ORB_VWAP'
+    ) {
       if (isLong && slowNow !== null && livePx < slowNow && maBearish) {
         reasonCodes.push('TREND_BROKEN');
         brokenReasons.push(`原 ${tf} 周期已跌破趋势中枢 EMA${stratParams.slowPeriod}`);
       } else if (!isLong && slowNow !== null && livePx > slowNow && maBullish) {
         reasonCodes.push('TREND_BROKEN');
         brokenReasons.push(`原 ${tf} 周期已突破趋势中枢 EMA${stratParams.slowPeriod}`);
+      }
+    } else if (provenance.strategyMode === 'CONNORS_RSI2') {
+      if (isLong && slowNow !== null && livePx < slowNow * 0.995) {
+        reasonCodes.push('SMA200_TREND_BROKEN');
+        brokenReasons.push(`现价已跌破长期牛熊线 SMA${stratParams.slowPeriod}`);
       }
     } else {
       // ICT_PRICE_ACTION / MA_ICT_CONFLUENCE / INTRADAY_ICT_SNIPER
@@ -1147,15 +1179,32 @@ export function detectExchangeProtectionForPosition(
     const isExit =
       ord.side === exitSide ||
       Boolean(ord.reduceOnly) ||
+      Boolean(ord.isConditional) ||
       ord.futuresAction === (pos.side === 'LONG' ? 'CLOSE_LONG' : 'CLOSE_SHORT');
     if (!isExit) continue;
 
-    if (pos.avgEntryPrice > 0 && ord.price > 0) {
+    // 1. Explicit exchange conditional subType takes highest precedence (handles breakeven trailing SL above entry!)
+    const subType = (ord.orderSubType ?? '').toUpperCase();
+    if (subType === 'STOP_MARKET' || subType === 'STOP' || subType === 'TRAILING_STOP_MARKET') {
+      hasStopLoss = true;
+      continue;
+    }
+    if (subType === 'TAKE_PROFIT_MARKET' || subType === 'TAKE_PROFIT') {
+      hasTakeProfit = true;
+      continue;
+    }
+
+    // 2. Fallback to trigger/limit price comparison vs avgEntryPrice
+    const triggerPx =
+      typeof ord.stopPrice === 'number' && Number.isFinite(ord.stopPrice) && ord.stopPrice > 0
+        ? ord.stopPrice
+        : ord.price;
+    if (pos.avgEntryPrice > 0 && triggerPx > 0) {
       if (pos.side === 'LONG') {
-        if (ord.price < pos.avgEntryPrice) hasStopLoss = true;
+        if (triggerPx < pos.avgEntryPrice) hasStopLoss = true;
         else hasTakeProfit = true;
       } else {
-        if (ord.price > pos.avgEntryPrice) hasStopLoss = true;
+        if (triggerPx > pos.avgEntryPrice) hasStopLoss = true;
         else hasTakeProfit = true;
       }
     } else if (ord.reduceOnly) {

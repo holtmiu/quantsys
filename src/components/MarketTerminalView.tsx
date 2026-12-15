@@ -42,6 +42,7 @@ import { IndicatorSelectorModal } from './IndicatorSelectorModal';
 import { RightRadarAlertsDock } from './RightRadarAlertsDock';
 import { RadarStrategyConfigDrawer } from './RadarStrategyConfigDrawer';
 import { BindStrategyModal, type BindStrategyTarget } from './BindStrategyModal';
+import { ProtectPositionModal, type ProtectPositionTarget } from './ProtectPositionModal';
 import { OrderBlotterCenter } from './OrderBlotterCenter';
 import {
   EASE_OUT_EXPO,
@@ -113,7 +114,7 @@ import {
   convertPaperOrdersToFills,
 } from '../quant/positionCost';
 import { getAdjacentSymbol, searchSymbols } from '../quant/symbolSearch';
-import { validateOrderRisk } from '../quant/risk';
+import { evaluateFreqtradeProtections, validateOrderRisk } from '../quant/risk';
 import {
   classifyRiskRewardSeverity,
   computeBlendedTpSlSummary,
@@ -1400,6 +1401,64 @@ export function MarketTerminalView({
     tickerPriceMap,
   ]);
 
+  const freqtradeProtections = useMemo(() => {
+    const activePositions =
+      !isPaperWorkspace && showLiveAccount && liveAccountSnapshot
+        ? (liveAccountSnapshot.positions ?? []).map((p) => ({
+            symbol: p.symbol,
+            side: (p.side === 'SHORT' ? 'SHORT' : 'LONG') as 'LONG' | 'SHORT',
+            marketType: p.marketType,
+            quantity: p.quantity,
+          }))
+        : positions.map((p) => ({
+            symbol: p.symbol,
+            side: p.side,
+            marketType: p.marketType,
+            quantity: p.quantity,
+          }));
+
+    const closedRecords = provenanceRecords
+      .filter((r) => r.status === 'CLOSED' && typeof r.realizedPnlUsd === 'number')
+      .map((r) => ({
+        realizedPnlUsd: r.realizedPnlUsd,
+        closedAtSec: r.updatedAt,
+      }));
+
+    const isOpeningFutures =
+      effectiveMarketType === 'FUTURES' &&
+      (futuresAction === 'OPEN_LONG' || futuresAction === 'OPEN_SHORT');
+
+    return evaluateFreqtradeProtections({
+      positions: activePositions,
+      recentClosedPnlRecords: closedRecords,
+      dailyPnlPct,
+      riskConfig,
+      prospectiveOrder: {
+        symbol: activeSymbol,
+        side:
+          effectiveMarketType === 'FUTURES'
+            ? futuresAction === 'OPEN_SHORT'
+              ? 'SHORT'
+              : 'LONG'
+            : 'LONG',
+        marketType: effectiveMarketType,
+        isOpening: isOpeningFutures || (effectiveMarketType === 'SPOT' && side === 'BUY'),
+      },
+    });
+  }, [
+    isPaperWorkspace,
+    showLiveAccount,
+    liveAccountSnapshot,
+    positions,
+    provenanceRecords,
+    dailyPnlPct,
+    riskConfig,
+    effectiveMarketType,
+    futuresAction,
+    activeSymbol,
+    side,
+  ]);
+
   useEffect(() => {
     try {
       window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites));
@@ -2129,6 +2188,7 @@ export function MarketTerminalView({
 
   // Trade Provenance Modal + Independent Background Thesis Health Evaluation (Task 1 & 2)
   const [bindModalTarget, setBindModalTarget] = useState<BindStrategyTarget | null>(null);
+  const [protectModalTarget, setProtectModalTarget] = useState<ProtectPositionTarget | null>(null);
   const [healthReports, setHealthReports] = useState<Record<string, ProvenanceHealthReport>>({});
 
   const handleRestoreProvenanceView = useCallback(
@@ -2148,34 +2208,34 @@ export function MarketTerminalView({
     [onSelectSymbol, onSelectTimeframe, onQuickSwitchStrategyMode]
   );
 
-  const handlePrefillProtectStopLoss = useCallback(
+  const handleOpenProtectPositionModal = useCallback(
     (params: {
+      venueId: ExchangeId;
       symbol: SymbolId;
       side: 'LONG' | 'SHORT';
       quantity: number;
+      leverage?: number;
       entryPrice: number;
+      markPrice: number;
       suggestedStopLoss?: number | null;
+      suggestedTakeProfit?: number | null;
+      provenanceId?: string;
     }) => {
-      handleSelectSymbolWithDefaultQty(params.symbol);
-      setOrderMarketType('FUTURES');
-      setFuturesAction(params.side === 'SHORT' ? 'CLOSE_SHORT' : 'CLOSE_LONG');
-      setOrderType('LIMIT');
-      const fallbackSl =
-        params.suggestedStopLoss && params.suggestedStopLoss > 0
-          ? params.suggestedStopLoss
-          : params.entryPrice * (params.side === 'SHORT' ? 1.025 : 0.975);
-      const symMeta = getSymbolMeta(params.symbol);
-      setLimitPriceInput(fallbackSl.toFixed(symMeta.precision));
-      setQuantityInput(String(params.quantity));
-      setTpSlEnabled(true);
-      setStopLossInput(fallbackSl.toFixed(symMeta.precision));
-      openRightDockTab('order');
-      setFeedback({
-        ok: true,
-        text: `已为 ${params.symbol} 预填减仓止损单（参考触发价 ${fallbackSl.toFixed(symMeta.precision)}），核对后可提交。`,
+      setProtectModalTarget({
+        venueId: params.venueId,
+        symbol: params.symbol,
+        positionSide: params.side,
+        quantity: params.quantity,
+        leverage: params.leverage,
+        entryPrice: params.entryPrice,
+        markPrice: params.markPrice > 0 ? params.markPrice : params.entryPrice,
+        accountEquityUsd: liveAccountSnapshot?.totalEquityUsd,
+        suggestedStopLoss: params.suggestedStopLoss,
+        suggestedTakeProfit: params.suggestedTakeProfit,
+        provenanceId: params.provenanceId,
       });
     },
-    [handleSelectSymbolWithDefaultQty, openRightDockTab]
+    [liveAccountSnapshot?.totalEquityUsd]
   );
 
   const handleCancelLiveOpenOrder = useCallback(
@@ -5167,23 +5227,39 @@ export function MarketTerminalView({
                                             TP {fpProv?.plannedTp1 ? fpProv.plannedTp1.toFixed(2) : '—'}
                                           </span>
                                         </div>
-                                        {!fpProtect.hasStopLoss && (
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              handlePrefillProtectStopLoss({
-                                                symbol: fp.symbol,
-                                                side: fpSide,
-                                                quantity: Math.abs(fp.quantity),
-                                                entryPrice: fp.avgEntryPrice,
-                                                suggestedStopLoss: fpProv?.plannedStopLoss,
-                                              })
-                                            }
-                                            className="mt-1 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/45 text-amber-300 hover:bg-amber-500/30 text-[10px] font-sans font-semibold whitespace-nowrap cursor-pointer"
-                                          >
-                                            补挂止损
-                                          </button>
-                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const absQty = Math.abs(fp.quantity);
+                                            const derivedMark =
+                                              tickerPriceMap[fp.symbol] ||
+                                              (fp.marketValue && absQty > 0 ? fp.marketValue / absQty : 0) ||
+                                              (absQty > 0
+                                                ? fp.avgEntryPrice +
+                                                  ((fp.unrealizedPnl ?? 0) / absQty) *
+                                                    (fpSide === 'SHORT' ? -1 : 1)
+                                                : fp.avgEntryPrice);
+                                            handleOpenProtectPositionModal({
+                                              venueId: liveAccountSnapshot.venueId,
+                                              symbol: fp.symbol,
+                                              side: fpSide,
+                                              quantity: absQty,
+                                              leverage: fp.leverage,
+                                              entryPrice: fp.avgEntryPrice,
+                                              markPrice: derivedMark,
+                                              suggestedStopLoss: fpProv?.plannedStopLoss,
+                                              suggestedTakeProfit: fpProv?.plannedTp1,
+                                              provenanceId: fpProv?.id,
+                                            });
+                                          }}
+                                          className={`mt-1 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold whitespace-nowrap cursor-pointer ${
+                                            !fpProtect.hasStopLoss
+                                              ? 'bg-amber-500/20 border border-amber-500/45 text-amber-300 hover:bg-amber-500/30'
+                                              : 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25'
+                                          }`}
+                                        >
+                                          {!fpProtect.hasStopLoss ? '补挂止损' : '挂止盈/调止损'}
+                                        </button>
                                       </td>
                                       <td
                                         className={`py-2.5 px-2.5 text-right font-medium align-top whitespace-nowrap ${
@@ -7627,6 +7703,27 @@ export function MarketTerminalView({
               </div>
             )}
 
+            {freqtradeProtections.alerts.length > 0 && (
+              <div data-testid="freqtrade-protections-panel" className="space-y-1.5">
+                {freqtradeProtections.alerts.map((alert) => (
+                  <div
+                    key={alert.guard}
+                    className={`rounded-lg px-2.5 py-1.5 text-[11px] border ${
+                      alert.level === 'LOCK'
+                        ? 'bg-rose-500/12 border-rose-500/40 text-rose-300'
+                        : 'bg-amber-500/12 border-amber-500/40 text-amber-300'
+                    }`}
+                  >
+                    <div className="font-semibold flex items-center gap-1">
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                      <span>{alert.title}</span>
+                    </div>
+                    <p className="text-[10px] opacity-90 mt-0.5 leading-snug">{alert.detail}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="pt-2 border-t border-[var(--qd-border)] flex items-start gap-2">
               {preTradePreview.approved ? (
                 <ShieldCheck className="h-4 w-4 text-[var(--qd-up)] shrink-0 mt-0.5" />
@@ -8322,6 +8419,21 @@ export function MarketTerminalView({
             title: `已绑定策略监护 · ${record.symbol}`,
             detail: `锁定 ${record.boundTimeframe} · ${SHORT_STRATEGY_LABELS[record.strategyMode]}，系统将持续独立监测是否失效。`,
           });
+        }}
+      />
+      <ProtectPositionModal
+        target={protectModalTarget}
+        onClose={() => setProtectModalTarget(null)}
+        onProtected={(res) => {
+          setFeedback({ ok: true, text: res.message });
+          setLiveAlertToast({
+            id: `protect-${res.symbol}-${Date.now()}`,
+            kind: 'PRICE_ALERT',
+            symbol: res.symbol,
+            title: `🛡️ 条件保护单已生效 · ${res.symbol}`,
+            detail: res.message,
+          });
+          onSyncLiveAccount(res.venueId);
         }}
       />
       </div>

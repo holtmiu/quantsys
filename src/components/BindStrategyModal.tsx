@@ -45,6 +45,9 @@ const STRATEGY_OPTIONS: StrategyMode[] = [
   'MA_ICT_CONFLUENCE',
   'SWING_VOL_TREND',
   'INTRADAY_ICT_SNIPER',
+  'ORB_VWAP',
+  'CONNORS_RSI2',
+  'EWMAC_VOL_TARGET',
 ];
 
 const QUICK_REASONS: Record<'LONG' | 'SHORT', string[]> = {

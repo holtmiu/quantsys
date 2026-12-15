@@ -16,6 +16,9 @@ const VALID_STRATEGY_MODES = new Set<StrategyMode>([
   'MA_ICT_CONFLUENCE',
   'SWING_VOL_TREND',
   'INTRADAY_ICT_SNIPER',
+  'ORB_VWAP',
+  'CONNORS_RSI2',
+  'EWMAC_VOL_TARGET',
 ]);
 const VALID_STATUSES = new Set<TradeProvenanceStatus>(['OPEN', 'ACTIVE', 'CLOSED', 'CANCELED']);
 

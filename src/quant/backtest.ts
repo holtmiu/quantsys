@@ -1,4 +1,10 @@
-import { calculateATR, calculateEMA, calculateSMA } from './indicators.ts';
+import {
+  calculateATR,
+  calculateEMA,
+  calculateRSI,
+  calculateRollingStd,
+  calculateSMA,
+} from './indicators.ts';
 import { analyzeIctPriceAction, evaluateCausalIctBarTriggers } from './ict.ts';
 import type {
   BacktestMetrics,
@@ -16,6 +22,9 @@ export const STRATEGY_MODE_LABELS: Record<StrategyMode, string> = {
   MA_ICT_CONFLUENCE: '均线 + ICT 价格行为共振',
   SWING_VOL_TREND: '[长线] 波动率趋势跟踪 (4h/1d · 吊灯止盈)',
   INTRADAY_ICT_SNIPER: '[日内] ICT 流动性狙击 (15m/1h · EMA200顺势锁)',
+  ORB_VWAP: '[经典·美股日内] ORB 开盘区间突破 + VWAP',
+  CONNORS_RSI2: '[经典·均值回归] Larry Connors RSI(2) 极端低吸',
+  EWMAC_VOL_TARGET: '[经典·机构动量] EWMAC 波动率标准化 + 波动率定仓',
   ICT_PRICE_ACTION: '纯 ICT 价格行为策略',
   MA_ONLY: '经典双均线趋势',
 };
@@ -83,6 +92,207 @@ export const INTRADAY_ICT_SNIPER_PRESET: MaStrategyConfig = {
   ictUseLiquiditySweep: true,
   htfTrendFilterEnabled: true,
 };
+
+export const ORB_VWAP_PRESET: MaStrategyConfig = {
+  strategyMode: 'ORB_VWAP',
+  fastPeriod: 9,
+  slowPeriod: 26,
+  maType: 'EMA',
+  positionSizePct: 50,
+  stopLossPct: 2.5,
+  takeProfitPct: 0, // Governed by VWAP / Opening Range breakdown or trailing stop
+  atrFilterEnabled: false,
+  atrPeriod: 14,
+  commissionBps: 4,
+  slippageBps: 2,
+  initialCapital: 100000,
+  allowShort: true,
+  orbMinutes: 30,
+};
+
+export const CONNORS_RSI2_PRESET: MaStrategyConfig = {
+  strategyMode: 'CONNORS_RSI2',
+  fastPeriod: 5,
+  slowPeriod: 200,
+  maType: 'SMA',
+  positionSizePct: 50,
+  stopLossPct: 5.0,
+  takeProfitPct: 0, // Classic Connors exit: Close > SMA(5)
+  atrFilterEnabled: false,
+  atrPeriod: 14,
+  commissionBps: 4,
+  slippageBps: 2,
+  initialCapital: 100000,
+  allowShort: false,
+  rsiOversold: 10,
+};
+
+export const EWMAC_VOL_TARGET_PRESET: MaStrategyConfig = {
+  strategyMode: 'EWMAC_VOL_TARGET',
+  fastPeriod: 16,
+  slowPeriod: 64,
+  maType: 'EMA',
+  positionSizePct: 80,
+  stopLossPct: 6.0,
+  takeProfitPct: 0, // Governed by standardized EWMAC forecast crossing zero
+  atrFilterEnabled: false,
+  atrPeriod: 14,
+  commissionBps: 4,
+  slippageBps: 2,
+  initialCapital: 100000,
+  allowShort: true,
+  targetVolPct: 20,
+};
+
+/**
+ * Helper computing daily intraday VWAP and Opening Range [orLow, orHigh] for ORB_VWAP.
+ * Anchors to US cash open (14:30 UTC, blocking entries for `orbMinutes`), with automatic
+ * UTC 00:00 opening-range fallback when bars do not include US cash open timestamps.
+ */
+export function computeOrbVwapSeries(
+  candles: Candle[],
+  orbMinutes = 30
+): Array<{
+  vwap: number;
+  orHigh: number | null;
+  orLow: number | null;
+  inNoiseWindow: boolean;
+  orReady: boolean;
+  sessionKey: string;
+}> {
+  const safeOrbMins = Math.max(5, Math.min(90, Math.round(orbMinutes)));
+  const US_OPEN_MIN_UTC = 14 * 60 + 30; // 14:30 UTC (09:30 EST)
+  const usOpenEndMin = US_OPEN_MIN_UTC + safeOrbMins;
+
+  // Estimate bar duration in minutes from median timestamp step
+  let barDurationMin = 15;
+  if (candles.length >= 3) {
+    const stepSec = Math.max(60, candles[1].time - candles[0].time);
+    barDurationMin = Math.max(1, Math.round(stepSec / 60));
+  }
+
+  const out: Array<{
+    vwap: number;
+    orHigh: number | null;
+    orLow: number | null;
+    inNoiseWindow: boolean;
+    orReady: boolean;
+    sessionKey: string;
+  }> = [];
+
+  let currentDay = -1;
+  let usSessionAnchored = false;
+  let cumPV = 0;
+  let cumV = 0;
+  let orHigh: number | null = null;
+  let orLow: number | null = null;
+  let orBarsCollected = 0;
+  const fallbackOrBarCount = Math.max(1, Math.ceil(safeOrbMins / Math.max(1, barDurationMin)));
+
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i];
+    const tsSec = c.time > 1e12 ? Math.floor(c.time / 1000) : c.time;
+    const dayIdx = Math.floor(tsSec / 86400);
+    const minOfDay = Math.floor((tsSec % 86400) / 60);
+
+    if (dayIdx !== currentDay) {
+      currentDay = dayIdx;
+      usSessionAnchored = false;
+      cumPV = 0;
+      cumV = 0;
+      orHigh = null;
+      orLow = null;
+      orBarsCollected = 0;
+    }
+
+    const inUsOpenNoise = minOfDay >= US_OPEN_MIN_UTC && minOfDay < usOpenEndMin;
+    if (inUsOpenNoise && !usSessionAnchored) {
+      // Anchor intraday VWAP & ORB cleanly at US cash open 14:30 UTC
+      usSessionAnchored = true;
+      cumPV = 0;
+      cumV = 0;
+      orHigh = c.high;
+      orLow = c.low;
+      orBarsCollected = 1;
+    } else if (inUsOpenNoise && usSessionAnchored) {
+      orHigh = orHigh === null ? c.high : Math.max(orHigh, c.high);
+      orLow = orLow === null ? c.low : Math.min(orLow, c.low);
+      orBarsCollected += 1;
+    } else if (!usSessionAnchored && orBarsCollected < fallbackOrBarCount) {
+      orHigh = orHigh === null ? c.high : Math.max(orHigh, c.high);
+      orLow = orLow === null ? c.low : Math.min(orLow, c.low);
+      orBarsCollected += 1;
+    }
+
+    const typicalPx = (c.high + c.low + c.close) / 3;
+    const vol = c.volume > 0 ? c.volume : 1;
+    cumPV += typicalPx * vol;
+    cumV += vol;
+    const vwap = cumV > 0 ? cumPV / cumV : c.close;
+
+    const inNoiseWindow = usSessionAnchored
+      ? inUsOpenNoise
+      : orBarsCollected <= fallbackOrBarCount && minOfDay < safeOrbMins;
+    const orReady = !inNoiseWindow && orHigh !== null && orLow !== null && orHigh > orLow;
+
+    out.push({
+      vwap,
+      orHigh,
+      orLow,
+      inNoiseWindow,
+      orReady,
+      sessionKey: `${dayIdx}-${usSessionAnchored ? 'US' : 'UTC'}`,
+    });
+  }
+  return out;
+}
+
+/**
+ * Helper computing Rob Carver's volatility-standardized EWMAC forecast in [-20, +20]
+ * and rolling annualized return volatility (%) for inverse-volatility position sizing.
+ */
+export function computeEwmacForecastSeries(
+  candles: Candle[],
+  barsPerYear = 8760
+): Array<{ forecast: number | null; annVolPct: number | null }> {
+  const closes = candles.map((c) => c.close);
+  const ema16 = calculateEMA(closes, 16);
+  const ema64 = calculateEMA(closes, 64);
+  const ema32 = calculateEMA(closes, 32);
+  const ema128 = calculateEMA(closes, 128);
+  const atr14 = calculateATR(candles, 14);
+
+  const returns: number[] = [0];
+  for (let i = 1; i < closes.length; i++) {
+    const prev = closes[i - 1];
+    returns.push(prev > 0 ? (closes[i] - prev) / prev : 0);
+  }
+  const retStd20 = calculateRollingStd(returns, 20);
+
+  return candles.map((c, i) => {
+    const std = retStd20[i];
+    const e16 = ema16[i];
+    const e64 = ema64[i];
+    if (e16 === null || e64 === null || std === null) {
+      return { forecast: null, annVolPct: null };
+    }
+    const atrFloor = atr14[i] && atr14[i]! > 0 ? atr14[i]! * 0.6 : c.close * 0.002;
+    const priceVol = Math.max(std * c.close, atrFloor, 1e-8);
+    const f16 = ((e16 - e64) / priceVol) * 4.1;
+    const e32 = ema32[i];
+    const e128 = ema128[i];
+    const combined =
+      e32 !== null && e128 !== null
+        ? 0.5 * f16 + 0.5 * (((e32 - e128) / priceVol) * 2.79)
+        : f16;
+    const clampedForecast = Math.max(-20, Math.min(20, combined));
+    const annVolPct = Math.max(5, std * Math.sqrt(Math.max(252, barsPerYear)) * 100);
+    return {
+      forecast: Number(clampedForecast.toFixed(2)),
+      annVolPct: Number(annVolPct.toFixed(2)),
+    };
+  });
+}
 
 function computeMa(closes: number[], period: number, type: 'EMA' | 'SMA'): (number | null)[] {
   return type === 'EMA' ? calculateEMA(closes, period) : calculateSMA(closes, period);
@@ -193,13 +403,26 @@ export function runMaTrendBacktest(
 
   const closes = candles.map((c) => c.close);
   const volumes = candles.map((c) => c.volume);
-  const fastMa = computeMa(closes, config.fastPeriod, config.maType);
-  const slowMa = computeMa(closes, config.slowPeriod, config.maType);
+  const fastMa =
+    mode === 'CONNORS_RSI2'
+      ? calculateSMA(closes, 5)
+      : mode === 'EWMAC_VOL_TARGET'
+        ? calculateEMA(closes, 16)
+        : computeMa(closes, config.fastPeriod, config.maType);
+  const slowMa =
+    mode === 'CONNORS_RSI2'
+      ? calculateSMA(closes, candles.length >= 205 ? 200 : Math.max(50, Math.floor(candles.length * 0.45)))
+      : mode === 'EWMAC_VOL_TARGET'
+        ? calculateEMA(closes, 64)
+        : computeMa(closes, config.slowPeriod, config.maType);
   const atrSeries = calculateATR(candles, config.atrPeriod);
   const atrSma20 = computeRollingMeanNullable(atrSeries, 20);
   const avgVol20 = calculateSMA(volumes, 20);
   const htfEmaPeriod = candles.length >= 210 ? 200 : Math.max(50, Math.floor(candles.length * 0.4));
   const htfEma200 = calculateEMA(closes, htfEmaPeriod);
+  const rsi2Series = mode === 'CONNORS_RSI2' ? calculateRSI(closes, 2) : [];
+  const orbSeries = mode === 'ORB_VWAP' ? computeOrbVwapSeries(candles, config.orbMinutes ?? 30) : [];
+  const ewmacSeries = mode === 'EWMAC_VOL_TARGET' ? computeEwmacForecastSeries(candles, barsPerYear) : [];
 
   const feeRate = config.commissionBps / 10000;
   const slipRate = config.slippageBps / 10000;
@@ -430,6 +653,8 @@ export function runMaTrendBacktest(
       tp2Price?: number | null;
       /** Fixed account risk budget per trade (%) for risk-based position sizing (以损定仓) */
       riskBudgetPct?: number;
+      /** Explicit allocation fraction override (e.g. Rob Carver inverse-volatility sizing) */
+      customAllocFraction?: number;
     }
   ) => {
     const bar = candles[idx];
@@ -446,7 +671,10 @@ export function runMaTrendBacktest(
       side === 'LONG' ? rawEntryPrice * (1 + slipRate) : rawEntryPrice * (1 - slipRate);
     const stopPrice = plan?.stopPrice ?? null;
 
-    let allocCash = baseAllocCash;
+    let allocCash =
+      plan?.customAllocFraction && plan.customAllocFraction > 0
+        ? Math.min(cash * 0.95, cash * plan.customAllocFraction)
+        : baseAllocCash;
     if (
       plan?.riskBudgetPct &&
       plan.riskBudgetPct > 0 &&
@@ -643,6 +871,29 @@ export function runMaTrendBacktest(
             if (posBox.current && curPos.tp2Price !== null && bar.low <= curPos.tp2Price) {
               closePosition(i, curPos.tp2Price, 'TAKE_PROFIT', 'TP2空全止盈');
             }
+          }
+        }
+      } else if (mode === 'ORB_VWAP' || mode === 'CONNORS_RSI2' || mode === 'EWMAC_VOL_TARGET') {
+        // Catastrophe stop-loss + optional fixed TP guardrail for classic battle-tested engines
+        if (curPos.side === 'LONG') {
+          const stopPrice =
+            curPos.stopPrice ?? curPos.entryPrice * (1 - Math.max(config.stopLossPct, 1) / 100);
+          const tpPrice =
+            config.takeProfitPct > 0 ? curPos.entryPrice * (1 + config.takeProfitPct / 100) : null;
+          if (config.stopLossPct > 0 && bar.low <= stopPrice) {
+            closePosition(i, stopPrice, 'STOP_LOSS', '硬止损');
+          } else if (tpPrice !== null && bar.high >= tpPrice) {
+            closePosition(i, tpPrice, 'TAKE_PROFIT', '止盈');
+          }
+        } else {
+          const stopPrice =
+            curPos.stopPrice ?? curPos.entryPrice * (1 + Math.max(config.stopLossPct, 1) / 100);
+          const tpPrice =
+            config.takeProfitPct > 0 ? curPos.entryPrice * (1 - config.takeProfitPct / 100) : null;
+          if (config.stopLossPct > 0 && bar.high >= stopPrice) {
+            closePosition(i, stopPrice, 'STOP_LOSS', '空单止损');
+          } else if (tpPrice !== null && bar.low <= tpPrice) {
+            closePosition(i, tpPrice, 'TAKE_PROFIT', '空单止盈');
           }
         }
       } else {
@@ -972,6 +1223,117 @@ export function runMaTrendBacktest(
             }
           }
         }
+      } else if (mode === 'ORB_VWAP') {
+        const orb = orbSeries[i];
+        const prevOrb = i > 0 ? orbSeries[i - 1] : null;
+        const avgV = avgVol20[i] ?? bar.volume;
+        const volConfirm = avgV <= 0 || bar.volume >= avgV * 1.05;
+
+        // Exit if close loses intraday VWAP or breaks back inside opening range boundary
+        if (posBox.current && orb) {
+          if (
+            posBox.current.side === 'LONG' &&
+            (bar.close < orb.vwap || (orb.orLow !== null && bar.close < orb.orLow))
+          ) {
+            closePosition(i, bar.close, 'MA_CROSS', '跌破VWAP平多');
+          } else if (
+            posBox.current.side === 'SHORT' &&
+            (bar.close > orb.vwap || (orb.orHigh !== null && bar.close > orb.orHigh))
+          ) {
+            closePosition(i, bar.close, 'MA_CROSS', '站上VWAP平空');
+          }
+        }
+
+        // Entry strictly forbidden inside opening noise window
+        const exitedThisBar = lastExitBarIndex === i;
+        if (!posBox.current && !exitedThisBar && orb && orb.orReady && !orb.inNoiseWindow) {
+          const freshBreakLong =
+            orb.orHigh !== null &&
+            bar.close > orb.orHigh &&
+            bar.close > orb.vwap &&
+            volConfirm &&
+            (!prevOrb || prevOrb.inNoiseWindow || candles[i - 1].close <= orb.orHigh);
+          const freshBreakShort =
+            config.allowShort &&
+            orb.orLow !== null &&
+            bar.close < orb.orLow &&
+            bar.close < orb.vwap &&
+            volConfirm &&
+            (!prevOrb || prevOrb.inNoiseWindow || candles[i - 1].close >= orb.orLow);
+
+          if (freshBreakLong && orb.orLow !== null) {
+            const floorStop = bar.close * (1 - Math.max(config.stopLossPct, 1) / 100);
+            const stopPrice = Math.max(Math.min(orb.vwap, orb.orLow), floorStop);
+            openPosition(i, 'LONG', bar.close, 'ORB+VWAP 突破多', { stopPrice });
+          } else if (freshBreakShort && orb.orHigh !== null) {
+            const capStop = bar.close * (1 + Math.max(config.stopLossPct, 1) / 100);
+            const stopPrice = Math.min(Math.max(orb.vwap, orb.orHigh), capStop);
+            openPosition(i, 'SHORT', bar.close, 'ORB+VWAP 跌破空', { stopPrice });
+          }
+        }
+      } else if (mode === 'CONNORS_RSI2') {
+        const sma5 = fastMa[i];
+        const sma200 = slowMa[i];
+        const rsi2 = rsi2Series[i];
+        const oversold = Math.max(2, Math.min(30, config.rsiOversold ?? 10));
+        const overbought = 100 - oversold;
+
+        // Classic Larry Connors exit: close reverts above SMA(5)
+        if (posBox.current && sma5 !== null) {
+          if (posBox.current.side === 'LONG' && bar.close > sma5) {
+            closePosition(i, bar.close, 'TAKE_PROFIT', '站上SMA5回归平多');
+          } else if (posBox.current.side === 'SHORT' && bar.close < sma5) {
+            closePosition(i, bar.close, 'TAKE_PROFIT', '跌破SMA5回归平空');
+          }
+        }
+
+        const exitedThisBar = lastExitBarIndex === i;
+        if (!posBox.current && !exitedThisBar && sma200 !== null && rsi2 !== null) {
+          if (bar.close > sma200 && rsi2 < oversold) {
+            const stopPrice = bar.close * (1 - Math.max(config.stopLossPct, 2) / 100);
+            openPosition(i, 'LONG', bar.close, `RSI(2)=${rsi2.toFixed(0)} 极端低吸`, { stopPrice });
+          } else if (config.allowShort && bar.close < sma200 && rsi2 > overbought) {
+            const stopPrice = bar.close * (1 + Math.max(config.stopLossPct, 2) / 100);
+            openPosition(i, 'SHORT', bar.close, `RSI(2)=${rsi2.toFixed(0)} 极端高抛`, { stopPrice });
+          }
+        }
+      } else if (mode === 'EWMAC_VOL_TARGET') {
+        const ew = ewmacSeries[i];
+        const forecast = ew?.forecast ?? null;
+        const annVolPct = ew?.annVolPct ?? null;
+        const targetVol = Math.max(5, Math.min(60, config.targetVolPct ?? 20));
+
+        if (posBox.current && forecast !== null) {
+          if (posBox.current.side === 'LONG' && forecast <= 0) {
+            closePosition(i, bar.close, 'MA_CROSS', 'EWMAC动量归零平多');
+          } else if (posBox.current.side === 'SHORT' && forecast >= 0) {
+            closePosition(i, bar.close, 'MA_CROSS', 'EWMAC动量归零平空');
+          }
+        }
+
+        const exitedThisBar = lastExitBarIndex === i;
+        if (!posBox.current && !exitedThisBar && forecast !== null && annVolPct !== null) {
+          // Inverse-volatility sizing scaled by forecast strength (Carver pysystemtrade)
+          const volScalar = Math.max(0.15, Math.min(1.5, targetVol / Math.max(annVolPct, 5)));
+          const forecastScalar = Math.min(1.5, Math.abs(forecast) / 10);
+          const customAllocFraction = Math.min(
+            Math.max(config.positionSizePct / 100, 0.2),
+            Math.max(0.1, (config.positionSizePct / 100) * volScalar * forecastScalar)
+          );
+          if (forecast >= 5) {
+            const stopPrice = bar.close * (1 - Math.max(config.stopLossPct, 2) / 100);
+            openPosition(i, 'LONG', bar.close, `EWMAC +${forecast.toFixed(1)} 顺势多`, {
+              stopPrice,
+              customAllocFraction,
+            });
+          } else if (config.allowShort && forecast <= -5) {
+            const stopPrice = bar.close * (1 + Math.max(config.stopLossPct, 2) / 100);
+            openPosition(i, 'SHORT', bar.close, `EWMAC ${forecast.toFixed(1)} 顺势空`, {
+              stopPrice,
+              customAllocFraction,
+            });
+          }
+        }
       } else if (mode === 'MA_ONLY') {
         if (goldenCross) {
           if (posBox.current && posBox.current.side === 'SHORT') {
@@ -1203,6 +1565,52 @@ export function detectLatestMaSignal(
   }
 
   const mode: StrategyMode = config.strategyMode ?? 'MA_ONLY';
+  if (mode === 'ORB_VWAP') {
+    const orbSeries = computeOrbVwapSeries(candles, config.orbMinutes ?? 30);
+    const orb = orbSeries[n];
+    const bar = candles[n];
+    if (!orb || orb.inNoiseWindow || !orb.orReady) {
+      return { signal: 'HOLD', fastVal: orb?.vwap ?? cf, slowVal: orb?.orHigh ?? cs };
+    }
+    if (orb.orHigh !== null && bar.close > orb.orHigh && bar.close > orb.vwap) {
+      return { signal: 'BUY', fastVal: orb.vwap, slowVal: orb.orHigh, reason: 'ORB+VWAP 放量向上突破' };
+    }
+    if (config.allowShort && orb.orLow !== null && bar.close < orb.orLow && bar.close < orb.vwap) {
+      return { signal: 'SELL', fastVal: orb.vwap, slowVal: orb.orLow, reason: 'ORB+VWAP 向下跌破' };
+    }
+    return { signal: 'HOLD', fastVal: orb.vwap, slowVal: orb.orHigh ?? cs };
+  }
+
+  if (mode === 'CONNORS_RSI2') {
+    const sma5 = calculateSMA(closes, 5)[n];
+    const sma200 = calculateSMA(closes, candles.length >= 205 ? 200 : Math.max(50, Math.floor(candles.length * 0.45)))[n];
+    const rsi2 = calculateRSI(closes, 2)[n];
+    const oversold = Math.max(2, Math.min(30, config.rsiOversold ?? 10));
+    const bar = candles[n];
+    if (sma200 !== null && rsi2 !== null) {
+      if (bar.close > sma200 && rsi2 < oversold) {
+        return { signal: 'BUY', fastVal: sma5, slowVal: sma200, reason: `RSI(2)=${rsi2.toFixed(1)} 极端超卖均值回归` };
+      }
+      if (sma5 !== null && bar.close > sma5 && rsi2 > 75) {
+        return { signal: 'SELL', fastVal: sma5, slowVal: sma200, reason: '已回归 SMA(5) 上方建议止盈' };
+      }
+    }
+    return { signal: 'HOLD', fastVal: sma5, slowVal: sma200 };
+  }
+
+  if (mode === 'EWMAC_VOL_TARGET') {
+    const ew = computeEwmacForecastSeries(candles)[n];
+    if (ew?.forecast !== null && ew?.forecast !== undefined) {
+      if (ew.forecast >= 5) {
+        return { signal: 'BUY', fastVal: cf, slowVal: cs, reason: `EWMAC 波动率动量预测 +${ew.forecast.toFixed(1)}` };
+      }
+      if (config.allowShort && ew.forecast <= -5) {
+        return { signal: 'SELL', fastVal: cf, slowVal: cs, reason: `EWMAC 波动率动量预测 ${ew.forecast.toFixed(1)}` };
+      }
+    }
+    return { signal: 'HOLD', fastVal: cf, slowVal: cs };
+  }
+
   if (mode === 'MA_ONLY') {
     if (pf <= ps && cf > cs) return { signal: 'BUY', fastVal: cf, slowVal: cs, reason: '均线金叉' };
     if (pf >= ps && cf < cs) return { signal: 'SELL', fastVal: cf, slowVal: cs, reason: '均线死叉' };

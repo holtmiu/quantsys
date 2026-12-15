@@ -130,7 +130,7 @@ function createDeterministicDeps(ambient = createSampleAmbientContext()): QuantT
 }
 
 describe('Module 1: Strategy Benchmark & Mode-Specific Radar Checklist', () => {
-  it('benchmarks all 5 strategy plugins and hits memoization cache on repeat call', () => {
+  it('benchmarks all 8 strategy plugins and hits memoization cache on repeat call', () => {
     clearStrategyBenchmarkCache();
     const candles = generateDeterministicCandles('BTC/USDT', '15m', 600);
     const first = benchmarkAllStrategies({
@@ -139,9 +139,12 @@ describe('Module 1: Strategy Benchmark & Mode-Specific Radar Checklist', () => {
       candles,
       activeStrategyMode: 'INTRADAY_ICT_SNIPER',
     });
-    assert.equal(first.rows.length, 5);
+    assert.equal(first.rows.length, 8);
     assert.equal(first.barsEvaluated, 600);
     assert.ok(first.rows.some((r) => r.strategyMode === 'INTRADAY_ICT_SNIPER' && r.isActive));
+    assert.ok(first.rows.some((r) => r.strategyMode === 'ORB_VWAP'));
+    assert.ok(first.rows.some((r) => r.strategyMode === 'CONNORS_RSI2'));
+    assert.ok(first.rows.some((r) => r.strategyMode === 'EWMAC_VOL_TARGET'));
 
     const second = benchmarkAllStrategies({
       symbol: 'BTC/USDT',
@@ -228,7 +231,7 @@ describe('Module 2: QuantDesk AgentKit Context & 11 Tiered Tools', () => {
     );
     assert.equal(benchRes.ok, true);
     assert.ok(Array.isArray(benchRes.data.strategies));
-    assert.equal((benchRes.data.strategies as unknown[]).length, 5);
+    assert.equal((benchRes.data.strategies as unknown[]).length, 8);
 
     const simRes = await executeQuantTool(
       'simulate_order_plan',

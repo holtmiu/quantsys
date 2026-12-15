@@ -1,4 +1,13 @@
-import type { OrderRecord, OrderRequest, PositionRecord, RiskCheckResult, RiskConfig } from './types.ts';
+import { normalizeBaseAsset } from './provenance.ts';
+import type {
+  FreqtradeProtectionAlert,
+  FreqtradeProtectionResult,
+  OrderRecord,
+  OrderRequest,
+  PositionRecord,
+  RiskCheckResult,
+  RiskConfig,
+} from './types.ts';
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
   maxPositionPct: 30,
@@ -313,5 +322,142 @@ export function validateOrderRisk(params: {
           ? '合约开多事前风控通过，允许路由至交易所执行层'
           : '事前风控校验通过，允许路由至交易所执行层',
     projectedExposurePct,
+  };
+}
+
+/**
+ * High-correlation US Tech / AI / Semiconductor assets where stacking >2 same-direction
+ * leveraged contracts behaves like a single concentrated Nasdaq beta bet.
+ */
+export const US_TECH_SEMIS_SECTOR_BASES = new Set<string>([
+  'NVDA',
+  'AVGO',
+  'MU',
+  'AMD',
+  'TSM',
+  'AAPL',
+  'MSFT',
+  'GOOGL',
+  'GOOGLB',
+  'META',
+  'AMZN',
+  'PLTR',
+  'ORCL',
+  'INTC',
+  'ANT',
+  'QQQ',
+  'SPCX',
+  'SPCXB',
+  'ARM',
+  'MRVL',
+  'SMCI',
+  'QCOM',
+  'ASML',
+  'TSLA',
+]);
+
+/**
+ * Freqtrade-style Account Protections Layer:
+ * 1) StoplossGuard: locks new entries if >=2 losing closes happened in the past 24h.
+ * 2) MaxDrawdown: locks new entries if daily drawdown reaches safety threshold.
+ * 3) CorrelatedSectorExposure: warns/locks when stacking >2 same-direction leveraged US Tech/Semis positions.
+ */
+export function evaluateFreqtradeProtections(params: {
+  positions: Array<{
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    marketType?: 'SPOT' | 'FUTURES';
+    quantity: number;
+  }>;
+  recentClosedPnlRecords?: Array<{
+    realizedPnlUsd?: number | null;
+    closedAtSec?: number | null;
+  }>;
+  dailyPnlPct: number;
+  riskConfig: RiskConfig;
+  prospectiveOrder?: {
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    marketType?: 'SPOT' | 'FUTURES';
+    isOpening: boolean;
+  };
+  nowSec?: number;
+}): FreqtradeProtectionResult {
+  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+  const alerts: FreqtradeProtectionAlert[] = [];
+
+  // 1. StoplossGuard: >= 2 losing closed trades within 24 hours -> 24h cooldown lock
+  const cutoff24h = nowSec - 86400;
+  const recentLosses = (params.recentClosedPnlRecords ?? []).filter(
+    (r) =>
+      typeof r.realizedPnlUsd === 'number' &&
+      Number.isFinite(r.realizedPnlUsd) &&
+      r.realizedPnlUsd < 0 &&
+      typeof r.closedAtSec === 'number' &&
+      r.closedAtSec >= cutoff24h
+  );
+  if (recentLosses.length >= 2) {
+    const totalLossUsd = recentLosses.reduce((s, r) => s + Math.abs(r.realizedPnlUsd ?? 0), 0);
+    alerts.push({
+      guard: 'STOPLOSS_GUARD',
+      level: 'LOCK',
+      title: `StoplossGuard 冷却保护 (近24h连亏 ${recentLosses.length} 笔)`,
+      detail: `过去 24 小时已累计亏损平仓 ${recentLosses.length} 次（共 -$${totalLossUsd.toFixed(2)}），建议停止逆势追单并进入冷却期。`,
+    });
+  }
+
+  // 2. MaxDrawdown Guard
+  const ddLimit =
+    params.riskConfig.maxDailyDrawdownPct > 0
+      ? Math.min(params.riskConfig.maxDailyDrawdownPct, 5.0)
+      : 3.0;
+  if (Number.isFinite(params.dailyPnlPct) && params.dailyPnlPct <= -ddLimit) {
+    alerts.push({
+      guard: 'MAX_DRAWDOWN',
+      level: 'LOCK',
+      title: `MaxDrawdown 回撤熔断 (${params.dailyPnlPct.toFixed(2)}%)`,
+      detail: `当日回撤已触及 -${ddLimit.toFixed(1)}% 保护线，禁止继续加仓扩大风险敞口。`,
+    });
+  }
+
+  // 3. CorrelatedSectorExposure: stacking > 2 same-direction leveraged US Tech/Semis positions
+  const techLongs = new Set<string>();
+  const techShorts = new Set<string>();
+  for (const pos of params.positions) {
+    if (pos.marketType !== 'FUTURES') continue;
+    if (!Number.isFinite(pos.quantity) || Math.abs(pos.quantity) <= 1e-8) continue;
+    const base = normalizeBaseAsset(pos.symbol);
+    if (!US_TECH_SEMIS_SECTOR_BASES.has(base)) continue;
+    if (pos.side === 'SHORT') techShorts.add(base);
+    else techLongs.add(base);
+  }
+  if (
+    params.prospectiveOrder?.isOpening &&
+    params.prospectiveOrder.marketType === 'FUTURES'
+  ) {
+    const base = normalizeBaseAsset(params.prospectiveOrder.symbol);
+    if (US_TECH_SEMIS_SECTOR_BASES.has(base)) {
+      if (params.prospectiveOrder.side === 'SHORT') techShorts.add(base);
+      else techLongs.add(base);
+    }
+  }
+
+  const maxStackedSet = techLongs.size >= techShorts.size ? techLongs : techShorts;
+  const stackedDir = techLongs.size >= techShorts.size ? '做多' : '做空';
+  if (maxStackedSet.size > 2) {
+    const names = Array.from(maxStackedSet).join(' / ');
+    alerts.push({
+      guard: 'CORRELATED_SECTOR',
+      level: maxStackedSet.size >= 4 ? 'LOCK' : 'WARN',
+      title: `同板块高相关杠杆堆叠 (${maxStackedSet.size} 个美股科技/半导体${stackedDir})`,
+      detail: `当前/拟持仓同时${stackedDir} ${names} 等 ${maxStackedSet.size} 个高相关标的，大盘单日回撤将产生同向叠加亏损，建议严控同时持仓 ≤ 2 个。`,
+    });
+  }
+
+  return {
+    locked: alerts.some((a) => a.level === 'LOCK'),
+    alerts,
+    recentStopLossCount24h: recentLosses.length,
+    sameDirectionTechCount: maxStackedSet.size,
   };
 }

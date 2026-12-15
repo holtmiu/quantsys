@@ -1604,7 +1604,7 @@ test('fetchLiveAccountSnapshot syncs Binance PAPI and Spot openOrders and sets o
   assert.equal(spotOrd?.symbol, 'GOOGLB/USDT');
   const futOrd = snap.openOrders?.find((o) => o.exchangeOrderId === '88220011');
   assert.equal(futOrd?.marketType, 'FUTURES');
-  assert.equal(futOrd?.symbol, 'SOL/USDT');
+  assert.equal(futOrd?.symbol, 'SOL/USDT:PERP');
   assert.equal(futOrd?.quantity, 15.32);
   assert.equal(futOrd?.price, 59.33);
 });

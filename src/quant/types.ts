@@ -72,7 +72,10 @@ export type StrategyMode =
   | 'ICT_PRICE_ACTION'
   | 'MA_ICT_CONFLUENCE'
   | 'SWING_VOL_TREND'
-  | 'INTRADAY_ICT_SNIPER';
+  | 'INTRADAY_ICT_SNIPER'
+  | 'ORB_VWAP'
+  | 'CONNORS_RSI2'
+  | 'EWMAC_VOL_TARGET';
 
 export interface MaStrategyConfig {
   strategyMode?: StrategyMode;
@@ -96,6 +99,12 @@ export interface MaStrategyConfig {
   ictUseLiquiditySweep?: boolean;
   /** Higher-timeframe EMA200 regime lock (blocks counter-trend left-side catches in INTRADAY_ICT_SNIPER) */
   htfTrendFilterEnabled?: boolean;
+  /** ORB Opening Range window in minutes (default 30 min: 14:30-15:00 UTC US open) */
+  orbMinutes?: number;
+  /** Connors RSI(2) extreme oversold entry threshold (default 10) */
+  rsiOversold?: number;
+  /** Rob Carver EWMAC annualized volatility target % for inverse-vol position sizing (default 20%) */
+  targetVolPct?: number;
 }
 
 export type IctDirection = 'BULLISH' | 'BEARISH';
@@ -494,11 +503,31 @@ export interface VenueOpenOrderItem {
   side: OrderSide;
   futuresAction?: FuturesOrderAction;
   type: OrderType;
+  /** Exchange conditional order sub-type (e.g. STOP_MARKET, TAKE_PROFIT_MARKET) */
+  orderSubType?: string;
+  /** Trigger price for conditional SL/TP orders */
+  stopPrice?: number;
+  /** True when synced from Binance PAPI conditional book or STOP_MARKET/TAKE_PROFIT_MARKET */
+  isConditional?: boolean;
   price: number;
   quantity: number;
   notionalUsdt: number;
   reduceOnly?: boolean;
   timestamp: number;
+}
+
+export interface FreqtradeProtectionAlert {
+  guard: 'STOPLOSS_GUARD' | 'MAX_DRAWDOWN' | 'CORRELATED_SECTOR';
+  level: 'LOCK' | 'WARN';
+  title: string;
+  detail: string;
+}
+
+export interface FreqtradeProtectionResult {
+  locked: boolean;
+  alerts: FreqtradeProtectionAlert[];
+  recentStopLossCount24h: number;
+  sameDirectionTechCount: number;
 }
 
 export interface LiveAccountSnapshot {

@@ -3858,6 +3858,36 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
             ? `快线在慢线下方${freshDeathCross ? '（刚死叉）' : '，空头压制'}`
             : '均线缠绕，等待金叉/死叉方向确认',
       });
+    } else if (activeMode === 'ORB_VWAP') {
+      const orbAligned = (isLong && maBullish) || (isShort && maBearish);
+      items.push({
+        status: orbAligned ? 'PASS' : 'WAIT',
+        label: `ORB(${strategyConfig.orbMinutes ?? 30}m) + VWAP 日内突破`,
+        detail: isLong
+          ? '等待开盘静默窗口结束后站稳 VWAP 并放量突破开盘区间高点'
+          : '等待开盘静默窗口结束后跌破 VWAP 与开盘区间低点',
+      });
+    } else if (activeMode === 'CONNORS_RSI2') {
+      const trendOk = ema200Now === null ? maBullish : currentPrice > ema200Now;
+      items.push({
+        status: trendOk ? 'PASS' : 'WARN',
+        label: `Connors RSI(2)<${strategyConfig.rsiOversold ?? 10} · SMA200 顺势`,
+        detail:
+          ema200Now !== null
+            ? currentPrice > ema200Now
+              ? `价格位于长期均线 (${ema200Now.toFixed(precision)}) 之上，仅在 RSI(2) 极端超卖时低吸，反弹站上 SMA(5) 止盈`
+              : `价格跌破长期均线 (${ema200Now.toFixed(precision)})，禁止左侧抄底`
+            : '等待 RSI(2) 极端超卖回调触发均值回归买点',
+      });
+    } else if (activeMode === 'EWMAC_VOL_TARGET') {
+      const momAligned = (isLong && maBullish) || (isShort && maBearish);
+      items.push({
+        status: momAligned ? 'PASS' : 'WAIT',
+        label: `EWMAC 波动率动量 (目标波动 ${strategyConfig.targetVolPct ?? 20}%)`,
+        detail: maBullish
+          ? '多周期波动率标准化动量偏多，仓位严格按实现波动率反比缩放'
+          : '动量预测转弱或偏空，控制仓位或等待正向动量恢复',
+      });
     } else if (activeMode === 'SWING_VOL_TREND') {
       const breakoutOk = (isLong && (keltnerBullBreak || (maBullish && aboveSlowMa))) || (isShort && (keltnerBearBreak || (maBearish && belowSlowMa)));
       items.push({
@@ -4172,6 +4202,27 @@ export function buildStrategyChecklistSnapshot(
       status: ict.activeBullishObs.length + ict.activeBullishFvgs.length > 0 ? 'PASS' : 'WAIT',
       label: '未消耗 OB / FVG 区域',
       detail: `多头区 ${ict.activeBullishObs.length} OB / ${ict.activeBullishFvgs.length} FVG，空头区 ${ict.activeBearishObs.length} OB / ${ict.activeBearishFvgs.length} FVG`,
+    });
+  } else if (strategyMode === 'ORB_VWAP') {
+    checklist.push({
+      status: 'WAIT',
+      label: `ORB(${input.strategyConfig.orbMinutes ?? 30}m) + 日内 VWAP`,
+      detail: '开盘观察期内禁止入场，仅在收盘突破开盘区间且站稳 VWAP 时顺势触发',
+    });
+  } else if (strategyMode === 'CONNORS_RSI2') {
+    checklist.push({
+      status: e200 !== null ? (currentPrice > e200 ? 'PASS' : 'WARN') : 'WAIT',
+      label: 'SMA(200) 牛熊过滤 + RSI(2) 极值',
+      detail:
+        e200 !== null
+          ? `现价 ${currentPrice.toFixed(precision)} vs 长期均线 ${e200.toFixed(precision)} · 等待 RSI(2)<${input.strategyConfig.rsiOversold ?? 10}`
+          : '等待足够 K 线并监控 RSI(2) 极端超卖',
+    });
+  } else if (strategyMode === 'EWMAC_VOL_TARGET') {
+    checklist.push({
+      status: f !== null && s !== null && Math.abs(f - s) / Math.max(s, 1e-8) > 0.002 ? 'PASS' : 'WAIT',
+      label: `EWMAC(16/64 + 32/128) · 目标波动率 ${input.strategyConfig.targetVolPct ?? 20}%`,
+      detail: '等待波动率标准化动量预测达到 ±5 以上触发顺势建仓',
     });
   } else if (strategyMode === 'MA_ONLY') {
     checklist.push({

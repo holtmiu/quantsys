@@ -42,6 +42,9 @@ export interface ActiveBlotterOrderRow {
   futuresAction?: string;
   reduceOnly?: boolean;
   type: string;
+  orderSubType?: string;
+  stopPrice?: number;
+  isConditional?: boolean;
   price: number;
   quantity: number;
   notionalUsd: number;
@@ -142,9 +145,12 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
           futuresAction: ord.futuresAction,
           reduceOnly: ord.reduceOnly,
           type: ord.type,
-          price: ord.price,
+          orderSubType: ord.orderSubType,
+          stopPrice: ord.stopPrice,
+          isConditional: ord.isConditional,
+          price: ord.stopPrice && ord.stopPrice > 0 ? ord.stopPrice : ord.price,
           quantity: ord.quantity,
-          notionalUsd: ord.notionalUsdt ?? Number((ord.price * ord.quantity).toFixed(2)),
+          notionalUsd: ord.notionalUsdt ?? Number(((ord.stopPrice || ord.price) * ord.quantity).toFixed(2)),
           createdAt: ord.timestamp,
           provenance: matched,
           canCancelLive: true,
@@ -452,6 +458,17 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
                                 : '卖出'}
                           </span>
                           <span className="text-[var(--qd-text-muted)]">· {row.type}</span>
+                          {row.isConditional && row.orderSubType && (
+                            <span
+                              className={`px-1.5 py-0.2 rounded font-medium ${
+                                row.orderSubType.includes('STOP')
+                                  ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
+                                  : 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                              }`}
+                            >
+                              {row.orderSubType.includes('STOP') ? '止损条件单' : '止盈条件单'} ({row.orderSubType})
+                            </span>
+                          )}
                           <span className="font-mono tabular-nums text-[var(--qd-text-muted)]">
                             · {fmtTime(row.createdAt)}
                           </span>
@@ -472,13 +489,16 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
                             </p>
                           </div>
                         ) : (
-                          <span className="text-[11px] text-[var(--qd-text-muted)]">未绑定策略</span>
+                          <span className="text-[11px] text-[var(--qd-text-muted)]">
+                            {row.isConditional ? '交易所保护单' : '未绑定策略'}
+                          </span>
                         )}
                       </td>
 
                       <td className="py-2.5 px-3 align-top font-mono tabular-nums">
                         <div className="text-xs font-semibold text-[var(--qd-text)]">
-                          {fmtPrice(row.price)}
+                          {row.isConditional ? '触发 ' : ''}
+                          {fmtPrice(row.stopPrice && row.stopPrice > 0 ? row.stopPrice : row.price)}
                           <span className="ml-1.5 text-[10px] font-normal text-[var(--qd-text-muted)]">
                             × {row.quantity}
                           </span>

@@ -50,8 +50,11 @@ describe('QuantStrategyPlugin registry & dynamic paramSchema', () => {
     assert.equal(sanitized.stopLossPct, 12);
     assert.equal(sanitized.positionSizePct, 95);
     assert.ok(sanitized.slowPeriod > sanitized.fastPeriod);
-    assert.equal(STRATEGY_PLUGIN_ORDER.length, 5);
+    assert.equal(STRATEGY_PLUGIN_ORDER.length, 8);
     assert.equal(getStrategyPlugin('INTRADAY_ICT_SNIPER').category, 'SHORT_TERM');
+    assert.equal(getStrategyPlugin('ORB_VWAP').category, 'SHORT_TERM');
+    assert.equal(getStrategyPlugin('CONNORS_RSI2').category, 'HYBRID');
+    assert.equal(getStrategyPlugin('EWMAC_VOL_TARGET').category, 'LONG_TERM');
   });
 });
 

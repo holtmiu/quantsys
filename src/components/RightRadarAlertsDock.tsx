@@ -194,12 +194,14 @@ export function RightRadarAlertsDock({
   const [quickNotice, setQuickNotice] = useState<string | null>(null);
   const [focusedFeedIdx, setFocusedFeedIdx] = useState<number>(0);
   const [entryTierChoice, setEntryTierChoice] = useState<'CONSERVATIVE' | 'AGGRESSIVE'>('CONSERVATIVE');
+  const [unlockedNegativeSignalId, setUnlockedNegativeSignalId] = useState<string | null>(null);
 
   const watchlistPopoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setDetailsExpanded(false);
     setEntryTierChoice('CONSERVATIVE');
+    setUnlockedNegativeSignalId(null);
   }, [activeSymbol, scanTimeframe]);
 
   useEffect(() => {
@@ -1208,99 +1210,138 @@ export function RightRadarAlertsDock({
                   )}
                 </div>
 
-                {/* Clear Action Hierarchy: 1 Primary Solid Apple Blue CTA + 2 Tonal Icon Buttons */}
-                <div className="flex items-center gap-2 pt-1">
-                  <motion.button
-                    type="button"
-                    data-solid-cta="true"
-                    whileTap={{ scale: 0.97 }}
-                    transition={SPRING_TACTILE}
-                    data-testid="dock-prefill-order-btn"
-                    onClick={() => {
-                      const prefill = buildPrefillFromSignal(activeSymbolSignal);
-                      if (prefill) onApplyPrefill(prefill);
-                    }}
-                    className="flex-1 h-9 px-3 rounded-xl bg-[var(--qd-accent)] hover:opacity-95 text-white text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition-opacity whitespace-nowrap cursor-pointer shadow-xs"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    <span>
-                      {activeSymbolSignal.kind === 'REDUCE_RISK' ||
-                      activeSymbolSignal.kind === 'PROFIT_PROTECT'
-                        ? activeSymbolSignal.actionLabel
-                        : activeSymbolPlan.entryMode === 'MOMENTUM_BREAKOUT'
-                          ? '🚀 放量突破市价跟进'
-                          : usingAggressiveTier
-                            ? '预填 EMA9 浅接限价单'
-                            : activeSymbolPlan.entryMode === 'DIRECT'
-                              ? '预填市价单'
-                              : '预填限价单'}
-                    </span>
-                  </motion.button>
+                {/* Clear Action Hierarchy: Negative-Expectancy Hard Veto OR 1 Primary Solid Apple Blue CTA */}
+                {(() => {
+                  const isRiskExitSignal =
+                    activeSymbolSignal.kind === 'REDUCE_RISK' ||
+                    activeSymbolSignal.kind === 'PROFIT_PROTECT';
+                  const isNegativeVetoed =
+                    Boolean(activeSymbolSignal.negativeExpectancy) &&
+                    !isRiskExitSignal &&
+                    unlockedNegativeSignalId !== activeSymbolSignal.id;
 
-                  <motion.button
-                    type="button"
-                    whileTap={{ scale: 0.96 }}
-                    transition={SPRING_TACTILE}
-                    data-testid="dock-toggle-project-btn"
-                    onClick={() =>
-                      onProjectPlan(isCurrentPlanProjected ? null : activeSymbolPlan)
-                    }
-                    title={isCurrentPlanProjected ? '隐藏图表投影' : '投影关键位到图表'}
-                    className={cn(
-                      'h-9 px-2.5 rounded-xl text-[12px] font-medium inline-flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer',
-                      isCurrentPlanProjected
-                        ? 'bg-[var(--qd-up-soft)] text-[var(--qd-up)]'
-                        : 'bg-[var(--qd-surface-elevated)] hover:bg-[var(--qd-surface-hover)] text-[var(--qd-text-secondary)]'
-                    )}
-                  >
-                    {isCurrentPlanProjected ? (
-                      <EyeOff className="h-3.5 w-3.5" />
-                    ) : (
-                      <Eye className="h-3.5 w-3.5" />
-                    )}
-                    <span>{isCurrentPlanProjected ? '已投影' : '投影'}</span>
-                  </motion.button>
+                  return (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center gap-2">
+                        {isNegativeVetoed ? (
+                          <button
+                            type="button"
+                            disabled
+                            data-testid="dock-prefill-negative-veto"
+                            className="flex-1 h-9 px-3 rounded-xl bg-rose-500/12 border border-rose-500/35 text-rose-400 text-[12px] font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-not-allowed"
+                            title="当前策略在该标的/周期上历史回测 PF < 1.0（负期望），已禁止一键跟单"
+                          >
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            <span>⛔ 负期望策略·禁止一键跟单</span>
+                          </button>
+                        ) : (
+                          <motion.button
+                            type="button"
+                            data-solid-cta="true"
+                            whileTap={{ scale: 0.97 }}
+                            transition={SPRING_TACTILE}
+                            data-testid="dock-prefill-order-btn"
+                            onClick={() => {
+                              const prefill = buildPrefillFromSignal(activeSymbolSignal);
+                              if (prefill) onApplyPrefill(prefill);
+                            }}
+                            className="flex-1 h-9 px-3 rounded-xl bg-[var(--qd-accent)] hover:opacity-95 text-white text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5 transition-opacity whitespace-nowrap cursor-pointer shadow-xs"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            <span>
+                              {isRiskExitSignal
+                                ? activeSymbolSignal.actionLabel
+                                : activeSymbolPlan.entryMode === 'MOMENTUM_BREAKOUT'
+                                  ? '🚀 放量突破市价跟进'
+                                  : usingAggressiveTier
+                                    ? '预填 EMA9 浅接限价单'
+                                    : activeSymbolPlan.entryMode === 'DIRECT'
+                                      ? '预填市价单'
+                                      : '预填限价单'}
+                            </span>
+                          </motion.button>
+                        )}
 
-                  <motion.button
-                    type="button"
-                    whileTap={{ scale: 0.96 }}
-                    transition={SPRING_TACTILE}
-                    data-testid="dock-plan-alerts-btn"
-                    onClick={() => {
-                      const added = onCreatePlanAlerts(activeSymbolPlan);
-                      setQuickNotice(
-                        added > 0
-                          ? `已为关键位创建 ${added} 条触价提醒`
-                          : '该方案关键位提醒均已存在'
-                      );
-                    }}
-                    title="为入场/止损/目标位一键设触价提醒"
-                    className="h-9 w-9 rounded-xl bg-[var(--qd-surface-elevated)] hover:bg-[var(--qd-surface-hover)] text-[var(--qd-text-secondary)] hover:text-[var(--qd-warn)] inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
-                  >
-                    <Bell className="h-3.5 w-3.5" />
-                  </motion.button>
+                        <motion.button
+                          type="button"
+                          whileTap={{ scale: 0.96 }}
+                          transition={SPRING_TACTILE}
+                          data-testid="dock-toggle-project-btn"
+                          onClick={() =>
+                            onProjectPlan(isCurrentPlanProjected ? null : activeSymbolPlan)
+                          }
+                          title={isCurrentPlanProjected ? '隐藏图表投影' : '投影关键位到图表'}
+                          className={cn(
+                            'h-9 px-2.5 rounded-xl text-[12px] font-medium inline-flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer',
+                            isCurrentPlanProjected
+                              ? 'bg-[var(--qd-up-soft)] text-[var(--qd-up)]'
+                              : 'bg-[var(--qd-surface-elevated)] hover:bg-[var(--qd-surface-hover)] text-[var(--qd-text-secondary)]'
+                          )}
+                        >
+                          {isCurrentPlanProjected ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                          <span>{isCurrentPlanProjected ? '已投影' : '投影'}</span>
+                        </motion.button>
 
-                  <motion.button
-                    type="button"
-                    whileTap={{ scale: 0.96 }}
-                    transition={SPRING_TACTILE}
-                    data-testid="dock-ask-ai-btn"
-                    onClick={() =>
-                      onAskAiAboutSignal(
-                        activeSymbolSignal.symbol,
-                        activeSymbolSignal.kind === 'REDUCE_RISK' ||
-                          activeSymbolSignal.kind === 'PROFIT_PROTECT'
-                          ? `请结合我当前 ${activeSymbolSignal.symbol} 持仓（数量 ${activeSymbolSignal.holdingContext?.quantity ?? '—'}、均价 ${activeSymbolSignal.holdingContext?.avgCostPrice ?? '—'}、仓位占比 ${activeSymbolSignal.holdingContext?.positionWeightPct ?? '—'}%）与历史加减仓记录，评估现在是否真的需要减仓、推荐减仓多少最合理、剩余仓位应在哪里止损？`
-                          : `请基于当前 ${activeSymbolSignal.symbol} ${activeSymbolSignal.timeframe} 策略信号，帮我核验入场/止损/TP1/TP2 与以损定仓风控，并解释核心风险。`
-                      )
-                    }
-                    title="打开全局 AI Agent 深度拆解该交易计划"
-                    className="h-9 px-2.5 rounded-xl bg-[var(--qd-surface-elevated)] hover:bg-[var(--qd-surface-hover)] text-[var(--qd-accent-text)] text-[12px] font-medium inline-flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer shrink-0"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    <span>问 AI</span>
-                  </motion.button>
-                </div>
+                        <motion.button
+                          type="button"
+                          whileTap={{ scale: 0.96 }}
+                          transition={SPRING_TACTILE}
+                          data-testid="dock-plan-alerts-btn"
+                          onClick={() => {
+                            const added = onCreatePlanAlerts(activeSymbolPlan);
+                            setQuickNotice(
+                              added > 0
+                                ? `已为关键位创建 ${added} 条触价提醒`
+                                : '该方案关键位提醒均已存在'
+                            );
+                          }}
+                          title="为入场/止损/目标位一键设触价提醒"
+                          className="h-9 w-9 rounded-xl bg-[var(--qd-surface-elevated)] hover:bg-[var(--qd-surface-hover)] text-[var(--qd-text-secondary)] hover:text-[var(--qd-warn)] inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                        >
+                          <Bell className="h-3.5 w-3.5" />
+                        </motion.button>
+
+                        <motion.button
+                          type="button"
+                          whileTap={{ scale: 0.96 }}
+                          transition={SPRING_TACTILE}
+                          data-testid="dock-ask-ai-btn"
+                          onClick={() =>
+                            onAskAiAboutSignal(
+                              activeSymbolSignal.symbol,
+                              isRiskExitSignal
+                                ? `请结合我当前 ${activeSymbolSignal.symbol} 持仓（数量 ${activeSymbolSignal.holdingContext?.quantity ?? '—'}、均价 ${activeSymbolSignal.holdingContext?.avgCostPrice ?? '—'}、仓位占比 ${activeSymbolSignal.holdingContext?.positionWeightPct ?? '—'}%）与历史加减仓记录，评估现在是否真的需要减仓、推荐减仓多少最合理、剩余仓位应在哪里止损？`
+                                : `请基于当前 ${activeSymbolSignal.symbol} ${activeSymbolSignal.timeframe} 策略信号，帮我核验入场/止损/TP1/TP2 与以损定仓风控，并解释核心风险。`
+                            )
+                          }
+                          title="打开全局 AI Agent 深度拆解该交易计划"
+                          className="h-9 px-2.5 rounded-xl bg-[var(--qd-surface-elevated)] hover:bg-[var(--qd-surface-hover)] text-[var(--qd-accent-text)] text-[12px] font-medium inline-flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer shrink-0"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>问 AI</span>
+                        </motion.button>
+                      </div>
+
+                      {isNegativeVetoed && (
+                        <div className="flex items-center justify-between text-[10.5px] text-[var(--qd-text-muted)] px-0.5">
+                          <span>回测 PF &lt; 1.0，建议切换 ORB / RSI(2) / EWMAC 重测</span>
+                          <button
+                            type="button"
+                            data-testid="dock-prefill-negative-unlock"
+                            onClick={() => setUnlockedNegativeSignalId(activeSymbolSignal.id)}
+                            className="text-amber-400 hover:underline shrink-0 ml-2 cursor-pointer"
+                          >
+                            仍要手动预填
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </>
             ) : (
               <div className="py-2 space-y-2.5 text-[12.5px] text-[var(--qd-text-secondary)]">

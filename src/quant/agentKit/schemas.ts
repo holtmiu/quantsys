@@ -3,6 +3,9 @@ import type { AgentToolTier } from './types.ts';
 
 export const TimeframeSchema = z.enum(['1m', '5m', '15m', '1h', '4h', '1d', '1w']);
 export const StrategyModeSchema = z.enum([
+  'ORB_VWAP',
+  'CONNORS_RSI2',
+  'EWMAC_VOL_TARGET',
   'INTRADAY_ICT_SNIPER',
   'SWING_VOL_TREND',
   'MA_ICT_CONFLUENCE',

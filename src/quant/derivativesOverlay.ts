@@ -4,6 +4,7 @@ import type {
   CrowdingRegime,
   DerivativesSentimentSnapshot,
   MarketSessionRegime,
+  OverlayFeatureTag,
   OverlayModulationVerdict,
   Timeframe,
 } from './types.ts';
@@ -195,6 +196,8 @@ export interface OverlayEvaluationInput {
   recent4hReturnPct?: number | null;
   /** Whether the target symbol is a 24/7 crypto instrument (defaults to true) */
   isCrypto?: boolean;
+  /** When true, acts strictly as an unbiased sensor (populates featureTags without setting hard directional vetoes) */
+  sensorOnly?: boolean;
 }
 
 function deriveRecent4hReturnPct(
@@ -247,11 +250,13 @@ export function evaluateDerivativesAndNewsOverlay(
     nowSec = null,
     recent4hReturnPct: explicit4hReturn = null,
     isCrypto = derivatives ? derivatives.supported : true,
+    sensorOnly = false,
   } = input;
 
   const isIntraday =
     timeframe === '1m' || timeframe === '5m' || timeframe === '15m' || timeframe === '1h';
   const signals: string[] = [];
+  const featureTags: OverlayFeatureTag[] = [];
 
   let vetoShort = false;
   let vetoChaseLong = false;
@@ -495,15 +500,95 @@ export function evaluateDerivativesAndNewsOverlay(
       ? signals[0]
       : '未触发宏观静默或极端拥挤阈值，技术引擎按默认权重运行。';
 
+  // Build objective featureTags for AI Agent & Quant Telemetry reasoning
+  if (macroBlackoutActive) {
+    featureTags.push({
+      code: 'MACRO_EVENT_WINDOW',
+      polarity: 'RISK_NOTE',
+      label: `宏观事件窗口${macroEventLabel ? ` (${macroEventLabel})` : ''}`,
+      detail: signals[0] ?? '重大宏观数据临近，双向点差与插针波动加剧',
+    });
+  }
+  if (sessionCtx.fridayDumpDetected) {
+    featureTags.push({
+      code: 'WEEKEND_VACUUM_REBOUND_RISK',
+      polarity: 'BULLISH_CONTEXT',
+      label: '周末低流动性修复倾向',
+      detail: `周五美盘急跌 ${sessionCtx.fridayDropPct?.toFixed(1)}% 后进入 ETF 休市期，需留意缩量慢逼空反抽`,
+    });
+  }
+  if (sessionCtx.cmeGapNote && sessionCtx.cmeGapPct !== null && Math.abs(sessionCtx.cmeGapPct) >= 1.5) {
+    featureTags.push({
+      code: 'CME_WEEKEND_GAP',
+      polarity: 'RISK_NOTE',
+      label: `CME 缺口偏离 ${sessionCtx.cmeGapPct >= 0 ? '+' : ''}${sessionCtx.cmeGapPct.toFixed(2)}%`,
+      detail: sessionCtx.cmeGapNote,
+    });
+  }
+  if (pricedInStatus === 'PRICED_IN_LOCK' && pricedInNote) {
+    featureTags.push({
+      code: 'EVENT_PRICED_IN_STRETCH',
+      polarity: eventDeviationAtr !== null && eventDeviationAtr > 0 ? 'BEARISH_CONTEXT' : 'BULLISH_CONTEXT',
+      label: `事件价偏离 ${eventDeviationAtr !== null ? `${eventDeviationAtr >= 0 ? '+' : ''}${eventDeviationAtr.toFixed(1)}×ATR` : '≥2×ATR'}`,
+      detail: pricedInNote,
+    });
+  } else if (pricedInStatus === 'NEWS_FADE_RECLAIM' && pricedInNote) {
+    featureTags.push({
+      code: 'BEARISH_NEWS_RECLAIMED',
+      polarity: 'BULLISH_CONTEXT',
+      label: '利空砸盘已收复事件价',
+      detail: pricedInNote,
+    });
+  }
+  if (isCrowdedShorts) {
+    featureTags.push({
+      code: 'CROWDED_SHORTS_FUNDING',
+      polarity: 'BULLISH_CONTEXT',
+      label: `空头拥挤 (${funding !== null ? formatFundingRatePct(funding) : '负费率'})`,
+      detail: '资金费率为负或散户空头拥挤，存在空头回补逼空弹性，但若伴随重大利空催化剂仍可顺势破位',
+    });
+  } else if (isShortCoveringGrind) {
+    featureTags.push({
+      code: 'SHORT_COVERING_GRIND',
+      polarity: 'BULLISH_CONTEXT',
+      label: '空头回补推升特征',
+      detail: `近 4h 涨幅 +${recent4hReturnPct?.toFixed(1)}% 且资金费率未过热 (${formatFundingRatePct(funding)})`,
+    });
+  } else if (isCrowdedLongs) {
+    featureTags.push({
+      code: 'CROWDED_LONGS_FUNDING',
+      polarity: 'BEARISH_CONTEXT',
+      label: `多头杠杆偏拥挤 (${funding !== null ? formatFundingRatePct(funding) : '高费率'})`,
+      detail: '正费率与未平仓合约偏热，追高存在多头踩踏清算风险',
+    });
+  }
+  if (orderbookImbalanceRatio !== null && Number.isFinite(orderbookImbalanceRatio)) {
+    if (orderbookImbalanceRatio >= 1.35) {
+      featureTags.push({
+        code: 'THIN_ASK_BOOK',
+        polarity: 'BULLISH_CONTEXT',
+        label: `盘口买厚卖薄 (${orderbookImbalanceRatio.toFixed(2)}x)`,
+        detail: orderbookTag ?? '±1% 买盘托单显著厚于上方卖单',
+      });
+    } else if (orderbookImbalanceRatio <= 0.72) {
+      featureTags.push({
+        code: 'THIN_BID_BOOK',
+        polarity: 'BEARISH_CONTEXT',
+        label: `盘口买薄卖厚 (${orderbookImbalanceRatio.toFixed(2)}x)`,
+        detail: orderbookTag ?? '±1% 下方买盘支撑较薄，上方挂压较重',
+      });
+    }
+  }
+
   return {
     regime,
     label,
     summary,
-    vetoShort,
-    vetoChaseLong,
-    pauseShortTermLimits,
-    longScoreDelta,
-    shortScoreDelta,
+    vetoShort: sensorOnly ? false : vetoShort,
+    vetoChaseLong: sensorOnly ? false : vetoChaseLong,
+    pauseShortTermLimits: sensorOnly ? false : pauseShortTermLimits,
+    longScoreDelta: sensorOnly ? 0 : longScoreDelta,
+    shortScoreDelta: sensorOnly ? 0 : shortScoreDelta,
     sizeMultiplier: Number(sizeMultiplier.toFixed(2)),
     pricedInStatus,
     pricedInNote,
@@ -520,6 +605,7 @@ export function evaluateDerivativesAndNewsOverlay(
     orderbookImbalanceRatio,
     bidDepth1PctUsd,
     askDepth1PctUsd,
+    featureTags,
   };
 }
 

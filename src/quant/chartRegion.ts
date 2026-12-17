@@ -424,31 +424,41 @@ export function evaluateStrategyStudyAlert(params: {
     Math.min(95, Math.round(unifiedSignal ? unifiedSignal.score : 48))
   );
 
+  const isWatchOrNeutral =
+    direction === 'WAIT' ||
+    unifiedSignal?.kind === 'ANOMALY_MOVE' ||
+    unifiedSignal?.actionability === 'WATCH_ONLY' ||
+    unifiedSignal?.actionability === 'NO_TRADE';
+
   const fallbackRiskDist = Math.max(price * (stopLossPct / 100), atrNow ? atrNow * 1.4 : price * 0.015);
-  const fallbackRewardDist = Math.max(price * (takeProfitPct / 100), fallbackRiskDist * 2.1);
+  const fallbackRewardDist = Math.max(price * (takeProfitPct / 100), atrNow ? atrNow * 2.2 : fallbackRiskDist * 1.5);
 
-  const referenceEntry =
-    unifiedSignal?.tradeSetup?.entryPrice ??
-    unifiedSignal?.addPlan?.tiers[0]?.price ??
-    price;
-  const invalidationStop =
-    unifiedSignal?.tradeSetup?.stopLossPrice ??
-    unifiedSignal?.addPlan?.invalidationPrice ??
-    (direction === 'SHORT_BIAS'
-      ? price + fallbackRiskDist
-      : Math.max(price * 0.5, price - fallbackRiskDist));
-  const targetLevel =
-    unifiedSignal?.tradeSetup?.tp1Price ??
-    unifiedSignal?.tradeSetup?.targetPrice ??
-    (direction === 'SHORT_BIAS'
-      ? Math.max(price * 0.5, price - fallbackRewardDist)
-      : price + fallbackRewardDist);
+  const hasExplicitSetup = Boolean(!isWatchOrNeutral && unifiedSignal?.tradeSetup);
+  const referenceEntry = hasExplicitSetup ? unifiedSignal!.tradeSetup!.entryPrice : price;
+  const invalidationStop = hasExplicitSetup
+    ? unifiedSignal!.tradeSetup!.stopLossPrice
+    : isWatchOrNeutral
+      ? 0
+      : direction === 'SHORT_BIAS'
+        ? price + fallbackRiskDist
+        : Math.max(price * 0.5, price - fallbackRiskDist);
+  const targetLevel = hasExplicitSetup
+    ? (unifiedSignal!.tradeSetup!.tp1Price ?? unifiedSignal!.tradeSetup!.targetPrice)
+    : isWatchOrNeutral
+      ? 0
+      : direction === 'SHORT_BIAS'
+        ? Math.max(price * 0.5, price - fallbackRewardDist)
+        : price + fallbackRewardDist;
 
-  const riskSpan = Math.abs(referenceEntry - invalidationStop);
-  const rewardSpan = Math.abs(targetLevel - referenceEntry);
-  const rr =
-    unifiedSignal?.tradeSetup?.riskRewardRatio ??
-    (riskSpan > 0 ? Number((rewardSpan / riskSpan).toFixed(2)) : 2.0);
+  const riskSpan = invalidationStop > 0 ? Math.abs(referenceEntry - invalidationStop) : 0;
+  const rewardSpan = targetLevel > 0 ? Math.abs(targetLevel - referenceEntry) : 0;
+  const rr = hasExplicitSetup
+    ? unifiedSignal!.tradeSetup!.riskRewardRatio
+    : isWatchOrNeutral
+      ? 0
+      : riskSpan > 0
+        ? Number((rewardSpan / riskSpan).toFixed(2))
+        : 0;
 
   const title =
     unifiedSignal?.kind === 'PROFIT_PROTECT'

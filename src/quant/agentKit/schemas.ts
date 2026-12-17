@@ -13,6 +13,123 @@ export const StrategyModeSchema = z.enum([
   'MA_ONLY',
 ]);
 
+export const TargetDerivationKindSchema = z.enum([
+  'MARKET_STRUCTURE',
+  'ATR_VOLATILITY',
+  'MATHEMATICAL_RR',
+]);
+
+export const RadarSignalActionabilitySchema = z.enum([
+  'ACTIONABLE',
+  'HOLDING_MANAGEMENT',
+  'WATCH_ONLY',
+  'NO_TRADE',
+]);
+
+// ── Module 2: Holistic AI Chief Investment Officer (AI CIO) Core Tools ────
+export const GetQuantTelemetryInput = z.object({
+  symbol: z.string().min(1).describe('Trading symbol, e.g. ANT/USDT:PERP, AVGO.US, MU/USDT:PERP, BTC/USDT'),
+  timeframes: z
+    .array(TimeframeSchema)
+    .min(1)
+    .max(4)
+    .default(['15m', '1h', '4h'])
+    .describe('Multi-timeframe list to sample unbiased quant telemetry across (default: 15m, 1h, 4h)'),
+});
+
+export const GetLocalSentimentAndDerivativesInput = z.object({
+  symbol: z.string().min(1).describe('Trading symbol, e.g. ANT/USDT:PERP, AVGO.US, BTC/USDT'),
+});
+
+export const SearchLiveMacroAndCatalystsInput = z.object({
+  query: z
+    .string()
+    .min(2)
+    .max(240)
+    .describe(
+      'Focused live search query for fundamental/macro catalysts, e.g. "Anthropic ANT stock IPO lockup expiration analyst target" or "Broadcom AVGO AI chip revenue guidance"'
+    ),
+  symbol: z.string().optional().describe('Optional symbol to enrich ticker aliases'),
+  focus: z
+    .enum([
+      'ALL',
+      'EARNINGS_AND_GUIDANCE',
+      'LOCKUP_AND_SUPPLY',
+      'ANALYST_RATINGS',
+      'MACRO_FOMC_CPI',
+      'SECTOR_DIVERGENCE',
+    ])
+    .default('ALL')
+    .describe('Primary catalyst focus area'),
+});
+
+export const GetPortfolioContextInput = z.object({
+  includeOpenOrders: z.boolean().default(true).describe('Whether to include active open limit/conditional orders'),
+});
+
+export const SimulateTradePlanInput = z.object({
+  symbol: z.string().min(1).describe('Trading symbol, e.g. ANT/USDT:PERP, AVGO.US, BTC/USDT'),
+  side: z
+    .enum(['LONG', 'SHORT', 'BUY', 'SELL'])
+    .describe('Trade direction: LONG / BUY or SHORT / SELL'),
+  entryPrice: z.number().positive().describe('Planned entry price'),
+  stopLossPrice: z.number().positive().describe('Hard stop-loss trigger price'),
+  tp1Price: z.number().positive().describe('First take-profit target (50% partial + move SL to breakeven)'),
+  tp2Price: z.number().positive().optional().describe('Optional second take-profit target (remaining 50%)'),
+  riskBudgetPct: z
+    .number()
+    .min(0.1)
+    .max(5)
+    .default(0.5)
+    .describe('Risk budget % of total account equity (e.g. 0.5 = 0.5%)'),
+  leverage: z.number().min(1).max(20).default(1).describe('Leverage multiplier (1 for spot, 1-20 for futures)'),
+  marketType: z.enum(['SPOT', 'FUTURES']).optional().describe('SPOT or FUTURES'),
+});
+
+export const ProposeActionCardInput = z.object({
+  symbol: z.string().min(1).describe('Trading symbol'),
+  timeframe: TimeframeSchema.default('15m').describe('Primary execution timeframe'),
+  actionType: z
+    .enum(['LONG', 'SHORT', 'REDUCE', 'HEDGE_SHORT', 'PROTECT_SL', 'WAIT', 'WATCH_ONLY', 'NO_TRADE'])
+    .describe('Holistic CIO recommendation type (use WAIT/WATCH_ONLY/NO_TRADE when direction is unclear or non-actionable)'),
+  title: z.string().min(2).max(90).describe('Concise Chinese title for the interactive decision card'),
+  thesisSummary: z
+    .string()
+    .min(4)
+    .max(320)
+    .describe('Plain-Chinese synthesis weighing technicals, live macro/catalysts, and portfolio risk'),
+  bullEvidence: z.array(z.string().min(2).max(160)).max(4).default([]).describe('Key bullish facts'),
+  bearEvidence: z.array(z.string().min(2).max(160)).max(4).default([]).describe('Key bearish / risk facts'),
+  catalystSummary: z
+    .string()
+    .max(240)
+    .optional()
+    .describe('Live earnings / lock-up / analyst / macro catalyst highlight'),
+  portfolioNote: z
+    .string()
+    .max(200)
+    .optional()
+    .describe('Portfolio correlation, naked-SL, or cross-account leverage impact note'),
+  orderType: z.enum(['LIMIT', 'MARKET']).default('LIMIT'),
+  entryPrice: z.number().positive().optional().describe('Planned entry or reduce limit price'),
+  stopLossPrice: z.number().positive().optional().describe('Planned protective stop-loss price'),
+  tp1Price: z.number().positive().optional().describe('Planned first take-profit price'),
+  tp2Price: z.number().positive().optional().describe('Planned second take-profit price'),
+  tp1Source: TargetDerivationKindSchema.optional().describe('Target derivation kind for TP1: MARKET_STRUCTURE, ATR_VOLATILITY, or MATHEMATICAL_RR'),
+  tp2Source: TargetDerivationKindSchema.optional().describe('Target derivation kind for TP2: MARKET_STRUCTURE, ATR_VOLATILITY, or MATHEMATICAL_RR'),
+  recommendedQty: z.number().positive().optional().describe('Validated order quantity'),
+  leverage: z.number().min(1).max(20).default(1),
+  riskBudgetPct: z.number().min(0.1).max(5).default(0.5),
+  maxStopLossUsd: z.number().nonnegative().optional().describe('Max USD loss if stopLossPrice triggers'),
+  blendedRr: z.number().nonnegative().optional().describe('50/50 blended risk-reward ratio'),
+  postOrderAccountLeverage: z
+    .number()
+    .nonnegative()
+    .optional()
+    .describe('Projected cross-symbol true total account leverage after this action'),
+});
+
+// ── Existing Granular & Workbench Tools (Preserved for Chat & /mcp) ───────
 export const InspectMarketStructureInput = z.object({
   symbol: z.string().min(1).describe('Trading symbol, e.g. BTC/USDT, ETH/USDT, NVDA.US'),
   timeframe: TimeframeSchema.default('15m').describe('K-line timeframe'),
@@ -59,6 +176,8 @@ export const UiProjectPlanOnChartInput = z.object({
   stopLossPrice: z.number().positive().describe('Stop-loss price'),
   tp1Price: z.number().positive().describe('First take-profit price'),
   tp2Price: z.number().positive().optional().describe('Second take-profit price'),
+  tp1Source: TargetDerivationKindSchema.optional().describe('Origin of TP1 target (MARKET_STRUCTURE vs ATR_VOLATILITY vs MATHEMATICAL_RR)'),
+  tp2Source: TargetDerivationKindSchema.optional().describe('Origin of TP2 target (MARKET_STRUCTURE vs ATR_VOLATILITY vs MATHEMATICAL_RR)'),
   entryMode: z.enum(['DIRECT', 'PULLBACK_LIMIT', 'MOMENTUM_BREAKOUT']).default('PULLBACK_LIMIT'),
   tag: z.string().max(48).optional().describe('Optional concise note shown on chart banner'),
 });
@@ -74,6 +193,7 @@ export const UiPrefillOrderTicketInput = z.object({
   takeProfit2Price: z.number().positive().optional().describe('Optional TP2 price'),
   leverage: z.number().min(1).max(20).default(1),
   riskBudgetPct: z.number().min(0.1).max(5).default(0.5),
+  actionability: RadarSignalActionabilitySchema.optional().describe('Signal actionability state; WATCH_ONLY and NO_TRADE are hard-blocked from prefilling'),
   reason: z.string().min(2).max(160).describe('Concise rationale shown in ticket banner'),
 });
 
@@ -104,6 +224,12 @@ export const ExchangeCancelOpenOrderInput = z.object({
 });
 
 export type QuantToolName =
+  | 'get_quant_telemetry'
+  | 'get_local_sentiment_and_derivatives'
+  | 'search_live_macro_and_catalysts'
+  | 'get_portfolio_context'
+  | 'simulate_trade_plan'
+  | 'propose_action_card'
   | 'inspect_market_structure'
   | 'inspect_derivatives_and_news'
   | 'benchmark_strategies'
@@ -126,6 +252,60 @@ export interface QuantToolSpec<T extends z.ZodObject<z.ZodRawShape> = z.ZodObjec
 }
 
 export const QUANT_TOOL_DEFINITIONS: Record<QuantToolName, QuantToolSpec> = {
+  get_quant_telemetry: {
+    name: 'get_quant_telemetry',
+    title: '多周期无偏见量化传感器矩阵',
+    tier: 1,
+    requiresApproval: false,
+    description:
+      'One-shot unbiased multi-timeframe quant telemetry (default 15m/1h/4h): symmetric overhead resistances (空OB/空FVG/VAH/BSL), downside supports (多OB/多FVG/POC/VAL/SSL), BOS/CHoCH/sweeps, EMA alignment, Keltner state, Z-Score ±2σ deviation, and bidirectional long vs short backtest win-rates & PF across all strategies.',
+    inputSchema: GetQuantTelemetryInput,
+  },
+  get_local_sentiment_and_derivatives: {
+    name: 'get_local_sentiment_and_derivatives',
+    title: '本地SA舆情与衍生品微观盘口',
+    tier: 1,
+    requiresApproval: false,
+    description:
+      'Read local Seeking Alpha articles/news feed, event-anchored price reaction, futures funding rate, 24h OI change, ±1% orderbook Bid/Ask imbalance, CME weekend gap, and unbiased risk/opportunity featureTags.',
+    inputSchema: GetLocalSentimentAndDerivativesInput,
+  },
+  search_live_macro_and_catalysts: {
+    name: 'search_live_macro_and_catalysts',
+    title: '实时联网检索宏观与基本面催化剂',
+    tier: 1,
+    requiresApproval: false,
+    description:
+      'Search live web sources (earnings dates, guidance, IPO/stock lock-up expirations, Wall Street analyst upgrades/downgrades, index inclusions, CPI/PPI/FOMC macro events, and QQQ/NVDA sector divergence) before making directional LONG/SHORT/REDUCE decisions.',
+    inputSchema: SearchLiveMacroAndCatalystsInput,
+  },
+  get_portfolio_context: {
+    name: 'get_portfolio_context',
+    title: '读取全账户持仓相关性与真实总杠杆',
+    tier: 1,
+    requiresApproval: false,
+    description:
+      'Read account equity, available margin, all live/paper positions (avg entry, unrealized PnL, naked stop-loss status, US AI/semiconductor sector concentration), true cross-symbol cumulative account leverage, open orders, and order ticket draft.',
+    inputSchema: GetPortfolioContextInput,
+  },
+  simulate_trade_plan: {
+    name: 'simulate_trade_plan',
+    title: '双向以损定仓与全账户总杠杆预演',
+    tier: 1,
+    requiresApproval: false,
+    description:
+      'MANDATORY before recommending concrete LONG or SHORT entry/SL/TP prices. Computes exact risk-budgeted order quantity, max stop-loss USD, TP1/TP2/blended R:R, and projected post-order cross-symbol total account leverage.',
+    inputSchema: SimulateTradePlanInput,
+  },
+  propose_action_card: {
+    name: 'propose_action_card',
+    title: '生成交互式AI决策执行卡片',
+    tier: 2,
+    requiresApproval: false,
+    description:
+      'Emit a structured interactive decision card (LONG / SHORT / REDUCE / HEDGE_SHORT / PROTECT_SL / WAIT / WATCH_ONLY / NO_TRADE) inside the chat stream. Non-actionable states (WAIT/WATCH_ONLY/NO_TRADE) never enable order prefill or chart trade projection. Always distinguish MARKET_STRUCTURE vs ATR_VOLATILITY/MATHEMATICAL_RR targets.',
+    inputSchema: ProposeActionCardInput,
+  },
   inspect_market_structure: {
     name: 'inspect_market_structure',
     title: '盘面结构与筹码透视',
@@ -146,11 +326,11 @@ export const QUANT_TOOL_DEFINITIONS: Record<QuantToolName, QuantToolSpec> = {
   },
   benchmark_strategies: {
     name: 'benchmark_strategies',
-    title: '5套策略实时胜率赛马',
+    title: '多策略双向胜率赛马',
     tier: 1,
     requiresApproval: false,
     description:
-      'Run all 5 QuantDesk strategy plugins on historical candles for a symbol & timeframe and return true position-level win rate %, profit factor (PF), Sharpe, net return %, max drawdown %, and long/short breakdown.',
+      'Run all QuantDesk strategy plugins bidirectionally (allowShort=true) on historical candles for a symbol & timeframe and return long vs short win rate %, profit factor (PF), Sharpe, net return %, and max drawdown %.',
     inputSchema: BenchmarkStrategiesInput,
   },
   explain_strategy_checklist: {
@@ -177,7 +357,7 @@ export const QUANT_TOOL_DEFINITIONS: Record<QuantToolName, QuantToolSpec> = {
     tier: 1,
     requiresApproval: false,
     description:
-      'MANDATORY before recommending any concrete entry/SL/TP levels. Computes exact risk-budgeted order quantity, max stop-loss USD, TP1/TP2/blended 50-50 R:R, and pre-trade risk gate approval.',
+      'Computes exact risk-budgeted order quantity, max stop-loss USD, TP1/TP2/blended 50-50 R:R, and pre-trade risk gate approval.',
     inputSchema: SimulateOrderPlanInput,
   },
   ui_project_plan_on_chart: {

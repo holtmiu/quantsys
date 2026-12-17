@@ -26,15 +26,30 @@ import type {
   RadarRotationCandidate,
   RadarScanResult,
   RadarSeverity,
+  RadarSignalActionability,
   RadarSignalItem,
   RadarThresholds,
   RadarVpvrContext,
   StrategyMode,
   SymbolId,
+  SymbolQuantTelemetry,
+  TargetDerivationKind,
   Timeframe,
 } from './types.ts';
+import {
+  buildProjectionFromRadarSignal,
+  isSignalActionableForOrder,
+  resolveSignalActionability,
+} from './priceAlerts.ts';
+import {
+  RADAR_BUCKET_META,
+  evaluateOpportunityQuality,
+} from './opportunityLifecycle.ts';
+import { buildSymbolQuantTelemetry } from './quantTelemetry.ts';
 import { getActiveStrategyBenchmark } from './strategies/benchmark.ts';
 import { computeVisibleVolumeProfile, type VisibleVolumeProfile } from './volumeProfile.ts';
+
+export { buildSymbolQuantTelemetry } from './quantTelemetry.ts';
 
 /**
  * Identifies whether a non-crypto equity/futures market is currently in a closed session
@@ -992,6 +1007,7 @@ export function buildAddPositionPlan(params: {
   }
 
   return {
+    scope: 'SPOT_SCALING_REFERENCE',
     symbol,
     symbolName: meta.name,
     timeframe,
@@ -1048,6 +1064,7 @@ export interface SingleSymbolRadarEval {
   addPlan: AddPositionPlan;
   shortCandidate: RadarRotationCandidate | null;
   longCandidate: RadarRotationCandidate | null;
+  telemetry: SymbolQuantTelemetry;
 }
 
 export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymbolRadarEval {
@@ -1094,12 +1111,28 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       currentPrice: fallbackPrice,
       holding,
     });
+    const telemetry = buildSymbolQuantTelemetry({
+      symbol,
+      timeframe,
+      candles,
+      higherTimeframeCandles,
+      livePrice: fallbackPrice,
+      change24hPct: externalChange24h,
+      derivatives,
+      saCompositeScore,
+      latestAnchoredEvent,
+      macroBlackoutActive,
+      macroEventLabel,
+      strategyConfig,
+      nowSec,
+    });
     return {
       symbol,
       signals: [],
       addPlan,
       shortCandidate: null,
       longCandidate: null,
+      telemetry,
     };
   }
 
@@ -1278,6 +1311,23 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
   const orderbookTag: string | null = enableOrderbookImbalance
     ? (overlayVerdict.orderbookTag ?? null)
     : null;
+
+  // Compute unbiased multi-strategy bidirectional quant sensor matrix for this symbol & timeframe
+  const telemetry = buildSymbolQuantTelemetry({
+    symbol,
+    timeframe,
+    candles,
+    higherTimeframeCandles,
+    livePrice: currentPrice,
+    change24hPct,
+    derivatives: effectiveDerivatives,
+    saCompositeScore: enableSentimentAndMacroLock ? saCompositeScore : null,
+    latestAnchoredEvent: enableSentimentAndMacroLock ? latestAnchoredEvent : null,
+    macroBlackoutActive: enableSentimentAndMacroLock ? macroBlackoutActive : false,
+    macroEventLabel: enableSentimentAndMacroLock ? macroEventLabel : null,
+    strategyConfig,
+    nowSec,
+  });
 
   const isHighAcceptance = ict.acceptanceState === 'HIGH_ACCEPTANCE';
   const isHighRejection = ict.acceptanceState === 'HIGH_REJECTION';
@@ -1692,6 +1742,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         symbolName: meta.name,
         timeframe,
         kind: 'REDUCE_RISK',
+        actionability: 'HOLDING_MANAGEMENT',
+        signalDirection: holdingSide === 'SHORT' ? 'LONG' : 'SHORT',
         severity,
         score: finalScore,
         timestamp: nowSec,
@@ -1842,6 +1894,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
           symbolName: meta.name,
           timeframe,
           kind: 'PROFIT_PROTECT',
+          actionability: 'HOLDING_MANAGEMENT',
+          signalDirection: holdingSide === 'SHORT' ? 'LONG' : 'SHORT',
           severity: unrealizedPnlPct >= 3.0 || isHighRejection ? 'HIGH' : 'MEDIUM',
           score: Math.min(95, Math.round(74 + Math.min(18, unrealizedPnlPct * 3) + profitReasons.length * 3)),
           timestamp: nowSec,
@@ -2277,27 +2331,41 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     }
   }
 
-  // Sniper mode enforces strict EMA200 trend lock (no counter-EMA200 shorts or longs)
+  // Symmetric evaluation: never artificially veto/delete bearish observation due to assetClass, !isHeld,
+  // discount-zone floor location, or negative funding. Instead, convert low-location / squeeze-risk shorts
+  // into rebound PULLBACK_LIMIT observations above currentPrice with objective risk tags (matching longCandidate).
   const sniperShortAllowed = !isSniperMode || !htfEma200Bullish;
   const sniperLongAllowed = !isSniperMode || !htfEma200Bearish;
 
   let shortCandidate: RadarRotationCandidate | null = null;
   if (
     bearishTrendConfirmed &&
-    sniperShortAllowed &&
     !strongBullTrend &&
-    !chaseShortFloorTrap &&
     !isHighAcceptance &&
-    !overlayVerdict.vetoShort &&
-    shortScore >= 64 &&
-    shortScore >= longScore + 10
+    shortScore >= 58 &&
+    shortScore >= longScore + 8
   ) {
+    const isIntradayFastShortEarly = timeframe === '1m' || timeframe === '5m' || timeframe === '15m';
+    const forceReboundShortPullback =
+      chaseShortFloorTrap || overlayVerdict.vetoShort || !sniperShortAllowed;
     const nearestBearOb = ict.activeBearishObs
-      .filter((ob) => ob.low >= currentPrice * 0.995 && ob.low <= currentPrice * 1.03)
+      .filter((ob) => ob.low >= currentPrice * 0.995 && ob.low <= currentPrice * 1.04)
       .sort((a, b) => a.low - b.low)[0];
-    // Never place short entry below current price (no chasing lower); anchor at current or rebound OB
+    const reboundAnchorPool = [
+      nearestBearOb?.low,
+      fastNow !== null && fastNow > currentPrice * 1.002 ? fastNow : null,
+      slowNow !== null && slowNow > currentPrice * 1.003 ? slowNow : null,
+      vpvr && vpvr.pocPrice > currentPrice * 1.003 ? vpvr.pocPrice : null,
+    ].filter((px): px is number => px !== null && px !== undefined && Number.isFinite(px) && px <= currentPrice * 1.045);
+    reboundAnchorPool.sort((a, b) => a - b);
+    const minReboundShortPx = currentPrice * (isIntradayFastShortEarly ? 1.0035 : 1.0075);
+    // Never place short entry below current price (no chasing lower); when in discount/squeeze risk, force rebound limit above spot
     let entryPrice = roundPrice(
-      nearestBearOb ? Math.max(currentPrice, Math.min(currentPrice * 1.01, nearestBearOb.low)) : currentPrice,
+      forceReboundShortPullback
+        ? Math.max(minReboundShortPx, reboundAnchorPool[0] ?? minReboundShortPx)
+        : nearestBearOb
+          ? Math.max(currentPrice, Math.min(currentPrice * 1.01, nearestBearOb.low))
+          : currentPrice,
       precision
     );
     // Prefer structural swing high or bearish OB high for stop-loss instead of a blind fixed percentage
@@ -2322,20 +2390,58 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       precision
     );
     let riskDist = Math.max(entryPrice * 0.012, stopLossPrice - entryPrice);
-    // Anchor target realistically to nearest support / dealing range low (never hallucinate extreme crash targets)
-    const rangeFloor = ict.dealingRange?.rangeLow ?? addPlan.tiers[0].price;
-    const realisticFloor = Math.max(entryPrice * 0.94, rangeFloor * 1.002);
-    const rawTarget = Math.max(
-      realisticFloor,
-      Math.min(addPlan.tiers[0].price, entryPrice - riskDist * 1.6)
-    );
+    // Anchor SHORT TP2 strictly to actual downside support / liquidity structure first;
+    // only fall back to ATR volatility projection when no unbroken structure sits in range.
+    const realisticFloor = Math.max(entryPrice * 0.94, (ict.dealingRange?.rangeLow ?? entryPrice * 0.94) * 0.998);
+    const shortStructuralTargets: Array<{ price: number; basis: string }> = [];
+    const pushShortTp2Struct = (raw: number | null | undefined, basis: string) => {
+      if (raw === null || raw === undefined || !Number.isFinite(raw)) return;
+      if (raw >= entryPrice * 0.988 || raw < entryPrice * 0.92) return;
+      shortStructuralTargets.push({ price: raw, basis });
+    };
+    if (ict.dealingRange) {
+      pushShortTp2Struct(ict.dealingRange.rangeLow, '前低 / SSL 下方流动性结构目标');
+    }
+    if (vpvr) {
+      pushShortTp2Struct(vpvr.valPrice, `VPVR 价值区下沿 VAL (${roundPrice(vpvr.valPrice, precision).toFixed(precision)}) 筹码目标`);
+      pushShortTp2Struct(vpvr.pocPrice, `VPVR 最大筹码峰 POC (${roundPrice(vpvr.pocPrice, precision).toFixed(precision)}) 结构目标`);
+    }
+    for (const ob of ict.activeBullishObs) {
+      pushShortTp2Struct(ob.high, '下方看涨订单块(多OB)结构目标');
+    }
+    for (const fvg of ict.activeBullishFvgs) {
+      pushShortTp2Struct(fvg.bottom, '下方看涨 FVG 缺口下沿结构目标');
+    }
+    if (ema200Now !== null && ema200Now < entryPrice * 0.985) {
+      pushShortTp2Struct(ema200Now, 'EMA(200) 长期趋势支撑目标');
+    }
+    for (const sw of ict.swings.filter((s) => s.kind === 'LOW' && s.price < entryPrice * 0.985).slice(-4)) {
+      pushShortTp2Struct(sw.price, '近期结构摆动低点流动性目标');
+    }
+    // Prefer structural target delivering >= 1.25R if available, else deepest realistic structure
+    const qualifyingShortStructTp2 = shortStructuralTargets
+      .filter((t) => (entryPrice - t.price) / Math.max(1e-8, riskDist) >= 1.25)
+      .sort((a, b) => b.price - a.price)[0];
+    const deepestShortStructTp2 = shortStructuralTargets.sort((a, b) => a.price - b.price)[0];
+    const pickedShortTp2Struct = qualifyingShortStructTp2 ?? deepestShortStructTp2 ?? null;
+    const atrShortTp2 = Math.max(realisticFloor, entryPrice - Math.max(atrNow * 2.4, entryPrice * 0.02));
+    const useStructuralShortTp2 = Boolean(pickedShortTp2Struct);
+    const rawTarget = useStructuralShortTp2
+      ? Math.max(realisticFloor, pickedShortTp2Struct!.price)
+      : atrShortTp2;
     const targetPrice = roundPrice(Math.min(entryPrice * 0.982, rawTarget), precision);
+    const shortTp2Source: TargetDerivationKind = useStructuralShortTp2
+      ? 'MARKET_STRUCTURE'
+      : 'ATR_VOLATILITY';
+    const shortTp2Basis = useStructuralShortTp2
+      ? `${pickedShortTp2Struct!.basis}（市场结构目标 · 剩余 50%）`
+      : `ATR 波动率扩展下行目标（数学波动参考 · 无近端下方结构锚）`;
     let rr = Number((Math.abs(entryPrice - targetPrice) / Math.max(1e-8, riskDist)).toFixed(2));
 
-    // Only emit short setup if nearest realistic support actually delivers >= 1.25:1 R:R
+    // Only emit short setup if nearest realistic support/volatility horizon delivers >= 1.25:1 R:R
     if (rr >= 1.25) {
       const isIntradayFastShort = timeframe === '1m' || timeframe === '5m' || timeframe === '15m';
-      // Symmetric TP1 for SHORT: take 50% profit in front of nearest UNBROKEN bullish OB / FVG / swing low support
+      // Symmetric TP1 for SHORT: take 50% profit in front of nearest UNBROKEN bullish OB / FVG / VPVR / swing low support
       // Filter out already-broken historical lows above currentPrice so TP1 never sits above current price!
       const shortTp1Buffer = isIntradayFastShort ? 1.0003 : 1.001;
       const shortTp1Candidates: Array<{ price: number; basis: string }> = [];
@@ -2353,31 +2459,40 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         shortTp1Candidates.push({ price: buffered, basis });
       };
       for (const ob of ict.activeBullishObs) {
-        pushShortTp1(ob.high, '下方看涨订单块(多OB)上沿前落袋（止盈 50% 推保本）');
+        pushShortTp1(ob.high, '下方看涨订单块(多OB)上沿前落袋（市场结构 · 止盈 50% 推保本）');
       }
       for (const fvg of ict.activeBullishFvgs) {
-        pushShortTp1(fvg.top, '下方看涨 FVG 缺口前落袋（止盈 50% 推保本）');
+        pushShortTp1(fvg.top, '下方看涨 FVG 缺口前落袋（市场结构 · 止盈 50% 推保本）');
+      }
+      if (vpvr) {
+        pushShortTp1(vpvr.pocPrice, 'VPVR 筹码峰 POC 前落袋（市场结构 · 止盈 50% 推保本）');
+        pushShortTp1(vpvr.valPrice, 'VPVR 价值区下沿 VAL 前落袋（市场结构 · 止盈 50% 推保本）');
       }
       if (ict.dealingRange) {
-        pushShortTp1(ict.dealingRange.rangeLow, '前低 / SSL 强支撑位前落袋（止盈 50% 推保本）');
+        pushShortTp1(ict.dealingRange.rangeLow, '前低 / SSL 强支撑位前落袋（市场结构 · 止盈 50% 推保本）');
       }
       shortTp1Candidates.sort((a, b) => b.price - a.price);
-      const fixedShortTp1 = Math.min(
-        currentPrice * (isIntradayFastShort ? 0.9985 : 0.996),
-        Math.max(targetPrice + riskDist * 0.35, entryPrice - riskDist * 1.35)
+      const atrShortTp1 = Math.min(
+        maxShortTp1,
+        Math.max(
+          targetPrice + Math.max(atrNow * 0.35, riskDist * 0.25),
+          entryPrice - Math.max(atrNow * 1.5, Math.abs(entryPrice - targetPrice) * 0.58)
+        )
       );
       const pickedShortTp1 = shortTp1Candidates[0];
-      const useStructuralShortTp1 = Boolean(pickedShortTp1 && pickedShortTp1.price >= fixedShortTp1);
+      const useStructuralShortTp1 = Boolean(pickedShortTp1);
       const shortTp1Price = roundPrice(
-        useStructuralShortTp1 ? pickedShortTp1!.price : fixedShortTp1,
+        useStructuralShortTp1 ? pickedShortTp1!.price : atrShortTp1,
         precision
       );
+      const shortTp1Source: TargetDerivationKind = useStructuralShortTp1
+        ? 'MARKET_STRUCTURE'
+        : 'ATR_VOLATILITY';
       const shortTp1Basis = useStructuralShortTp1
         ? pickedShortTp1!.basis
-        : '第一支撑位（止盈 50% 并推保本止损）';
+        : 'ATR 波动率推演第一减仓位（数学波动参考 · 非结构支撑位）';
       let shortTp1Rr = Number((Math.abs(entryPrice - shortTp1Price) / Math.max(1e-8, riskDist)).toFixed(2));
       const shortTp2Price = targetPrice;
-      const shortTp2Basis = '波段下行目标位（剩余 50% 博取完整盈亏比）';
       let shortBlendedRr = Number((0.5 * shortTp1Rr + 0.5 * rr).toFixed(2));
 
       // Enforce Tier-1 Standalone R:R Principle for SHORT (tp1Rr >= 1.15 & blended >= 1.50)
@@ -2464,6 +2579,15 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       });
       const clampedScore = shortComposite.score;
       const finalShortReasons = [
+        ...(overlayVerdict.vetoShort
+          ? ['⚠ 衍生品轧空特征：当前负资金费率/空头拥挤，严禁市价追空，仅保留上方阻力反抽限价观察参考']
+          : []),
+        ...(!sniperShortAllowed
+          ? [`⚠ 逆 EMA200 大趋势参考：现价仍在长期均线 (${ema200Now?.toFixed(precision) ?? '—'}) 上方，仅作反抽阻力位客观参考`]
+          : []),
+        ...(chaseShortFloorTrap
+          ? ['⚠ 折价/超卖位置保护：现价偏低禁止地板追空，已切换为反抽阻力限价观察位']
+          : []),
         ...(shortMtfConstraint ? [`⚠ ${shortMtfConstraint.warning}`] : []),
         ...(shortTier1Note ? [shortTier1Note] : []),
         ...(benchmarkDiscountNote ? [benchmarkDiscountNote] : []),
@@ -2475,7 +2599,11 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       const defaultCapitalUsd = 1000;
       const shortEntryBasis =
         shortTier1BasisOverride ??
-        (nearestBearOb ? '看跌订单块(OB)反抽阻力位' : '均线阻力承压观察位');
+        (nearestBearOb
+          ? '看跌订单块(OB)反抽阻力位'
+          : forceReboundShortPullback
+            ? '反抽均线/筹码阻力限价观察位'
+            : '均线阻力承压观察位');
       shortCandidate = {
         id: `rot-short-${symbol}-${timeframe}`,
         targetSymbol: symbol,
@@ -2490,19 +2618,19 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         targetPrice,
         tp1Price: shortTp1Price,
         tp1Basis: shortTp1Basis,
+        tp1Source: shortTp1Source,
         tp1Rr: shortTp1Rr,
         tp2Price: shortTp2Price,
         tp2Basis: shortTp2Basis,
+        tp2Source: shortTp2Source,
         riskRewardRatio: shortBlendedRr,
         changePct: change24hPct,
         suggestedCapitalUsd: defaultCapitalUsd,
         suggestedQty: roundQty(defaultCapitalUsd / Math.max(entryPrice, 1e-8), meta.lotSize, meta.qtyPrecision),
-        headline: `${symbol} 反抽遇阻短空观察（评分 ${clampedScore}）`,
+        headline: `${symbol} 反抽遇阻短空传感器参考（参考强度 ${clampedScore}）`,
         reasons: finalShortReasons.slice(0, 3),
         venueNote:
-          meta.assetClass === 'CRYPTO'
-            ? '仅作学习观察参考，非实盘喊单；已过滤折价区/超卖地板追空，默认 1x 并务必带上方止损'
-            : '美港股/股票代币做空需确认券商融券或合约权限，请严格带止损并先用模拟盘演练',
+          '量化空头传感器客观参考（交由 AI 决策官结合宏观/财报/持仓权衡），任何空单务必携带上方结构止损',
         entryMode: shortEntryMode,
         entryBasis: shortEntryBasis,
         stopBasis,
@@ -2521,6 +2649,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         symbolName: meta.name,
         timeframe,
         kind: 'SHORT_OPPORTUNITY',
+        actionability: overlayVerdict.pauseShortTermLimits ? 'WATCH_ONLY' : 'ACTIONABLE',
+        signalDirection: 'SHORT',
         severity: shortComposite.negativeExpectancy
           ? 'MEDIUM'
           : clampedScore >= 78 && !shortMtfConstraint
@@ -2538,7 +2668,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         volumeSpikeRatio,
         rsi14: rsiNow !== null ? Number(rsiNow.toFixed(1)) : null,
         headline: `${symbol} 反抽阻力区短空观察 · 参考位 ${entryPrice.toFixed(precision)}`,
-        summary: `非超卖/非折价区空头共振（50/50 综合盈亏比 ${shortBlendedRr}:1），${stopBasis} ${stopLossPrice.toFixed(precision)}，TP1 ${shortTp1Price.toFixed(precision)} (${shortTp1Rr}R 止盈50%推保本) / TP2 ${shortTp2Price.toFixed(precision)} (${rr}R)。仅作策略观察参考，严禁无止损重仓扛空。`,
+        summary: `非超卖/非折价区空头共振（50/50 综合盈亏比 ${shortBlendedRr}:1），${stopBasis} ${stopLossPrice.toFixed(precision)}，TP1 ${shortTp1Price.toFixed(precision)} (${shortTp1Rr}R · ${shortTp1Source === 'MARKET_STRUCTURE' ? '结构位' : 'ATR推演'}) / TP2 ${shortTp2Price.toFixed(precision)} (${rr}R · ${shortTp2Source === 'MARKET_STRUCTURE' ? '结构位' : 'ATR推演'})。仅作策略观察参考，严禁无止损重仓扛空。`,
         reasons: finalShortReasons.slice(0, 4),
         actionLabel: '预填 1x 带止损观察单',
         tradeSetup: {
@@ -2548,9 +2678,11 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
           targetPrice,
           tp1Price: shortTp1Price,
           tp1Basis: shortTp1Basis,
+          tp1Source: shortTp1Source,
           tp1Rr: shortTp1Rr,
           tp2Price: shortTp2Price,
           tp2Basis: shortTp2Basis,
+          tp2Source: shortTp2Source,
           riskRewardRatio: shortBlendedRr,
           entryMode: shortEntryMode,
           entryBasis: shortEntryBasis,
@@ -2563,7 +2695,6 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
           sessionTag,
           orderbookTag,
         },
-        addPlan,
       });
     }
   }
@@ -2984,50 +3115,75 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       }
     }
 
-    // Structure-Anchored TP2 (extended swing target strictly above currentPrice & entryPrice + 1.55R)
-    const upperTargets: number[] = [];
+    // Structure-Anchored TP2: prioritize actual unbroken overhead resistance/liquidity structures;
+    // only fall back to ATR volatility projection when no structural resistance sits above price.
+    const upperStructuralTargets: Array<{ price: number; basis: string }> = [];
     const minTp2Floor = Math.max(currentPrice * (isIntradayFast ? 1.003 : 1.008), entryPrice + riskDist * 1.55);
+    const maxTp2Cap = entryPrice + Math.max(riskDist * 3.4, atrNow * 4.5);
     const vahPrice = vpvr?.vahPrice ?? null;
     if (
       vahPrice !== null &&
       vahPrice >= minTp2Floor &&
-      vahPrice <= entryPrice + riskDist * 3.4
+      vahPrice <= maxTp2Cap
     ) {
-      upperTargets.push(vahPrice);
+      upperStructuralTargets.push({
+        price: vahPrice,
+        basis: `VPVR 价值区上沿 VAH (${roundPrice(vahPrice, precision).toFixed(precision)}) 筹码结构目标`,
+      });
     }
     for (const ob of ict.activeBearishObs) {
-      if (ob.low >= minTp2Floor && ob.low <= entryPrice + riskDist * 3.4) {
-        upperTargets.push(ob.low);
+      if (ob.low >= minTp2Floor && ob.low <= maxTp2Cap) {
+        upperStructuralTargets.push({
+          price: ob.low,
+          basis: `上方看跌订单块(空OB)下沿 (${roundPrice(ob.low, precision).toFixed(precision)}) 结构目标`,
+        });
       }
     }
     for (const fvg of ict.activeBearishFvgs) {
-      if (fvg.bottom >= minTp2Floor && fvg.bottom <= entryPrice + riskDist * 3.4) {
-        upperTargets.push(fvg.bottom);
+      if (fvg.bottom >= minTp2Floor && fvg.bottom <= maxTp2Cap) {
+        upperStructuralTargets.push({
+          price: fvg.bottom,
+          basis: `上方看跌 FVG 缺口下沿 (${roundPrice(fvg.bottom, precision).toFixed(precision)}) 结构目标`,
+        });
       }
     }
-    if (ict.dealingRange) {
-      const span = Math.max(ict.dealingRange.rangeHigh - ict.dealingRange.rangeLow, riskDist);
-      const rangeHighTarget = ict.dealingRange.rangeHigh;
-      const fibExtTarget = ict.dealingRange.rangeHigh + span * 0.382;
-      if (rangeHighTarget >= minTp2Floor) {
-        upperTargets.push(rangeHighTarget);
-      }
-      if (fibExtTarget >= Math.max(minTp2Floor, entryPrice + riskDist * 1.8) && fibExtTarget <= entryPrice + riskDist * 3.5) {
-        upperTargets.push(fibExtTarget);
+    for (const sh of unbrokenSwingHighs) {
+      if (sh >= minTp2Floor && sh <= maxTp2Cap) {
+        upperStructuralTargets.push({
+          price: sh,
+          basis: `上方未突破波段高点 BSL (${roundPrice(sh, precision).toFixed(precision)}) 流动性目标`,
+        });
       }
     }
-    upperTargets.sort((a, b) => a - b);
-    const chosenTarget =
+    if (ict.dealingRange && ict.dealingRange.rangeHigh >= minTp2Floor && ict.dealingRange.rangeHigh <= maxTp2Cap) {
+      upperStructuralTargets.push({
+        price: ict.dealingRange.rangeHigh,
+        basis: `ICT 区间前高 BSL (${roundPrice(ict.dealingRange.rangeHigh, precision).toFixed(precision)}) 流动性目标`,
+      });
+    }
+    upperStructuralTargets.sort((a, b) => a.price - b.price);
+
+    const preferVahVacuum = Boolean(
       vpvrContext?.overheadLvnVacuum &&
-      vahPrice !== null &&
-      vahPrice >= minTp2Floor &&
-      vahPrice <= entryPrice + riskDist * 3.4
-        ? vahPrice
-        : upperTargets[0] ?? Math.max(minTp2Floor, entryPrice + riskDist * 2.25);
+        vahPrice !== null &&
+        vahPrice >= minTp2Floor &&
+        vahPrice <= maxTp2Cap
+    );
+    const pickedStructuralTp2 = preferVahVacuum
+      ? {
+          price: vahPrice!,
+          basis: `VPVR 价值区上沿 VAH (${roundPrice(vahPrice!, precision).toFixed(precision)}) 筹码真空吸附目标`,
+        }
+      : upperStructuralTargets[0] ?? null;
+
+    const useStructuralTp2 = Boolean(pickedStructuralTp2);
+    const atrLongTp2 = Math.max(minTp2Floor, entryPrice + Math.max(atrNow * 2.4, entryPrice * (isIntradayFast ? 0.008 : 0.02)));
+    const chosenTarget = useStructuralTp2 ? pickedStructuralTp2!.price : atrLongTp2;
     let targetPrice = roundPrice(
       Math.max(minTp2Floor, Math.min(entryPrice + riskDist * 3.3, chosenTarget)),
       precision
     );
+    let tp2Source: TargetDerivationKind = useStructuralTp2 ? 'MARKET_STRUCTURE' : 'ATR_VOLATILITY';
     let rr = Number((Math.abs(targetPrice - entryPrice) / Math.max(1e-8, riskDist)).toFixed(2));
 
     // Compute TP1 from UNBROKEN overhead obstacles ONLY:
@@ -3042,22 +3198,26 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       .filter((o) => o.bufferedPrice >= minStructuralTp1 && o.bufferedPrice < targetPrice * 0.998)
       .map((o) => ({ price: o.bufferedPrice, basis: o.basis }));
 
-    const fixedRTarget = Math.max(
-      currentPrice * (isIntradayFast ? 1.0015 : 1.004),
-      Math.min(targetPrice - riskDist * 0.35, entryPrice + riskDist * 1.35)
+    const atrLongTp1 = Math.max(
+      minStructuralTp1,
+      Math.min(
+        targetPrice - Math.max(atrNow * 0.35, riskDist * 0.25),
+        entryPrice + Math.max(atrNow * 1.5, Math.abs(targetPrice - entryPrice) * 0.58)
+      )
     );
     const pickedTp1 = tp1Candidates[0];
-    const useStructuralTp1 = Boolean(pickedTp1 && pickedTp1.price <= fixedRTarget);
+    const useStructuralTp1 = Boolean(pickedTp1);
     let tp1Price = roundPrice(
       Math.max(
         currentPrice * (isIntradayFast ? 1.0002 : 1.001),
-        Math.min(targetPrice * 0.997, useStructuralTp1 ? pickedTp1!.price : fixedRTarget)
+        Math.min(targetPrice * 0.997, useStructuralTp1 ? pickedTp1!.price : atrLongTp1)
       ),
       precision
     );
+    let tp1Source: TargetDerivationKind = useStructuralTp1 ? 'MARKET_STRUCTURE' : 'ATR_VOLATILITY';
     let tp1Basis = useStructuralTp1
       ? pickedTp1!.basis
-      : '第一阻力位（止盈 50% 并推保本止损）';
+      : 'ATR 波动率推演第一减仓位（数学波动参考 · 非结构阻力位）';
     let tp1Rr = Number((Math.abs(tp1Price - entryPrice) / Math.max(1e-8, riskDist)).toFixed(2));
     let tp2Price = targetPrice;
     let blendedRr = Number((0.5 * tp1Rr + 0.5 * rr).toFixed(2));
@@ -3124,10 +3284,12 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       );
     let tp2Basis =
       vahMatchesTp2 && hasConfluentBearObNearVah
-        ? `VAH (${roundPrice(vahPrice!, precision).toFixed(precision)}) + 空OB 重叠强压目标位`
+        ? `VAH (${roundPrice(vahPrice!, precision).toFixed(precision)}) + 空OB 重叠强压目标位（市场结构）`
         : vahMatchesTp2
-          ? `VPVR 价值区上沿 VAH (${roundPrice(vahPrice!, precision).toFixed(precision)}) 筹码目标位`
-          : '波段扩展目标位（剩余 50% 博取完整盈亏比）';
+          ? `VPVR 价值区上沿 VAH (${roundPrice(vahPrice!, precision).toFixed(precision)}) 筹码目标位（市场结构）`
+          : pickedStructuralTp2
+            ? `${pickedStructuralTp2.basis}（市场结构）`
+            : 'ATR 波动率扩展目标位（数学波动参考 · 上方无近端结构阻力）';
 
     // Structural Floor & Max ATR Horizon Guard:
     // If the pullback entry sits at/below lastSwingLow (breaking bullish structure into CHoCH↓ on the way down)
@@ -3146,10 +3308,12 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         const pocTarget = roundPrice(vpvr.pocPrice, precision);
         targetPrice = pocTarget;
         tp2Price = pocTarget;
-        tp2Basis = `上方被跌破筹码峰 POC (${pocTarget.toFixed(precision)}) 反抽目标`;
+        tp2Source = 'MARKET_STRUCTURE';
+        tp2Basis = `上方被跌破筹码峰 POC (${pocTarget.toFixed(precision)}) 反抽目标（市场结构）`;
         if (tp1Price >= tp2Price * 0.996) {
           tp1Price = roundPrice(entryPrice + (tp2Price - entryPrice) * 0.55, precision);
-          tp1Basis = '破结构超跌反抽第一减仓位（55% 反抽目标）';
+          tp1Source = 'MATHEMATICAL_RR';
+          tp1Basis = '破结构超跌反抽第一减仓位（数学中段 55% 参考）';
         }
         rr = Number((Math.abs(tp2Price - entryPrice) / Math.max(1e-8, riskDist)).toFixed(2));
         tp1Rr = Number((Math.abs(tp1Price - entryPrice) / Math.max(1e-8, riskDist)).toFixed(2));
@@ -3278,17 +3442,26 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
           ema9Candidate * (isIntradayFast ? 0.0015 : 0.005),
           ema9Candidate - shelfStop
         );
-        const rawAggTp1 = Math.max(tp1Price, ema9Candidate + aggRisk * 1.25);
-        const aggTp1Price = roundPrice(
+        const hasAggStructTp1 = Boolean(
           nearestObstacle && nearestObstacle.bufferedPrice > ema9Candidate * 1.001
-            ? Math.min(rawAggTp1, nearestObstacle.bufferedPrice)
-            : rawAggTp1,
+        );
+        const aggTp1Price = roundPrice(
+          hasAggStructTp1
+            ? nearestObstacle!.bufferedPrice
+            : Math.max(tp1Price, ema9Candidate + Math.max(atrNow * 1.25, aggRisk * 1.1)),
           precision
         );
+        const aggTp1Source: TargetDerivationKind = hasAggStructTp1
+          ? 'MARKET_STRUCTURE'
+          : tp1Source;
         const aggTp2Price = roundPrice(
-          Math.max(tp2Price, aggTp1Price + aggRisk * 0.75, ema9Candidate + aggRisk * 2.15),
+          tp2Price > aggTp1Price * 1.001
+            ? tp2Price
+            : Math.max(tp2Price, aggTp1Price + Math.max(atrNow * 1.1, aggRisk * 0.75)),
           precision
         );
+        const aggTp2Source: TargetDerivationKind =
+          tp2Price > aggTp1Price * 1.001 ? tp2Source : 'ATR_VOLATILITY';
         const aggTp1Rr = Number(((aggTp1Price - ema9Candidate) / aggRisk).toFixed(2));
         const aggTp2Rr = Number(((aggTp2Price - ema9Candidate) / aggRisk).toFixed(2));
         const aggBlendedRr = Number((0.5 * aggTp1Rr + 0.5 * aggTp2Rr).toFixed(2));
@@ -3300,6 +3473,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
             tp1Price: aggTp1Price,
             tp2Price: aggTp2Price,
             tp1Rr: aggTp1Rr,
+            tp1Source: aggTp1Source,
+            tp2Source: aggTp2Source,
             riskRewardRatio: aggBlendedRr,
             basis: isHighAcceptance
               ? '高位以横代跌贴 EMA9 顺势浅接（跌破近8根横盘底即止损）'
@@ -3454,9 +3629,11 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       targetPrice,
       tp1Price,
       tp1Basis,
+      tp1Source,
       tp1Rr,
       tp2Price,
       tp2Basis,
+      tp2Source,
       riskRewardRatio: blendedRr,
       changePct: change24hPct,
       suggestedCapitalUsd: defaultCapitalUsd,
@@ -3516,6 +3693,11 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       symbolName: meta.name,
       timeframe,
       kind: 'LONG_OPPORTUNITY',
+      actionability:
+        isBrokenStructureOversoldCatch || isFarHighAcceptance || overlayVerdict.pauseShortTermLimits
+          ? 'WATCH_ONLY'
+          : 'ACTIONABLE',
+      signalDirection: 'LONG',
       severity: longComposite.negativeExpectancy
         ? 'MEDIUM'
         : entryMode === 'MOMENTUM_BREAKOUT'
@@ -3586,9 +3768,11 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         targetPrice,
         tp1Price,
         tp1Basis,
+        tp1Source,
         tp1Rr,
         tp2Price,
         tp2Basis,
+        tp2Source,
         riskRewardRatio: blendedRr,
         entryMode,
         entryBasis,
@@ -3637,12 +3821,35 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       entryDistancePct: distToTier1Pct,
       baseCap: 88,
     });
+    const addStructCandidates: Array<{ price: number; basis: string }> = [];
+    if (vpvr && vpvr.pocPrice > tier1.price * 1.005) {
+      addStructCandidates.push({ price: vpvr.pocPrice, basis: 'VPVR 筹码峰 POC 均值回归目标（市场结构）' });
+    }
+    if (ict.dealingRange && ict.dealingRange.equilibrium > tier1.price * 1.005) {
+      addStructCandidates.push({ price: ict.dealingRange.equilibrium, basis: 'ICT 50% 均衡中轴目标（市场结构）' });
+    }
+    if (slowNow !== null && slowNow > tier1.price * 1.005) {
+      addStructCandidates.push({ price: slowNow, basis: `${strategyConfig.maType}(${strategyConfig.slowPeriod}) 均线回归目标（市场结构）` });
+    }
+    addStructCandidates.sort((a, b) => a.price - b.price);
+    const pickedAddTarget = addStructCandidates[0] ?? null;
+    const addTargetPrice = roundPrice(
+      pickedAddTarget ? pickedAddTarget.price : tier1.price + Math.max(atrNow * 2.0, currentPrice * 0.02),
+      precision
+    );
+    const addTargetSource: TargetDerivationKind = pickedAddTarget ? 'MARKET_STRUCTURE' : 'ATR_VOLATILITY';
+    const addTargetBasis = pickedAddTarget
+      ? pickedAddTarget.basis
+      : 'ATR 波动率反弹目标（数学波动参考 · 现货分批低吸）';
+
     signals.push({
       id: `radar-add-${symbol}-${timeframe}`,
       symbol,
       symbolName: meta.name,
       timeframe,
       kind: 'ADD_ZONE_READY',
+      actionability: 'ACTIONABLE',
+      signalDirection: 'LONG',
       severity: addComposite.negativeExpectancy
         ? 'MEDIUM'
         : isHeld || addComposite.score >= 80
@@ -3670,29 +3877,33 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
           ? `若在此位置补仓 30%，持仓均价预计可由 ${avgCost!.toFixed(precision)} 摊低至 ${tier1.projectedAvgCost.toFixed(precision)}`
           : '适合采用限价分批低吸策略，避免一次性满仓',
       ].slice(0, 4),
-      actionLabel: '标出补仓位并预填买单',
+      actionLabel: '标出现货补仓位并预填买单',
       tradeSetup: {
         direction: 'BUY',
         entryPrice: tier1.price,
         stopLossPrice: addPlan.invalidationPrice,
-        targetPrice: roundPrice(
-          Math.max(currentPrice * (isIntradayAddTf ? 1.02 : 1.055), slowNow ?? currentPrice * 1.03),
-          precision
-        ),
+        targetPrice: addTargetPrice,
+        tp1Price: addTargetPrice,
+        tp1Basis: addTargetBasis,
+        tp1Source: addTargetSource,
+        tp2Price: addTargetPrice,
+        tp2Basis: addTargetBasis,
+        tp2Source: addTargetSource,
         riskRewardRatio: Number(
           (
-            Math.abs(
-              Math.max(currentPrice * (isIntradayAddTf ? 1.02 : 1.055), slowNow ?? currentPrice * 1.03) -
-                tier1.price
-            ) / Math.max(1e-8, Math.abs(tier1.price - addPlan.invalidationPrice))
+            Math.abs(addTargetPrice - tier1.price) /
+            Math.max(1e-8, Math.abs(tier1.price - addPlan.invalidationPrice))
           ).toFixed(2)
         ),
+        entryMode: 'PULLBACK_LIMIT',
+        entryBasis: tier1.basis,
+        stopBasis: '现货分批补仓结构失效线',
       },
       addPlan,
     });
   }
 
-  // 5) Price/Volume Anomaly Move (only if no CRITICAL/HIGH signal already emitted for this symbol)
+  // 5) Price/Volume Anomaly Move — Strictly WATCH_ONLY observation alert (NEVER attaches tradeSetup or addPlan)
   const hasHighSignal = signals.some((s) => s.severity === 'CRITICAL' || s.severity === 'HIGH');
   const bigMove =
     Math.abs(change24hPct) >= thresholds.dropAlertPct * 1.15 ||
@@ -3701,11 +3912,13 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
 
   if (!hasHighSignal && (bigMove || volBurst)) {
     const isUp = (Math.abs(recentMovePct) >= Math.abs(change24hPct) ? recentMovePct : change24hPct) >= 0;
+    const topRes = telemetry.structureAndVpvr.nearestResistances[0];
+    const topSup = telemetry.structureAndVpvr.nearestSupports[0];
     const rawAnomalyScore = Math.min(90, Math.round(58 + Math.abs(change24hPct) * 3 + volumeSpikeRatio * 5));
     const anomalyComposite = computeCompositeOpportunityScore({
       techScore: rawAnomalyScore,
       benchmark: activeBench,
-      entryDistancePct: distToTier1Pct,
+      entryDistancePct: null,
       baseCap: 86,
     });
     signals.push({
@@ -3714,6 +3927,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       symbolName: meta.name,
       timeframe,
       kind: 'ANOMALY_MOVE',
+      actionability: 'WATCH_ONLY',
+      signalDirection: 'NEUTRAL',
       severity: anomalyComposite.negativeExpectancy
         ? 'MEDIUM'
         : Math.abs(change24hPct) >= thresholds.dropAlertPct * 1.6 || volumeSpikeRatio >= 2.8
@@ -3730,16 +3945,48 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       recentMovePct,
       volumeSpikeRatio,
       rsi14: rsiNow !== null ? Number(rsiNow.toFixed(1)) : null,
-      headline: `${symbol} 盘面异动 · ${isUp ? '放量急拉' : '放量急跌'} (${change24hPct >= 0 ? '+' : ''}${change24hPct.toFixed(2)}%)`,
-      summary: `当前量能放大至 20 周期均量的 ${volumeSpikeRatio.toFixed(1)} 倍，近 4 根 K 线波动 ${recentMovePct >= 0 ? '+' : ''}${recentMovePct.toFixed(2)}%，建议切入图表观察关键支撑/阻力反应。`,
+      headline: `${symbol} 盘面异动观察 · ${isUp ? '放量急拉' : '放量急跌'} (${change24hPct >= 0 ? '+' : ''}${change24hPct.toFixed(2)}%)`,
+      summary: `当前量能放大至 20 周期均量的 ${volumeSpikeRatio.toFixed(1)} 倍，近 4 根 K 线波动 ${recentMovePct >= 0 ? '+' : ''}${recentMovePct.toFixed(2)}%。此为无方向观察提醒（不预设多空交易计划），请核对上方阻力与下方支撑反应。`,
       reasons: [
         ...(benchmarkDiscountNote ? [benchmarkDiscountNote] : []),
         `24H 涨跌幅 ${change24hPct >= 0 ? '+' : ''}${change24hPct.toFixed(2)}%，近 4 根 ${timeframe} 波动 ${recentMovePct >= 0 ? '+' : ''}${recentMovePct.toFixed(2)}%`,
         `成交量倍数 ${volumeSpikeRatio.toFixed(2)}x（异动阈值 ${thresholds.volumeSpikeMin.toFixed(1)}x）`,
-        `下方第一加仓支撑参考 ${tier1.price.toFixed(precision)}`,
+        `关键结构观察：上阻 ${topRes ? `${topRes.label} ${topRes.price.toFixed(precision)}` : '—'} · 下撑 ${topSup ? `${topSup.label} ${topSup.price.toFixed(precision)}` : '—'}`,
       ].slice(0, 4),
-      actionLabel: '切入图表查看异动',
-      addPlan,
+      actionLabel: '仅观察 · 切图/设提醒',
+    });
+  } else if (
+    signals.length === 0 &&
+    telemetry.anomalyTriggers.length > 0 &&
+    (Math.abs(telemetry.trendAndExtremes.zScore20 ?? 0) >= 2.0 ||
+      telemetry.trendAndExtremes.keltnerState !== 'INSIDE' ||
+      telemetry.structureAndVpvr.recentLiquiditySweeps.some((s) => s.barsAgo <= 2) ||
+      telemetry.structureAndVpvr.recentStructureEvents.some((e) => e.barsAgo <= 2))
+  ) {
+    const topRes = telemetry.structureAndVpvr.nearestResistances[0];
+    const topSup = telemetry.structureAndVpvr.nearestSupports[0];
+    signals.push({
+      id: `radar-sensor-${symbol}-${timeframe}`,
+      symbol,
+      symbolName: meta.name,
+      timeframe,
+      kind: 'ANOMALY_MOVE',
+      actionability: 'WATCH_ONLY',
+      signalDirection: 'NEUTRAL',
+      severity: Math.abs(telemetry.trendAndExtremes.zScore20 ?? 0) >= 2.3 ? 'HIGH' : 'MEDIUM',
+      score: Math.min(82, 58 + Math.round(Math.abs(telemetry.trendAndExtremes.zScore20 ?? 1) * 8)),
+      timestamp: nowSec,
+      currentPrice: roundPrice(currentPrice, precision),
+      precision,
+      currency: meta.currency,
+      change24hPct,
+      recentMovePct,
+      volumeSpikeRatio,
+      rsi14: rsiNow !== null ? Number(rsiNow.toFixed(1)) : null,
+      headline: `${symbol} 量化传感器异动观察 · ${telemetry.anomalyTriggers[0]}`,
+      summary: `上方最近阻力 ${topRes ? `${topRes.label} ${topRes.price.toFixed(precision)} (+${topRes.distancePct.toFixed(2)}%)` : '—'} · 下方最近支撑 ${topSup ? `${topSup.label} ${topSup.price.toFixed(precision)} (${topSup.distancePct.toFixed(2)}%)` : '—'}（仅观察提醒，无预设方向计划）`,
+      reasons: telemetry.anomalyTriggers.slice(0, 4),
+      actionLabel: '仅观察 · 交由 AI 双向研判',
     });
   }
 
@@ -4064,6 +4311,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
           ...sig.reasons,
         ].slice(0, 4);
         sig.actionLabel = '宏观静默暂停挂单';
+        sig.actionability = 'WATCH_ONLY';
         sig.severity = 'MEDIUM';
       }
       return true;
@@ -4080,12 +4328,12 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         isPullbackEntry &&
           strikeDistPct !== undefined &&
           strikeDistPct <= 0.35 &&
-          !equitySession.closed &&
-          !sig.negativeExpectancy
+          !equitySession.closed
       );
       const { plainSummary, checklist } = buildChecklistAndPlainSummary(sig);
       return {
         ...sig,
+        telemetry,
         strategyProfileId: strategyProfile?.id,
         strategyProfileName: strategyProfile?.name,
         strategySlot: strategyProfile?.slot,
@@ -4104,9 +4352,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         marketSessionNote: equitySession.note,
         inStrikeZone,
         strikeDistancePct: strikeDistPct,
-        severity: sig.negativeExpectancy
-          ? 'MEDIUM'
-          : inStrikeZone && sig.severity === 'MEDIUM'
+        severity:
+          inStrikeZone && sig.severity === 'MEDIUM'
             ? 'HIGH'
             : sig.severity,
       };
@@ -4118,6 +4365,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     addPlan,
     shortCandidate,
     longCandidate,
+    telemetry,
   };
 }
 
@@ -4128,6 +4376,10 @@ export interface StrategyChecklistSnapshot {
   currentPrice: number;
   signalFired: boolean;
   signalKind: RadarSignalItem['kind'] | 'WAIT_OBSERVE';
+  actionability: RadarSignalActionability;
+  direction: 'LONG' | 'SHORT' | 'NEUTRAL';
+  canPrefill: boolean;
+  canProject: boolean;
   score: number;
   plainSummary: string;
   checklist: RadarChecklistItem[];
@@ -4153,17 +4405,31 @@ export function buildStrategyChecklistSnapshot(
   const currentPrice = input.livePrice ?? lastCandle?.close ?? 0;
 
   if (topSignal) {
+    const actionability = resolveSignalActionability(topSignal);
+    const canPrefill = isSignalActionableForOrder(topSignal);
+    const canProject = Boolean(buildProjectionFromRadarSignal(topSignal));
+    const direction: 'LONG' | 'SHORT' | 'NEUTRAL' =
+      topSignal.signalDirection ??
+      (topSignal.tradeSetup?.direction === 'BUY'
+        ? 'LONG'
+        : topSignal.tradeSetup?.direction === 'SELL'
+          ? 'SHORT'
+          : 'NEUTRAL');
     return {
       symbol: input.symbol,
       timeframe: input.timeframe,
       strategyMode,
       currentPrice: topSignal.currentPrice,
-      signalFired: true,
+      signalFired: actionability === 'ACTIONABLE' || actionability === 'HOLDING_MANAGEMENT',
       signalKind: topSignal.kind,
+      actionability,
+      direction,
+      canPrefill,
+      canProject,
       score: topSignal.score,
       plainSummary: topSignal.plainSummary ?? topSignal.summary,
       checklist: topSignal.checklist ?? [],
-      tradeSetup: topSignal.tradeSetup,
+      tradeSetup: canProject ? topSignal.tradeSetup : undefined,
       strategyBenchmark: topSignal.strategyBenchmark,
     };
   }
@@ -4255,6 +4521,10 @@ export function buildStrategyChecklistSnapshot(
     currentPrice,
     signalFired: false,
     signalKind: 'WAIT_OBSERVE',
+    actionability: 'NO_TRADE',
+    direction: 'NEUTRAL',
+    canPrefill: false,
+    canProject: false,
     score: 0,
     plainSummary: `当前 ${input.symbol} (${input.timeframe}) 暂未满足「${strategyMode}」的高确定性触发条件，先空仓观察，等待更清晰的结构确认或回踩位置。`,
     checklist,
@@ -4336,6 +4606,7 @@ export function buildPortfolioRadarScan(input: PortfolioRadarScanInput): RadarSc
   const addPlans: AddPositionPlan[] = [];
   const shortCandidates: RadarRotationCandidate[] = [];
   const longCandidates: RadarRotationCandidate[] = [];
+  const telemetryBySymbol: Record<SymbolId, SymbolQuantTelemetry> = {};
 
   for (const item of items) {
     const symKey = item.symbol.toUpperCase();
@@ -4360,6 +4631,8 @@ export function buildPortfolioRadarScan(input: PortfolioRadarScanInput): RadarSc
       nowSec,
       overlayFlags: input.overlayFlags,
     });
+    telemetryBySymbol[item.symbol] = evalRes.telemetry;
+    telemetryBySymbol[symKey] = evalRes.telemetry;
     allSignals.push(...evalRes.signals);
     addPlans.push(evalRes.addPlan);
     if (evalRes.shortCandidate) shortCandidates.push(evalRes.shortCandidate);
@@ -4399,10 +4672,47 @@ export function buildPortfolioRadarScan(input: PortfolioRadarScanInput): RadarSc
     return aDist - bDist;
   });
 
+  // Enrich every signal with OpportunityQualityProfile (lifecycle, 6-bucket classification,
+  // PF/sample-count honesty, RS vs QQQ/SPY, ATR distance, same-symbol conflict & resonance).
+  const qqqItem = items.find((i) => i.symbol.toUpperCase() === 'QQQ.US' || i.symbol.toUpperCase().startsWith('QQQ'));
+  const spyItem = items.find((i) => i.symbol.toUpperCase() === 'SPY.US' || i.symbol.toUpperCase().startsWith('SPY'));
+  const benchmarkChange24hPct = {
+    qqq: qqqItem?.change24hPct ?? null,
+    spy: spyItem?.change24hPct ?? null,
+  };
+  const signalsBySymbol = new Map<string, RadarSignalItem[]>();
+  for (const s of allSignals) {
+    const key = s.symbol.toUpperCase();
+    const arr = signalsBySymbol.get(key) ?? [];
+    arr.push(s);
+    signalsBySymbol.set(key, arr);
+  }
+  const scanNowSec = nowSec ?? Math.floor(Date.now() / 1000);
+  for (const sig of allSignals) {
+    const profile = evaluateOpportunityQuality({
+      signal: sig,
+      benchmarkChange24hPct,
+      allSignalsForSymbol: signalsBySymbol.get(sig.symbol.toUpperCase()) ?? [],
+      nowSec: scanNowSec,
+    });
+    sig.opportunityProfile = profile;
+    // Enforce PF=0 / invalidated honesty: never present an invalidated or PF=0 signal as ACTIONABLE!
+    if (
+      profile.lifecycleState === 'INVALIDATED' &&
+      sig.kind !== 'REDUCE_RISK' &&
+      sig.kind !== 'PROFIT_PROTECT' &&
+      sig.actionability === 'ACTIONABLE'
+    ) {
+      sig.actionability = 'WATCH_ONLY';
+      sig.actionLabel = '已降级观察（样本/PF或结构未达标）';
+    }
+  }
+
   allSignals.sort(
     (a, b) =>
       Number(Boolean(a.marketClosed)) - Number(Boolean(b.marketClosed)) ||
-      Number(Boolean(a.negativeExpectancy)) - Number(Boolean(b.negativeExpectancy)) ||
+      (RADAR_BUCKET_META[a.opportunityProfile?.bucket ?? 'WAITING_PULLBACK']?.priority ?? 5) -
+        (RADAR_BUCKET_META[b.opportunityProfile?.bucket ?? 'WAITING_PULLBACK']?.priority ?? 5) ||
       Number(Boolean(b.inStrikeZone)) - Number(Boolean(a.inStrikeZone)) ||
       SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] ||
       b.score - a.score ||
@@ -4411,12 +4721,13 @@ export function buildPortfolioRadarScan(input: PortfolioRadarScanInput): RadarSc
 
   const reduceCount = allSignals.filter((s) => s.kind === 'REDUCE_RISK').length;
   const shortCount = shortCandidates.length;
-  const addReadyCount = allSignals.filter((s) => s.kind === 'ADD_ZONE_READY').length;
+  const longCount = longCandidates.length;
+  const anomalyCount = allSignals.filter((s) => s.kind === 'ANOMALY_MOVE').length;
 
   const summaryText =
     allSignals.length === 0
-      ? `已扫描 ${items.length} 个主流与持仓标的，当前暂无急跌或高置信度异动，继续保持自动盯盘。`
-      : `已扫描 ${items.length} 个标的：发现 ${reduceCount} 条持仓减仓预警 · ${shortCount} 个短线做空/对冲机会 · ${addReadyCount} 个临近加仓买点。`;
+      ? `已采集 ${items.length} 个主流与持仓标的量化传感器矩阵，当前暂无极值偏离或结构异动。`
+      : `已采集 ${items.length} 个标的多空传感器：持仓预警 ${reduceCount} · 多头结构 ${longCount} · 空头结构 ${shortCount} · 极值异动 ${anomalyCount}。`;
 
   return {
     scannedAt: Math.floor(Date.now() / 1000),
@@ -4427,5 +4738,6 @@ export function buildPortfolioRadarScan(input: PortfolioRadarScanInput): RadarSc
     rotationShortCandidates: shortCandidates.slice(0, 6),
     rotationLongCandidates: longCandidates.slice(0, 6),
     summaryText,
+    telemetryBySymbol,
   };
 }

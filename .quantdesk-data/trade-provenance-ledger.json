@@ -1,5 +1,54 @@
 {
   "version": 1,
-  "updatedAt": 1797268244,
-  "records": []
+  "updatedAt": 1797432767,
+  "records": [
+    {
+      "id": "PRV-tq5800-jqqa",
+      "clientOrderId": "qdp_ict_1h_ORCL_tq58002nkc",
+      "exchangeOrderId": "420137681",
+      "symbol": "ORCL/USDT:PERP",
+      "normalizedBaseAsset": "ORCL",
+      "marketType": "FUTURES",
+      "positionSide": "LONG",
+      "executionMode": "LIVE",
+      "status": "OPEN",
+      "strategyMode": "ICT_PRICE_ACTION",
+      "strategyName": "纯 ICT 价格行为策略",
+      "boundTimeframe": "1h",
+      "strategyParamsSnapshot": {
+        "strategyMode": "ICT_PRICE_ACTION",
+        "fastPeriod": 9,
+        "slowPeriod": 26,
+        "maType": "EMA",
+        "stopLossPct": 2.2,
+        "takeProfitPct": 5.5,
+        "ictSwingLookback": 3,
+        "htfTrendFilterEnabled": false
+      },
+      "entryReasonSummary": "趋势转多但当前处于溢价高位（不宜追高），已自动将限价买点下移至 ICT 看涨 FVG 失衡缺口回踩位（111.02），近期看涨 CHoCH/BOS 结构低点下方防守 108.49，分批止盈 TP1 113.95 (1.16R · 上方空头订单块(空OB)下沿前落袋) / TP2 115.72 (1.86R · 综合 1.51R)。",
+      "convictionScore": 51,
+      "backtestWinRateAtEntry": 33.7,
+      "backtestPfAtEntry": 1.26,
+      "plannedEntryPrice": 111.79,
+      "filledEntryPrice": null,
+      "quantity": 26.09,
+      "leverage": 3,
+      "plannedStopLoss": 111.49,
+      "plannedTp1": 113.65,
+      "plannedTp2": null,
+      "invalidationPrice": 111.49,
+      "plannedRiskUsd": 7.83,
+      "plannedRr": 6.2,
+      "hasExchangeStopLoss": true,
+      "hasExchangeTakeProfit": true,
+      "maxValidBars": 24,
+      "origin": "AUTO_IMPRINT",
+      "createdAt": 1797432768,
+      "updatedAt": 1797432767,
+      "closedAt": null,
+      "exitPrice": null,
+      "realizedPnlUsd": null,
+      "realizedRMultiple": null
+    }
+  ]
 }

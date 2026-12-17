@@ -19,6 +19,7 @@ import type {
   ExchangeId,
   ExecutionMode,
   MarketType,
+  OrderPlanRecord,
   OrderRecord,
   ProvenanceHealthReport,
   StrategyMode,
@@ -68,6 +69,8 @@ interface OrderBlotterCenterProps {
   onRestoreView: (provenance: TradeStrategyProvenance, overrideEntryPrice?: number) => void;
   onOpenBindModal: (target: BindStrategyTarget) => void;
   onSelectSymbol: (symbol: SymbolId) => void;
+  orderPlans?: OrderPlanRecord[];
+  onInspectPlan?: (plan: OrderPlanRecord) => void;
 }
 
 function fmtPrice(v: number | null | undefined): string {
@@ -102,6 +105,8 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
   onRestoreView,
   onOpenBindModal,
   onSelectSymbol,
+  orderPlans = [],
+  onInspectPlan,
 }) => {
   const [subView, setSubView] = useState<'open' | 'journal'>('open');
   const [strategyFilter, setStrategyFilter] = useState<StrategyMode | 'ALL' | 'UNTRACKED'>('ALL');
@@ -466,7 +471,8 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
                                   : 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
                               }`}
                             >
-                              {row.orderSubType.includes('STOP') ? '止损条件单' : '止盈条件单'} ({row.orderSubType})
+                              {row.orderSubType.includes('STOP') ? 'Algo 止损' : 'Algo 止盈'} ({row.orderSubType})
+                              {row.exchangeOrderId ? ` #${row.exchangeOrderId.slice(-6)}` : ''}
                             </span>
                           )}
                           <span className="font-mono tabular-nums text-[var(--qd-text-muted)]">
@@ -582,6 +588,34 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
                               绑定策略
                             </button>
                           )}
+                          {onInspectPlan &&
+                            (() => {
+                              const matchedPlan = orderPlans.find(
+                                (p) =>
+                                  p.entryLegs.some(
+                                    (l) =>
+                                      (row.exchangeOrderId && l.exchangeOrderId === row.exchangeOrderId) ||
+                                      (row.clientOrderId && l.clientOrderId === row.clientOrderId)
+                                  ) ||
+                                  p.protectiveLegs.some(
+                                    (l) =>
+                                      (row.exchangeOrderId &&
+                                        (l.algoId === row.exchangeOrderId ||
+                                          l.exchangeOrderId === row.exchangeOrderId)) ||
+                                      (row.clientOrderId && l.clientAlgoId === row.clientOrderId)
+                                  )
+                              );
+                              if (!matchedPlan) return null;
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => onInspectPlan(matchedPlan)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border border-sky-500/35 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                                >
+                                  计划详情
+                                </button>
+                              );
+                            })()}
 
                           {(row.canCancelLive || row.canCancelPaper) && (
                             <button

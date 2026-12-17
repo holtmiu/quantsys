@@ -1,0 +1,24 @@
+{
+  "workerId": "usdm_worker_2804_32d0ee",
+  "pid": 2804,
+  "mode": "EMBEDDED",
+  "running": true,
+  "startedAtMs": 1797438567053,
+  "lastHeartbeatAtMs": 1797438607105,
+  "lastHeartbeatUtc": "2026-12-16 16:30:07 UTC",
+  "lastHeartbeatBeijing": "2026-12-17 00:30:07 CST (UTC+8)",
+  "wsConnected": false,
+  "wsReconnectCount": 0,
+  "overallDataQuality": "LIVE",
+  "watchedContracts": [],
+  "activeAlertCount": 0,
+  "contracts": {},
+  "outboxSummary": {
+    "pending": 0,
+    "retrying": 0,
+    "sent": 0,
+    "failed": 0,
+    "skippedUnconfigured": 0
+  },
+  "tradingWriteCapability": false
+}

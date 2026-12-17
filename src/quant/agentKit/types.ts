@@ -3,20 +3,37 @@ import type {
   ExecutionMode,
   OrderSide,
   OrderType,
+  RadarSignalActionability,
   StrategyMode,
   SymbolId,
+  TargetDerivationKind,
   Timeframe,
 } from '../types.ts';
 
 export type AgentToolTier = 1 | 2 | 3;
 
 export type AgentProviderId =
-  | 'gemini'
+  | 'codex'
   | 'anthropic'
   | 'openai'
+  | 'openai_compatible'
+  | 'anthropic_compatible'
+  | 'gemini'
   | 'deepseek'
   | 'openrouter'
-  | 'ollama';
+  | 'ollama'
+  | (string & {});
+
+export type AgentProviderCategory =
+  | 'CODEX_OPENAI'
+  | 'ANTHROPIC'
+  | 'CUSTOM_COMPATIBLE'
+  | 'CLOUD_MULTI'
+  | 'LOCAL_BRIDGE';
+
+export type AgentWireApiMode = 'auto' | 'responses' | 'chat';
+
+export type AgentReasoningEffort = 'auto' | 'low' | 'medium' | 'high';
 
 export interface AgentProviderModelOption {
   id: string;
@@ -28,17 +45,49 @@ export interface AgentProviderCatalogItem {
   id: AgentProviderId;
   name: string;
   shortLabel: string;
+  category?: AgentProviderCategory;
+  protocolLabel?: string;
   configured: boolean;
   isLocal?: boolean;
+  isDynamicCustom?: boolean;
+  supportsWireApiSwitch?: boolean;
+  supportsReasoningEffort?: boolean;
+  supportsModelDiscovery?: boolean;
+  defaultWireApi?: AgentWireApiMode;
   defaultModel: string;
   models: AgentProviderModelOption[];
   envVarHint: string;
+  requiredEnvVars?: string[];
+  optionalEnvVars?: string[];
+  missingEnvVars: string[];
   baseUrl?: string;
+  endpointHost?: string;
+  notes?: string;
+}
+
+export interface AgentProviderModelsResult {
+  providerId: AgentProviderId;
+  ok: boolean;
+  source: 'live-api' | 'catalog-fallback';
+  models: AgentProviderModelOption[];
+  message?: string;
+}
+
+export interface AgentProviderTestResult {
+  providerId: AgentProviderId;
+  ok: boolean;
+  latencyMs: number;
+  endpointHost: string;
+  missingEnvVars?: string[];
+  discoveredModelCount?: number;
+  sampleModels?: string[];
+  message: string;
 }
 
 export type ContextChipKey =
   | 'symbol_tf'
   | 'strategy'
+  | 'sa_sentiment'
   | 'selected_region'
   | 'order_ticket'
   | 'portfolio';
@@ -78,6 +127,8 @@ export interface AmbientOpenOrderSummary {
   quantity: number;
   marketType?: 'SPOT' | 'FUTURES';
   executionChannel?: string;
+  isStopLoss?: boolean;
+  isTakeProfit?: boolean;
 }
 
 export interface AmbientPositionSummary {
@@ -85,8 +136,49 @@ export interface AmbientPositionSummary {
   side: 'LONG' | 'SHORT';
   quantity: number;
   avgEntryPrice: number;
+  marketValueUsd?: number;
+  leverage?: number;
+  hasStopLoss?: boolean;
+  stopLossPrice?: number | null;
+  sectorTag?: string;
   unrealizedPnlUsd?: number;
   unrealizedPnlPct?: number;
+}
+
+export interface AmbientTelemetrySummary {
+  dealingRangePct: number;
+  zone: 'PREMIUM' | 'EQUILIBRIUM' | 'DISCOUNT';
+  ictBias: 'BULLISH' | 'BEARISH' | 'RANGING';
+  maAlignment: 'BULLISH' | 'BEARISH' | 'MIXED';
+  zScore20: number | null;
+  zScoreLabel: string;
+  keltnerState: 'ABOVE_UPPER' | 'BELOW_LOWER' | 'INSIDE';
+  pocPrice: number | null;
+  nearestResistance?: { label: string; price: number; distancePct: number } | null;
+  nearestSupport?: { label: string; price: number; distancePct: number } | null;
+  anomalyTriggers: string[];
+}
+
+export interface AmbientStrategyMatrixSummaryItem {
+  strategyMode: StrategyMode;
+  shortName: string;
+  instantState: 'LONG' | 'SHORT' | 'NEUTRAL';
+  longWinRatePct: number;
+  longProfitFactor: number;
+  shortWinRatePct: number;
+  shortProfitFactor: number;
+}
+
+export interface AmbientSentimentSummary {
+  eventCount: number;
+  saCompositeScore: number | null;
+  fundingRatePct?: number | null;
+  oiChangePct24h?: number | null;
+  topHeadlines: Array<{
+    title: string;
+    polarity: 'BULLISH' | 'NEUTRAL' | 'BEARISH';
+    isOpinion?: boolean;
+  }>;
 }
 
 export interface AmbientWorkspaceContext {
@@ -106,7 +198,14 @@ export interface AmbientWorkspaceContext {
     winRatePct?: number;
     profitFactor?: number;
     totalTrades?: number;
+    longWinRatePct?: number;
+    longProfitFactor?: number;
+    shortWinRatePct?: number;
+    shortProfitFactor?: number;
   };
+  telemetrySummary?: AmbientTelemetrySummary | null;
+  strategyMatrixSummary?: AmbientStrategyMatrixSummaryItem[];
+  sentimentSummary?: AmbientSentimentSummary | null;
   selectedRegion?: Pick<
     ChartSelectedRegion,
     'barCount' | 'openPrice' | 'closePrice' | 'highPrice' | 'lowPrice' | 'priceChangePct' | 'rangePct'
@@ -116,6 +215,10 @@ export interface AmbientWorkspaceContext {
     totalEquityUsd: number;
     availableCashUsd: number;
     futuresCashUsd: number;
+    totalEffectiveLeverage?: number;
+    futuresNotionalUsd?: number;
+    nakedPositionCount?: number;
+    sectorConcentrationNote?: string;
     positions: AmbientPositionSummary[];
     openOrders: AmbientOpenOrderSummary[];
   };
@@ -124,16 +227,62 @@ export interface AmbientWorkspaceContext {
     kind: string;
     score: number;
     plainSummary: string;
+    actionability?: RadarSignalActionability;
+    direction?: 'LONG' | 'SHORT' | 'NEUTRAL';
     entryPrice?: number;
     stopLossPrice?: number;
     tp1Price?: number;
     tp2Price?: number;
+    tp1Source?: TargetDerivationKind;
+    tp2Source?: TargetDerivationKind;
     riskRewardRatio?: number;
   } | null;
   enabledChips?: ContextChipKey[];
 }
 
+export type ProposedActionType =
+  | 'LONG'
+  | 'SHORT'
+  | 'REDUCE'
+  | 'HEDGE_SHORT'
+  | 'PROTECT_SL'
+  | 'WAIT'
+  | 'WATCH_ONLY'
+  | 'NO_TRADE';
+
+export interface ProposedActionCardPayload {
+  symbol: SymbolId;
+  timeframe: Timeframe;
+  actionType: ProposedActionType;
+  actionability?: RadarSignalActionability;
+  canPrefill?: boolean;
+  canProject?: boolean;
+  title: string;
+  thesisSummary: string;
+  bullEvidence: string[];
+  bearEvidence: string[];
+  catalystSummary?: string;
+  portfolioNote?: string;
+  orderType?: OrderType;
+  entryPrice?: number;
+  stopLossPrice?: number;
+  tp1Price?: number;
+  tp2Price?: number;
+  tp1Source?: TargetDerivationKind;
+  tp2Source?: TargetDerivationKind;
+  recommendedQty?: number;
+  leverage?: number;
+  riskBudgetPct?: number;
+  maxStopLossUsd?: number;
+  blendedRr?: number;
+  postOrderAccountLeverage?: number;
+}
+
 export type AgentUiDirective =
+  | {
+      type: 'PROPOSE_ACTION_CARD';
+      payload: ProposedActionCardPayload;
+    }
   | {
       type: 'PROJECT_PLAN_ON_CHART';
       payload: {
@@ -145,6 +294,8 @@ export type AgentUiDirective =
         stopLossPrice: number;
         tp1Price?: number;
         tp2Price?: number;
+        tp1Source?: TargetDerivationKind;
+        tp2Source?: TargetDerivationKind;
         targetPrice: number;
         riskRewardRatio: number;
         entryMode?: 'DIRECT' | 'PULLBACK_LIMIT' | 'MOMENTUM_BREAKOUT';
@@ -164,6 +315,7 @@ export type AgentUiDirective =
         takeProfit2Price?: number;
         leverage?: number;
         riskBudgetPct?: number;
+        actionability?: RadarSignalActionability;
         reason: string;
       };
     }

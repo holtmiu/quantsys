@@ -14,6 +14,8 @@ import {
 import { SYMBOLS, getSymbolMeta } from '../quant/marketGenerator';
 import { normalizeVenueOrder } from '../quant/venues';
 import { SentimentGatewaySection } from './SentimentGatewaySection';
+import { AiModelGatewaySection } from './AiModelGatewaySection';
+import { AlertNotificationSettingsSection } from './AlertNotificationSettingsSection';
 import type {
   ExchangeAdapterInfo,
   ExchangeId,
@@ -34,12 +36,13 @@ interface ExchangeGatewayViewProps {
   executionStatus: ExecutionStatusPayload | null;
   sentimentProviders: SentimentProviderInfo[];
   enabledSentimentProviders: SentimentProviderId[];
-  initialSubTab?: 'venues' | 'sentiment';
+  initialSubTab?: 'venues' | 'sentiment' | 'ai_models' | 'alerts_push';
   onSelectExchange: (id: ExchangeId) => void;
   onToggleSentimentProvider: (id: SentimentProviderId) => void;
   onRefreshStatus: () => void;
   onAccountSynced?: (snapshot: LiveAccountSnapshot) => void;
   onJumpToTerminal: () => void;
+  onOpenAgentDrawer?: () => void;
 }
 
 const CATEGORY_LABELS: Record<'ALL' | VenueCategory, string> = {
@@ -92,8 +95,9 @@ export function ExchangeGatewayView({
   onRefreshStatus,
   onAccountSynced,
   onJumpToTerminal,
+  onOpenAgentDrawer,
 }: ExchangeGatewayViewProps) {
-  const [gatewayTab, setGatewayTab] = useState<'venues' | 'sentiment'>(initialSubTab);
+  const [gatewayTab, setGatewayTab] = useState<'venues' | 'sentiment' | 'ai_models' | 'alerts_push'>(initialSubTab);
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | VenueCategory>('ALL');
   const [testingVenue, setTestingVenue] = useState<ExchangeId | null>(null);
   const [syncingVenue, setSyncingVenue] = useState<ExchangeId | null>(null);
@@ -204,10 +208,10 @@ export function ExchangeGatewayView({
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#1E222C] pb-5">
           <div className="space-y-1.5">
             <h1 className="text-xl font-semibold text-white tracking-tight">
-              统一接入网关（交易所 / 券商执行 + 舆情新闻 API）
+              统一接入网关（交易所执行 · AI 模型与 Agent · 舆情新闻 API）
             </h1>
             <p className="text-xs text-neutral-400 max-w-3xl leading-relaxed">
-              同一接入层同时屏蔽多市场交易通道（Binance / OKX / Bybit / Alpaca / IBKR / 富途 / QMT / CTP）与多源舆情新闻 API（Seeking Alpha / Finnhub / Alpha Vantage / CryptoPanic / NewsAPI / Benzinga / 自定义 RSS）的协议差异。
+              同一接入层集中管理多市场交易通道（Binance / OKX / Bybit / Alpaca / IBKR / 富途 / QMT / CTP）、自有 AI 模型引擎（OpenAI Codex / Anthropic Claude / 自定义兼容中转 / MCP）与多源舆情新闻 API。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -221,7 +225,7 @@ export function ExchangeGatewayView({
                 role="tab"
                 aria-selected={gatewayTab === 'venues'}
                 onClick={() => setGatewayTab('venues')}
-                className={`px-3 py-1.5 rounded text-xs transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded text-xs transition-colors whitespace-nowrap cursor-pointer ${
                   gatewayTab === 'venues'
                     ? 'bg-[#2563EB] text-white font-medium'
                     : 'text-neutral-400 hover:text-white'
@@ -232,9 +236,23 @@ export function ExchangeGatewayView({
               <button
                 type="button"
                 role="tab"
+                data-testid="gateway-tab-ai-models"
+                aria-selected={gatewayTab === 'ai_models'}
+                onClick={() => setGatewayTab('ai_models')}
+                className={`px-3 py-1.5 rounded text-xs transition-colors whitespace-nowrap cursor-pointer ${
+                  gatewayTab === 'ai_models'
+                    ? 'bg-sky-600 text-white font-medium'
+                    : 'text-neutral-400 hover:text-white'
+                }`}
+              >
+                AI 模型与 Agent 引擎
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={gatewayTab === 'sentiment'}
                 onClick={() => setGatewayTab('sentiment')}
-                className={`px-3 py-1.5 rounded text-xs transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded text-xs transition-colors whitespace-nowrap cursor-pointer ${
                   gatewayTab === 'sentiment'
                     ? 'bg-purple-600 text-white font-medium'
                     : 'text-neutral-400 hover:text-white'
@@ -242,11 +260,25 @@ export function ExchangeGatewayView({
               >
                 舆情与新闻 API ({sentimentProviders.length})
               </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="gateway-tab-alerts-push"
+                aria-selected={gatewayTab === 'alerts_push'}
+                onClick={() => setGatewayTab('alerts_push')}
+                className={`px-3 py-1.5 rounded text-xs transition-colors whitespace-nowrap cursor-pointer ${
+                  gatewayTab === 'alerts_push'
+                    ? 'bg-emerald-600 text-white font-medium'
+                    : 'text-neutral-400 hover:text-white'
+                }`}
+              >
+                服务端提醒与推送
+              </button>
             </div>
             <button
               type="button"
               onClick={onRefreshStatus}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-[#272C3A] text-neutral-300 hover:text-white hover:bg-[#171B24] transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-[#272C3A] text-neutral-300 hover:text-white hover:bg-[#171B24] transition-colors whitespace-nowrap cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               <span>刷新凭据状态</span>
@@ -254,13 +286,17 @@ export function ExchangeGatewayView({
           </div>
         </div>
 
-        {gatewayTab === 'sentiment' ? (
+        {gatewayTab === 'ai_models' ? (
+          <AiModelGatewaySection onOpenAgentDrawer={onOpenAgentDrawer} />
+        ) : gatewayTab === 'sentiment' ? (
           <SentimentGatewaySection
             providers={sentimentProviders}
             enabledProviders={enabledSentimentProviders}
             onToggleProvider={onToggleSentimentProvider}
             onJumpToTerminal={onJumpToTerminal}
           />
+        ) : gatewayTab === 'alerts_push' ? (
+          <AlertNotificationSettingsSection />
         ) : (
         <>
         {/* Live Trading Arming & Secrets Configuration Checklist */}

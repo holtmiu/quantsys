@@ -90,12 +90,12 @@ describe('PAPI Conditional Orders Sync, Cancel, Perp Trades & Safe Standalone Pr
           { status: 200 }
         );
       }
-      if (url.includes('/papi/v1/um/conditional/order')) {
-        if (url.includes('strategyType=STOP_MARKET')) {
-          return new Response(JSON.stringify({ strategyId: 77001, strategyType: 'STOP_MARKET' }), { status: 200 });
+      if (url.includes('/papi/v1/um/algo/order')) {
+        if (url.includes('type=STOP_MARKET') && url.includes('algoType=CONDITIONAL')) {
+          return new Response(JSON.stringify({ algoId: 77001, algoStatus: 'NEW', type: 'STOP_MARKET' }), { status: 200 });
         }
-        if (url.includes('strategyType=TAKE_PROFIT_MARKET')) {
-          return new Response(JSON.stringify({ strategyId: 77002, strategyType: 'TAKE_PROFIT_MARKET' }), { status: 200 });
+        if (url.includes('type=TAKE_PROFIT_MARKET') && url.includes('algoType=CONDITIONAL')) {
+          return new Response(JSON.stringify({ algoId: 77002, algoStatus: 'NEW', type: 'TAKE_PROFIT_MARKET' }), { status: 200 });
         }
       }
       return new Response(JSON.stringify({ code: -404, msg: 'unexpected' }), { status: 404 });
@@ -116,17 +116,18 @@ describe('PAPI Conditional Orders Sync, Cancel, Perp Trades & Safe Standalone Pr
     assert.equal(res.ok, true);
     assert.equal(res.stopLossOrderId, '77001');
     assert.equal(res.takeProfitOrderId, '77002');
+    assert.equal(res.protectionVerified, true);
     assert.ok(
-      capturedUrls.some((u) => u.includes('/papi/v1/um/conditional/order') && u.includes('strategyType=STOP_MARKET') && u.includes('reduceOnly=true')),
-      'Must submit PAPI STOP_MARKET conditional order with reduceOnly=true'
+      capturedUrls.some((u) => u.includes('/papi/v1/um/algo/order') && u.includes('algoType=CONDITIONAL') && u.includes('type=STOP_MARKET') && u.includes('triggerPrice=347.5') && u.includes('reduceOnly=true')),
+      'Must submit PAPI Algo STOP_MARKET order with algoType=CONDITIONAL, triggerPrice and reduceOnly=true'
     );
     assert.ok(
-      capturedUrls.some((u) => u.includes('/papi/v1/um/conditional/order') && u.includes('strategyType=TAKE_PROFIT_MARKET') && u.includes('reduceOnly=true')),
-      'Must submit PAPI TAKE_PROFIT_MARKET conditional order with reduceOnly=true'
+      capturedUrls.some((u) => u.includes('/papi/v1/um/algo/order') && u.includes('algoType=CONDITIONAL') && u.includes('type=TAKE_PROFIT_MARKET') && u.includes('triggerPrice=362') && u.includes('reduceOnly=true')),
+      'Must submit PAPI Algo TAKE_PROFIT_MARKET order with algoType=CONDITIONAL, triggerPrice and reduceOnly=true'
     );
   });
 
-  it('fetchLiveAccountSnapshot syncs PAPI /papi/v1/um/conditional/openOrders into openOrders with STOP_MARKET metadata', async () => {
+  it('fetchLiveAccountSnapshot syncs PAPI /papi/v1/um/algo/openAlgoOrders into openOrders with STOP_MARKET metadata', async () => {
     const mockFetch: typeof fetch = async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('/api/v3/account')) {
@@ -163,20 +164,22 @@ describe('PAPI Conditional Orders Sync, Cancel, Perp Trades & Safe Standalone Pr
       if (url.includes('/papi/v1/um/openOrders')) {
         return new Response(JSON.stringify([]), { status: 200 });
       }
-      if (url.includes('/papi/v1/um/conditional/openOrders')) {
+      if (url.includes('/papi/v1/um/algo/openAlgoOrders')) {
         return new Response(
           JSON.stringify([
             {
-              strategyId: 881234,
+              algoId: 881234,
+              clientAlgoId: 'qda_SL_ANT_test1',
+              algoType: 'CONDITIONAL',
               symbol: 'ANTUSDT',
               side: 'SELL',
               positionSide: 'BOTH',
-              strategyType: 'STOP_MARKET',
-              stopPrice: '126.80',
-              origQty: '22.98',
+              orderType: 'STOP_MARKET',
+              triggerPrice: '126.80',
+              quantity: '22.98',
               reduceOnly: true,
-              strategyStatus: 'NEW',
-              bookTime: 1765000000000,
+              algoStatus: 'NEW',
+              createTime: 1765000000000,
             },
           ]),
           { status: 200 }
@@ -188,15 +191,17 @@ describe('PAPI Conditional Orders Sync, Cancel, Perp Trades & Safe Standalone Pr
     const snap = await fetchLiveAccountSnapshot('binance', TEST_ENV, mockFetch);
     assert.equal(snap.ok, true);
     const cond = (snap.openOrders ?? []).find((o) => o.exchangeOrderId === '881234');
-    assert.ok(cond, 'PAPI conditional STOP_MARKET order must be present in openOrders');
+    assert.ok(cond, 'PAPI Algo STOP_MARKET order must be present in openOrders');
     assert.equal(cond!.symbol, 'ANT/USDT:PERP');
     assert.equal(cond!.isConditional, true);
+    assert.equal(cond!.algoId, '881234');
     assert.equal(cond!.orderSubType, 'STOP_MARKET');
+    assert.equal(cond!.triggerPrice, 126.8);
     assert.equal(cond!.stopPrice, 126.8);
     assert.equal(cond!.reduceOnly, true);
   });
 
-  it('cancelUnifiedOrder falls back to DELETE /papi/v1/um/conditional/order with strategyId for PAPI conditional orders', async () => {
+  it('cancelUnifiedOrder falls back to DELETE /papi/v1/um/algo/order with algoId for PAPI conditional orders', async () => {
     const calledPaths: string[] = [];
     const mockFetch: typeof fetch = async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -204,8 +209,8 @@ describe('PAPI Conditional Orders Sync, Cancel, Perp Trades & Safe Standalone Pr
       if (url.includes('/papi/v1/um/order?')) {
         return new Response(JSON.stringify({ code: -2011, msg: 'Unknown order sent.' }), { status: 400 });
       }
-      if (url.includes('/papi/v1/um/conditional/order?') && url.includes('strategyId=881234')) {
-        return new Response(JSON.stringify({ strategyId: 881234, strategyStatus: 'CANCELED' }), { status: 200 });
+      if (url.includes('/papi/v1/um/algo/order?') && url.includes('algoId=881234')) {
+        return new Response(JSON.stringify({ algoId: 881234, algoStatus: 'CANCELED' }), { status: 200 });
       }
       return new Response(JSON.stringify({ code: -404, msg: 'not found' }), { status: 404 });
     };
@@ -219,7 +224,7 @@ describe('PAPI Conditional Orders Sync, Cancel, Perp Trades & Safe Standalone Pr
       fetchImpl: mockFetch,
     });
     assert.equal(res.ok, true);
-    assert.ok(calledPaths.some((u) => u.includes('/papi/v1/um/conditional/order') && u.includes('strategyId=881234')));
+    assert.ok(calledPaths.some((u) => u.includes('/papi/v1/um/algo/order') && u.includes('algoId=881234')));
   });
 
   it('fetchVenueSymbolTrades queries /papi/v1/um/userTrades for :PERP symbols and returns futures fills', async () => {

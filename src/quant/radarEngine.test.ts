@@ -991,7 +991,7 @@ test('evaluateSymbolRadar wires evaluateDerivativesAndNewsOverlay to enforce vet
   });
   assert.ok(normalShort.shortCandidate, 'Baseline bearish rebound should emit shortCandidate');
 
-  // Deep negative funding (-0.02%) -> crowded shorts squeeze risk -> MUST vetoShort!
+  // Deep negative funding (-0.02%) -> Quant-as-Sensors keeps shortCandidate alive as rebound PULLBACK_LIMIT above spot + tags CROWDED_SHORTS_FUNDING!
   const squeezedShort = evaluateSymbolRadar({
     symbol: 'BTC/USDT',
     timeframe: '1h',
@@ -1016,10 +1016,24 @@ test('evaluateSymbolRadar wires evaluateDerivativesAndNewsOverlay to enforce vet
       topTraderLongShortRatio: 0.85,
     },
   });
-  assert.equal(
+  assert.ok(
     squeezedShort.shortCandidate,
-    null,
-    'Deep negative funding (-0.02%) must activate overlay vetoShort inside evaluateSymbolRadar'
+    'Quant-as-Sensors must never artificially delete shortCandidate on negative funding'
+  );
+  assert.equal(
+    squeezedShort.shortCandidate.entryMode,
+    'PULLBACK_LIMIT',
+    'Crowded negative funding must convert short into a safer rebound PULLBACK_LIMIT above spot'
+  );
+  assert.ok(
+    squeezedShort.shortCandidate.entryPrice > 92850,
+    'Rebound limit short entry must sit strictly above spot'
+  );
+  assert.ok(
+    squeezedShort.telemetry.derivativesAndMicrostructure.featureTags.some(
+      (t) => t.code === 'CROWDED_SHORTS_FUNDING'
+    ),
+    'Expected CROWDED_SHORTS_FUNDING objective feature tag in SymbolQuantTelemetry'
   );
 
   // 2) Bullish equilibrium setup with overheated positive funding (+0.045%) + surging OI -> MUST enforce vetoChaseLong (PULLBACK_LIMIT)!

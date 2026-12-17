@@ -126,6 +126,21 @@ function createDeterministicDeps(ambient = createSampleAmbientContext()): QuantT
       ok: true,
       message: `Mock canceled ${symbol} #${orderId}`,
     }),
+    searchLiveWeb: async ({ query, symbol }) => ({
+      ok: true,
+      provider: 'mock-live-search',
+      queryUsed: `${symbol ?? ''} ${query}`.trim(),
+      synthesizedSummary: 'Anthropic 3.03亿股锁定期明日解禁（约369亿美元），华尔街20家投行今日首予买入评级。',
+      hits: [
+        {
+          title: 'Anthropic Lockup Expiration & Wall Street Initiation',
+          url: 'https://example.com/anthropic-lockup',
+          snippet: '303M shares unlock tomorrow while Morgan Stanley initiates Overweight.',
+          source: 'MarketWire',
+        },
+      ],
+      fetchedAt: Math.floor(Date.now() / 1000),
+    }),
   };
 }
 
@@ -195,9 +210,9 @@ describe('Module 1: Strategy Benchmark & Mode-Specific Radar Checklist', () => {
   });
 });
 
-describe('Module 2: QuantDesk AgentKit Context & 11 Tiered Tools', () => {
-  it('registers exactly 11 standardized tools across Tiers 1-3', () => {
-    assert.equal(QUANT_TOOL_NAMES.length, 11);
+describe('Module 2: QuantDesk AgentKit Context & 17 Tiered AI CIO Tools', () => {
+  it('registers all 17 standardized tools across Tiers 1-3 (11 core + 6 AI CIO tools)', () => {
+    assert.equal(QUANT_TOOL_NAMES.length, 17);
   });
 
   it('keeps buildAmbientWorkspaceContext compact (< 500 tokens) and honors chip toggles', () => {
@@ -332,6 +347,80 @@ describe('Module 2: QuantDesk AgentKit Context & 11 Tiered Tools', () => {
     );
     assert.equal(approved.ok, true);
     assert.equal(approved.data.status, 'CANCELED');
+  });
+
+  it('executes all 6 AI CIO holistic tools (telemetry, local sentiment, live web search, portfolio exposure, simulate_trade_plan, propose_action_card)', async () => {
+    const deps = createDeterministicDeps();
+
+    const telem = await executeQuantTool(
+      'get_quant_telemetry',
+      { symbol: 'ANT/USDT:PERP', timeframes: ['15m', '4h'] },
+      deps
+    );
+    assert.equal(telem.ok, true);
+    assert.ok(telem.data.byTimeframe);
+
+    const localSent = await executeQuantTool(
+      'get_local_sentiment_and_derivatives',
+      { symbol: 'ANT/USDT:PERP' },
+      deps
+    );
+    assert.equal(localSent.ok, true);
+
+    const webRes = await executeQuantTool(
+      'search_live_macro_and_catalysts',
+      { query: 'Anthropic lockup expiration', symbol: 'ANT/USDT:PERP', focus: 'LOCKUP_AND_SUPPLY' },
+      deps
+    );
+    assert.equal(webRes.ok, true);
+    assert.ok(String(webRes.data.synthesizedSummary).includes('369亿'));
+
+    const port = await executeQuantTool(
+      'get_portfolio_context',
+      { includeOpenOrders: true },
+      deps
+    );
+    assert.equal(port.ok, true);
+    assert.equal(port.data.totalEquityUsd, 10000);
+    assert.ok(typeof port.data.totalEffectiveLeverage === 'number');
+
+    const simShort = await executeQuantTool(
+      'simulate_trade_plan',
+      {
+        symbol: 'ANT/USDT:PERP',
+        side: 'SHORT',
+        entryPrice: 128.0,
+        stopLossPrice: 130.5,
+        tp1Price: 123.0,
+        tp2Price: 118.5,
+        riskBudgetPct: 1.0,
+        leverage: 2,
+      },
+      deps
+    );
+    assert.equal(simShort.ok, true);
+    assert.equal(simShort.data.direction, 'SHORT');
+    assert.ok(Number(simShort.data.postOrderAccountLeverage) > 0);
+
+    const card = await executeQuantTool(
+      'propose_action_card',
+      {
+        symbol: 'ANT/USDT:PERP',
+        timeframe: '15m',
+        actionType: 'PROTECT_SL',
+        title: '解禁前夜保护浮盈：上移止损至成本上方 $126.80',
+        thesisSummary: '优先保住现有浮盈，在 $126.80 挂保本止损并于 $128.20 分批止盈。',
+        bullEvidence: ['20家华尔街投行首予看多研报支撑短线情绪'],
+        bearEvidence: ['明日 3.03 亿股（约 $369 亿）解禁抛压且头顶 $128.27 强阻力'],
+        catalystSummary: 'Anthropic 明日 3.03 亿股锁定期解禁',
+        entryPrice: 126.65,
+        stopLossPrice: 126.8,
+        tp1Price: 128.2,
+      },
+      deps
+    );
+    assert.equal(card.ok, true);
+    assert.equal(card.uiDirective?.type, 'PROPOSE_ACTION_CARD');
   });
 });
 

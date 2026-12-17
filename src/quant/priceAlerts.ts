@@ -260,78 +260,231 @@ export function rearmPriceAlert(
 }
 
 /**
- * Converts a RadarSignalItem into a clean TradingView-style chart projection payload.
- * Returns null if the signal lacks numeric entry/SL/target levels.
+ * Resolves the canonical actionability of a radar signal.
+ * - `ANOMALY_MOVE` is ALWAYS `WATCH_ONLY` (never an executable directional trade plan).
+ * - `NO_TRADE` / `WATCH_ONLY` explicitly marked on the signal are preserved.
+ * - `REDUCE_RISK` / `PROFIT_PROTECT` with holding context are `HOLDING_MANAGEMENT`.
+ * - Directional signals without a valid `tradeSetup` downgrade to `WATCH_ONLY`.
+ */
+export function resolveSignalActionability(
+  signal: RadarSignalItem | null | undefined
+): 'ACTIONABLE' | 'HOLDING_MANAGEMENT' | 'WATCH_ONLY' | 'NO_TRADE' {
+  if (!signal) return 'NO_TRADE';
+  if (signal.actionability === 'NO_TRADE' || signal.actionability === 'WATCH_ONLY') {
+    return signal.actionability;
+  }
+  if (signal.kind === 'ANOMALY_MOVE') {
+    return 'WATCH_ONLY';
+  }
+  if (signal.kind === 'REDUCE_RISK' || signal.kind === 'PROFIT_PROTECT') {
+    return signal.holdingContext || signal.tradeSetup ? 'HOLDING_MANAGEMENT' : 'WATCH_ONLY';
+  }
+  if (!signal.tradeSetup) {
+    return 'WATCH_ONLY';
+  }
+  return signal.actionability ?? 'ACTIONABLE';
+}
+
+/**
+ * Validates that a tradeSetup has finite positive prices and non-inverted SL/TP geometry
+ * matching its explicit strategy direction (`BUY` or `SELL`).
+ */
+export function hasValidTradeSetupGeometry(
+  ts: RadarSignalItem['tradeSetup'] | null | undefined
+): boolean {
+  if (!ts) return false;
+  if (ts.direction !== 'BUY' && ts.direction !== 'SELL') return false;
+  const entry = ts.entryPrice;
+  const sl = ts.stopLossPrice;
+  const tp = ts.tp1Price ?? ts.targetPrice;
+  if (
+    !Number.isFinite(entry) ||
+    entry <= 0 ||
+    !Number.isFinite(sl) ||
+    sl <= 0 ||
+    !Number.isFinite(tp) ||
+    tp <= 0
+  ) {
+    return false;
+  }
+  if (ts.direction === 'BUY') {
+    return sl < entry && tp > entry;
+  }
+  return sl > entry && tp < entry;
+}
+
+/**
+ * Single source of truth for whether a radar signal is permitted to prefill the Order Ticket.
+ * Strictly blocks `ANOMALY_MOVE`, `WATCH_ONLY`, `NO_TRADE`, and signals without an explicit valid `tradeSetup`
+ * (except holding risk exits with explicit `holdingContext`). Never falls back to `addPlan`.
+ */
+export function isSignalActionableForOrder(
+  signal: RadarSignalItem | null | undefined
+): boolean {
+  if (!signal) return false;
+  const actionability = resolveSignalActionability(signal);
+  if (actionability === 'WATCH_ONLY' || actionability === 'NO_TRADE') {
+    return false;
+  }
+  if (actionability === 'HOLDING_MANAGEMENT') {
+    return Boolean(signal.holdingContext || hasValidTradeSetupGeometry(signal.tradeSetup));
+  }
+  return hasValidTradeSetupGeometry(signal.tradeSetup);
+}
+
+/**
+ * Guards AI decision cards and directives so neutral / observation states never prefill orders.
+ */
+export function isActionTypePrefillable(actionType: string | null | undefined): boolean {
+  if (!actionType) return false;
+  const upper = String(actionType).toUpperCase();
+  return (
+    upper !== 'WAIT' &&
+    upper !== 'WATCH_ONLY' &&
+    upper !== 'NO_TRADE' &&
+    upper !== 'NEUTRAL'
+  );
+}
+
+/**
+ * Converts a RadarSignalItem into a TradingView-style chart projection payload.
+ * Strictly requires an actionable signal with an explicit, geometrically valid `tradeSetup`.
+ * NEVER falls back to `addPlan` and NEVER fabricates a default LONG direction or fixed 1.5R/2.5R targets.
  */
 export function buildProjectionFromRadarSignal(
   signal: RadarSignalItem | null | undefined
 ): ChartRadarPlanProjection | null {
   if (!signal) return null;
 
-  if (signal.tradeSetup) {
-    const ts = signal.tradeSetup;
-    const direction: 'LONG' | 'SHORT' = ts.direction === 'SELL' ? 'SHORT' : 'LONG';
-    const tags: string[] = [];
-    if (ts.entryMode === 'MOMENTUM_BREAKOUT') tags.push('放量突破');
-    if (ts.acceptanceState === 'HIGH_ACCEPTANCE') tags.push('以横代跌');
-    else if (ts.acceptanceState === 'HIGH_REJECTION') tags.push('高位拒绝');
-    if (ts.vpvrContext?.steppingAnchorActive) tags.push('锚点上移');
-    if (ts.vpvrContext?.overheadLvnVacuum) tags.push('筹码真空');
-    if (ts.orderbookTag) tags.push(ts.orderbookTag);
-    else if (ts.sessionTag) tags.push(ts.sessionTag);
-
-    return {
-      id: signal.id,
-      symbol: signal.symbol,
-      timeframe: signal.timeframe,
-      direction,
-      title: signal.actionLabel || (direction === 'LONG' ? '多头计划' : '空头计划'),
-      convictionScore: signal.score,
-      entryPrice: ts.entryPrice,
-      splitEntries: ts.splitEntries,
-      stopLossPrice: ts.stopLossPrice,
-      tp1Price: ts.tp1Price,
-      tp2Price: ts.tp2Price ?? ts.targetPrice,
-      targetPrice: ts.targetPrice,
-      cancelIfPriceExceeds: ts.cancelIfPriceExceeds,
-      riskRewardRatio: ts.riskRewardRatio,
-      entryMode: ts.entryMode,
-      tag: tags.slice(0, 2).join(' · ') || undefined,
-    };
+  const actionability = resolveSignalActionability(signal);
+  if (actionability === 'WATCH_ONLY' || actionability === 'NO_TRADE') {
+    return null;
+  }
+  if (signal.kind === 'ANOMALY_MOVE') {
+    return null;
+  }
+  if (!signal.tradeSetup || !hasValidTradeSetupGeometry(signal.tradeSetup)) {
+    return null;
   }
 
-  if (signal.addPlan && signal.addPlan.tiers.length > 0) {
-    const t1 = signal.addPlan.tiers[0];
-    const t2 = signal.addPlan.tiers[1];
-    const inv = signal.addPlan.invalidationPrice;
-    const risk = Math.max(1e-8, t1.price - inv);
-    const tp1 = t1.price + risk * 1.5;
-    const tp2 = t1.price + risk * 2.5;
-    return {
-      id: signal.id,
-      symbol: signal.symbol,
-      timeframe: signal.timeframe,
-      direction: 'LONG',
-      title: '分批加仓计划',
-      convictionScore: signal.score,
-      entryPrice: t1.price,
-      splitEntries: t2
-        ? [
-            { tranche: 1, ratioPct: 40, price: t1.price, basis: t1.label },
-            { tranche: 2, ratioPct: 60, price: t2.price, basis: t2.label },
-          ]
-        : undefined,
-      stopLossPrice: inv,
-      tp1Price: tp1,
-      tp2Price: tp2,
-      targetPrice: tp2,
-      riskRewardRatio: 2.5,
-      entryMode: 'PULLBACK_LIMIT',
-      tag: '回调接针',
-    };
+  const ts = signal.tradeSetup;
+  const direction: 'LONG' | 'SHORT' = ts.direction === 'SELL' ? 'SHORT' : 'LONG';
+  const tags: string[] = [];
+  if (ts.entryMode === 'MOMENTUM_BREAKOUT') tags.push('放量突破');
+  if (ts.acceptanceState === 'HIGH_ACCEPTANCE') tags.push('以横代跌');
+  else if (ts.acceptanceState === 'HIGH_REJECTION') tags.push('高位拒绝');
+  if (ts.vpvrContext?.steppingAnchorActive) tags.push('锚点上移');
+  if (ts.vpvrContext?.overheadLvnVacuum) tags.push('筹码真空');
+  if (ts.orderbookTag) tags.push(ts.orderbookTag);
+  else if (ts.sessionTag) tags.push(ts.sessionTag);
+
+  const tp1Price = ts.tp1Price;
+  const tp2Price = ts.tp2Price ?? ts.targetPrice;
+  const riskDist = Math.abs(ts.entryPrice - ts.stopLossPrice);
+  const recomputedRr =
+    Number.isFinite(ts.riskRewardRatio) && ts.riskRewardRatio > 0
+      ? ts.riskRewardRatio
+      : riskDist > 1e-8
+        ? Number(
+            (
+              (0.5 * Math.abs((tp1Price ?? tp2Price) - ts.entryPrice) +
+                0.5 * Math.abs(tp2Price - ts.entryPrice)) /
+              riskDist
+            ).toFixed(2)
+          )
+        : 0;
+
+  return {
+    id: signal.id,
+    symbol: signal.symbol,
+    timeframe: signal.timeframe,
+    direction,
+    title: signal.actionLabel || (direction === 'LONG' ? '多头计划' : '空头计划'),
+    convictionScore: signal.score,
+    entryPrice: ts.entryPrice,
+    splitEntries: ts.splitEntries,
+    stopLossPrice: ts.stopLossPrice,
+    tp1Price,
+    tp1Basis: ts.tp1Basis,
+    tp1Source: ts.tp1Source,
+    tp2Price,
+    tp2Basis: ts.tp2Basis,
+    tp2Source: ts.tp2Source,
+    targetPrice: ts.targetPrice,
+    cancelIfPriceExceeds: ts.cancelIfPriceExceeds,
+    riskRewardRatio: recomputedRr,
+    entryMode: ts.entryMode,
+    tag: tags.slice(0, 2).join(' · ') || undefined,
+  };
+}
+
+/**
+ * Generates neutral observation-only price alerts for `ANOMALY_MOVE` / `WATCH_ONLY` signals
+ * using symmetric nearest overhead resistance and nearest downside support from quant telemetry.
+ * Never invents a trade direction, stop-loss, or R-multiple take-profit plan.
+ */
+export function buildWatchAlertsFromAnomalySignal(
+  signal: RadarSignalItem,
+  currentPrice: number,
+  existingAlerts: ChartPriceAlert[],
+  nowSec: number = Math.floor(Date.now() / 1000)
+): ChartPriceAlert[] {
+  const activeForSymbol = existingAlerts.filter(
+    (a) => a.symbol === signal.symbol && a.status === 'ACTIVE'
+  );
+  const isDuplicate = (price: number, created: ChartPriceAlert[]) => {
+    const pool = [...activeForSymbol, ...created];
+    return pool.some(
+      (a) => Math.abs(a.targetPrice - price) / Math.max(price, 1e-8) < 0.0008
+    );
+  };
+
+  const candidates: Array<{
+    price: number;
+    condition: 'ABOVE' | 'BELOW';
+    label: string;
+    note: string;
+  }> = [];
+
+  const topRes = signal.telemetry?.structureAndVpvr.nearestResistances[0];
+  const topSup = signal.telemetry?.structureAndVpvr.nearestSupports[0];
+
+  if (topRes && Number.isFinite(topRes.price) && topRes.price > currentPrice) {
+    candidates.push({
+      price: topRes.price,
+      condition: 'ABOVE',
+      label: `异动观察阻力 (${topRes.label})`,
+      note: `${signal.symbol} ${signal.timeframe} 仅观察提醒 · 关注上方阻力得失`,
+    });
+  }
+  if (topSup && Number.isFinite(topSup.price) && topSup.price < currentPrice) {
+    candidates.push({
+      price: topSup.price,
+      condition: 'BELOW',
+      label: `异动观察支撑 (${topSup.label})`,
+      note: `${signal.symbol} ${signal.timeframe} 仅观察提醒 · 关注下方支撑得失`,
+    });
   }
 
-  return null;
+  const created: ChartPriceAlert[] = [];
+  for (const c of candidates) {
+    if (!Number.isFinite(c.price) || c.price <= 0) continue;
+    if (isDuplicate(c.price, created)) continue;
+    created.push(
+      createPriceAlert({
+        symbol: signal.symbol,
+        targetPrice: c.price,
+        currentPrice,
+        condition: c.condition,
+        label: c.label,
+        note: c.note,
+        source: 'RADAR_PLAN',
+        requireReversalConfirm: false,
+        nowSec,
+      })
+    );
+  }
+  return created;
 }
 
 /**
@@ -427,7 +580,11 @@ export function loadPersistedPriceAlerts(): ChartPriceAlert[] {
           Number.isFinite(item.targetPrice) &&
           item.targetPrice > 0 &&
           (item.condition === 'ABOVE' || item.condition === 'BELOW') &&
-          (item.status === 'ACTIVE' || item.status === 'TRIGGERED')
+          (item.status === 'ACTIVE' ||
+            item.status === 'TRIGGERED' ||
+            item.status === 'DISABLED' ||
+            item.status === 'EXPIRED' ||
+            item.status === 'ERROR')
       )
       .slice(0, 60);
   } catch {

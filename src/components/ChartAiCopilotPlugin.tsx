@@ -18,6 +18,11 @@ import {
 } from 'lucide-react';
 import { CHART_AI_MODEL_OPTIONS } from '../quant/chartRegion';
 import {
+  AGENT_PROVIDER_PREF_EVENT,
+  loadAgentProviderPref,
+  type AgentProviderPref,
+} from '../lib/agentProviderPrefs';
+import {
   applyFloatingDrag,
   applyFloatingResize,
   clampFloatingRect,
@@ -172,10 +177,28 @@ export function ChartAiCopilotPlugin({
   const [floatingRect, setFloatingRect] = useState<FloatingRect>(() => loadInitialFloatingRect());
   const [collapsed, setCollapsed] = useState(false);
   const [interactionMode, setInteractionMode] = useState<'idle' | 'drag' | 'resize'>('idle');
+  const [agentPref, setAgentPref] = useState<AgentProviderPref>(() => loadAgentProviderPref());
+  const [useActiveAgentEngine, setUseActiveAgentEngine] = useState<boolean>(
+    () => loadAgentProviderPref().provider !== 'gemini'
+  );
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const lastExternalPromptIdRef = useRef<string | null>(null);
   const rectRef = useRef<FloatingRect>(floatingRect);
   rectRef.current = floatingRect;
+
+  useEffect(() => {
+    const onPrefUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<AgentProviderPref>).detail;
+      if (detail) {
+        setAgentPref(detail);
+        if (detail.provider !== 'gemini') {
+          setUseActiveAgentEngine(true);
+        }
+      }
+    };
+    window.addEventListener(AGENT_PROVIDER_PREF_EVENT, onPrefUpdated);
+    return () => window.removeEventListener(AGENT_PROVIDER_PREF_EVENT, onPrefUpdated);
+  }, []);
 
   const contextKey = `${symbol}:${timeframe}`;
   const currentBreakdown = breakdownByKey[contextKey] ?? null;
@@ -373,6 +396,15 @@ export function ChartAiCopilotPlugin({
         : null,
       activeIndicators,
       modelPreset,
+      ...(useActiveAgentEngine && agentPref.provider !== 'gemini'
+        ? {
+            provider: agentPref.provider,
+            modelId: agentPref.modelId,
+            wireApi: agentPref.wireApi,
+            ollamaBaseUrl:
+              agentPref.provider === 'ollama' ? agentPref.ollamaBaseUrl : undefined,
+          }
+        : {}),
       recentSentimentHeadline: latestSentimentHeadline,
       positionContext:
         positionCostPrice || positionFills.length > 0
@@ -655,27 +687,39 @@ export function ChartAiCopilotPlugin({
         <>
           {/* Model Switcher Bar */}
           <div className="px-3.5 py-2 border-b border-[#1A1F2C] bg-[#0B0E16] flex items-center justify-between gap-2 shrink-0">
-        <label
-          htmlFor="chart-ai-model-select"
-          className="inline-flex items-center gap-1.5 text-[11px] text-neutral-400 shrink-0"
-        >
-          <Cpu className="h-3.5 w-3.5 text-sky-400" />
-          <span>推理模型</span>
-        </label>
-        <select
-          id="chart-ai-model-select"
-          aria-label="切换 AI 解盘模型"
-          value={modelPreset}
-          onChange={(e) => onChangeModelPreset(e.target.value as ChartAiModelPreset)}
-          className="flex-1 min-w-0 px-2 py-1 rounded bg-[#090B10] border border-[#252C3D] text-[11px] text-white font-medium focus:outline-none focus:border-sky-500"
-        >
-          {CHART_AI_MODEL_OPTIONS.map((opt) => (
-            <option key={opt.id} value={opt.id}>
-              {opt.label} · {opt.badge}
-            </option>
-          ))}
-        </select>
-      </div>
+            <label
+              htmlFor="chart-ai-model-select"
+              className="inline-flex items-center gap-1.5 text-[11px] text-neutral-400 shrink-0"
+            >
+              <Cpu className="h-3.5 w-3.5 text-sky-400" />
+              <span>推理模型</span>
+            </label>
+            <select
+              id="chart-ai-model-select"
+              aria-label="切换 AI 解盘模型"
+              value={useActiveAgentEngine && agentPref.provider !== 'gemini' ? '__agent_engine__' : modelPreset}
+              onChange={(e) => {
+                if (e.target.value === '__agent_engine__') {
+                  setUseActiveAgentEngine(true);
+                } else {
+                  setUseActiveAgentEngine(false);
+                  onChangeModelPreset(e.target.value as ChartAiModelPreset);
+                }
+              }}
+              className="flex-1 min-w-0 px-2 py-1 rounded bg-[#090B10] border border-[#252C3D] text-[11px] text-white font-medium focus:outline-none focus:border-sky-500"
+            >
+              {agentPref.provider !== 'gemini' && (
+                <option value="__agent_engine__">
+                  同步 AI 决策官 ({agentPref.provider} / {agentPref.modelId})
+                </option>
+              )}
+              {CHART_AI_MODEL_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label} · {opt.badge}
+                </option>
+              ))}
+            </select>
+          </div>
 
       {/* Live Deterministic ICT Telemetry Strip */}
       <div className="px-3.5 py-1.5 border-b border-[#1A1F2C] bg-[#090C12] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums shrink-0">

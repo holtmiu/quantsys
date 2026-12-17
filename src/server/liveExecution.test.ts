@@ -855,8 +855,9 @@ test('Paper LIMIT order below market rests as OPEN and invalid TP/SL direction i
   assert.equal(invalidTp.rejectCode, 'INVALID_TP_SL');
 });
 
-test('Binance Futures attaches TAKE_PROFIT_MARKET and STOP_MARKET conditional orders and OKX/Bybit attach native TP/SL', async () => {
+test('Binance Futures attaches TAKE_PROFIT_MARKET and STOP_MARKET Algo orders and OKX/Bybit attach native TP/SL', async () => {
   const fapiOrderUrls: string[] = [];
+  const fapiAlgoUrls: string[] = [];
   let okxPayload: Record<string, unknown> | null = null;
   let bybitPayload: Record<string, unknown> | null = null;
 
@@ -867,6 +868,16 @@ test('Binance Futures attaches TAKE_PROFIT_MARKET and STOP_MARKET conditional or
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
+    }
+    if (url.includes('/fapi/v1/algoOrder')) {
+      fapiAlgoUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          algoId: 9001 + fapiAlgoUrls.length,
+          algoStatus: 'NEW',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
     }
     if (url.includes('/fapi/v1/order')) {
       fapiOrderUrls.push(url);
@@ -919,6 +930,7 @@ test('Binance Futures attaches TAKE_PROFIT_MARKET and STOP_MARKET conditional or
     marketType: 'FUTURES',
     futuresAction: 'OPEN_LONG',
     leverage: 3,
+    planStorePath: '/tmp/qd-test-fapi-algo-1.json',
     riskContext: baseRisk,
     env: {
       LIVE_TRADING_ENABLED: 'true',
@@ -930,11 +942,13 @@ test('Binance Futures attaches TAKE_PROFIT_MARKET and STOP_MARKET conditional or
     fetchImpl: mockFetch,
   });
   assert.equal(bnRes.executed, true);
-  assert.equal(fapiOrderUrls.length, 3);
-  assert.ok(fapiOrderUrls.some((u) => u.includes('type=TAKE_PROFIT_MARKET') && u.includes('stopPrice=95000')));
-  assert.ok(fapiOrderUrls.some((u) => u.includes('type=STOP_MARKET') && u.includes('stopPrice=87000')));
+  assert.equal(fapiOrderUrls.length, 1);
+  assert.equal(fapiAlgoUrls.length, 2);
+  assert.ok(fapiAlgoUrls.some((u) => u.includes('algoType=CONDITIONAL') && u.includes('type=TAKE_PROFIT_MARKET') && u.includes('triggerPrice=95000')));
+  assert.ok(fapiAlgoUrls.some((u) => u.includes('algoType=CONDITIONAL') && u.includes('type=STOP_MARKET') && u.includes('triggerPrice=87000')));
   assert.equal(bnRes.takeProfitOrderId, '9002');
   assert.equal(bnRes.stopLossOrderId, '9003');
+  assert.equal(bnRes.protectionVerified, true);
 
   const okxRes = await executeUnifiedOrder({
     symbol: 'BTC/USDT',
@@ -1295,8 +1309,8 @@ test('executeUnifiedOrder routes Binance Portfolio Margin UM orders and conditio
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('/papi/v1/um/conditional/order')) {
-      return new Response(JSON.stringify({ strategyId: 556677 }), {
+    if (url.includes('/papi/v1/um/algo/order')) {
+      return new Response(JSON.stringify({ algoId: 556677, algoStatus: 'NEW' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1318,6 +1332,7 @@ test('executeUnifiedOrder routes Binance Portfolio Margin UM orders and conditio
     marketType: 'FUTURES',
     futuresAction: 'OPEN_SHORT',
     leverage: 3,
+    planStorePath: '/tmp/qd-test-papi-algo-1.json',
     riskContext: {
       accountEquityUsdt: 100000,
       dailyPnlPct: 0,
@@ -1347,12 +1362,14 @@ test('executeUnifiedOrder routes Binance Portfolio Margin UM orders and conditio
   assert.equal(res.exchangeOrderId, '778899');
   assert.equal(res.takeProfitOrderId, '556677');
   assert.equal(res.stopLossOrderId, '556677');
+  assert.equal(res.protectionVerified, true);
   assert.ok(calledUrls.some((u) => u.startsWith('https://papi-relay.example.com/papi/v1/um/order?')));
   assert.ok(
     calledUrls.some(
       (u) =>
-        u.startsWith('https://papi-relay.example.com/papi/v1/um/conditional/order?') &&
-        u.includes('strategyType=STOP_MARKET')
+        u.startsWith('https://papi-relay.example.com/papi/v1/um/algo/order?') &&
+        u.includes('algoType=CONDITIONAL') &&
+        u.includes('type=STOP_MARKET')
     )
   );
   assert.match(res.message, /统一账户合约/);
@@ -1446,8 +1463,8 @@ test('quantizeToExchangeStep and Binance Futures/PAPI order alignment quantize B
     if (url.includes('/papi/v1/um/leverage')) {
       return new Response(JSON.stringify({ leverage: 3 }), { status: 200 });
     }
-    if (url.includes('/papi/v1/um/conditional/order')) {
-      return new Response(JSON.stringify({ strategyId: 77881 }), { status: 200 });
+    if (url.includes('/papi/v1/um/algo/order')) {
+      return new Response(JSON.stringify({ algoId: 77881, algoStatus: 'NEW' }), { status: 200 });
     }
     if (url.includes('/papi/v1/um/order')) {
       return new Response(
@@ -1474,6 +1491,7 @@ test('quantizeToExchangeStep and Binance Futures/PAPI order alignment quantize B
     stopLossPrice: 46326.97,
     executionMode: 'LIVE',
     source: 'MANUAL',
+    planStorePath: '/tmp/qd-test-papi-algo-2.json',
     riskContext: {
       accountEquityUsdt: 10000,
       dailyPnlPct: 0,
@@ -1497,14 +1515,14 @@ test('quantizeToExchangeStep and Binance Futures/PAPI order alignment quantize B
   const orderUrl = capturedUrls.find((u) => u.includes('/papi/v1/um/order?')) ?? '';
   assert.ok(orderUrl.includes('price=47073.5&'), `Expected BTCUSDT limit price quantized to 47073.5, got ${orderUrl}`);
   assert.ok(orderUrl.includes('quantity=0.085&'), `Expected BTCUSDT qty quantized to 0.085, got ${orderUrl}`);
-  const condUrls = capturedUrls.filter((u) => u.includes('/papi/v1/um/conditional/order?'));
+  const condUrls = capturedUrls.filter((u) => u.includes('/papi/v1/um/algo/order?'));
   assert.equal(condUrls.length, 2);
-  assert.ok(condUrls.some((u) => u.includes('stopPrice=48802.4&')), `Expected TP stopPrice quantized to 48802.4`);
-  assert.ok(condUrls.some((u) => u.includes('stopPrice=46327.0&')), `Expected SL stopPrice quantized to 46327.0`);
+  assert.ok(condUrls.some((u) => u.includes('triggerPrice=48802.4&')), `Expected TP triggerPrice quantized to 48802.4`);
+  assert.ok(condUrls.some((u) => u.includes('triggerPrice=46327.0&')), `Expected SL triggerPrice quantized to 46327.0`);
   // Split-TP compatibility: protective orders use exact quantity + reduceOnly=true rather than closePosition=true
   assert.ok(
-    condUrls.every((u) => u.includes('quantity=0.085&') && u.includes('reduceOnly=true&') && !u.includes('closePosition=true')),
-    `Expected protective conditional orders to send quantity + reduceOnly=true without closePosition=true, got ${condUrls.join(' | ')}`
+    condUrls.every((u) => u.includes('algoType=CONDITIONAL&') && u.includes('quantity=0.085&') && u.includes('reduceOnly=true&') && !u.includes('closePosition=true')),
+    `Expected protective Algo orders to send algoType=CONDITIONAL + quantity + reduceOnly=true without closePosition=true, got ${condUrls.join(' | ')}`
   );
 });
 

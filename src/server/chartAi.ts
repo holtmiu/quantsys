@@ -23,6 +23,10 @@ import type {
   Timeframe,
 } from '../quant/types.ts';
 
+import { generateText } from 'ai';
+import type { AgentProviderId, AgentWireApiMode } from '../quant/agentKit/types.ts';
+import { resolveAgentLanguageModel } from './agentProviders.ts';
+
 export interface ChartAiExplainRequest {
   mode: 'breakdown' | 'qa';
   symbol: SymbolId;
@@ -42,6 +46,10 @@ export interface ChartAiExplainRequest {
   selectedRegion?: { startTime: number; endTime: number } | null;
   activeIndicators?: ChartIndicatorId[];
   modelPreset?: ChartAiModelPreset;
+  provider?: AgentProviderId;
+  modelId?: string;
+  wireApi?: AgentWireApiMode;
+  ollamaBaseUrl?: string;
   question?: string;
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   recentSentimentHeadline?: string;
@@ -472,10 +480,62 @@ function sanitizeKeyLevels(raw: unknown): ChartAiPriceLevel[] {
   return levels;
 }
 
+function extractJsonObject(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  try {
+    const parsed = JSON.parse(candidate);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        const parsed = JSON.parse(candidate.slice(start, end + 1));
+        return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function buildBreakdownFromParsed(
+  parsed: Record<string, unknown>,
+  symbol: SymbolId,
+  modelLabel: string
+): ChartAiBreakdown {
+  const rawBias = String(parsed.bias ?? '').toUpperCase();
+  const bias: ChartAiBreakdown['bias'] =
+    rawBias === 'BULLISH' || rawBias === 'BEARISH' ? rawBias : 'NEUTRAL';
+  const conf = Number(parsed.confidencePct);
+  const confidencePct = Number.isFinite(conf)
+    ? Math.max(35, Math.min(95, Math.round(conf)))
+    : 65;
+
+  return {
+    bias,
+    confidencePct,
+    headline: String(parsed.headline ?? `${symbol} 均线与 ICT 结构解读`).slice(0, 80),
+    marketStructureSummary: String(parsed.marketStructureSummary ?? '').slice(0, 320),
+    maAnalysis: String(parsed.maAnalysis ?? '').slice(0, 360),
+    ictAnalysis: String(parsed.ictAnalysis ?? '').slice(0, 460),
+    actionablePlan: String(parsed.actionablePlan ?? '').slice(0, 420),
+    keyLevels: sanitizeKeyLevels(parsed.keyLevels),
+    riskWarnings: Array.isArray(parsed.riskWarnings)
+      ? parsed.riskWarnings.map((w) => String(w).slice(0, 140)).slice(0, 3)
+      : [],
+    model: modelLabel,
+    generatedAt: Math.floor(Date.now() / 1000),
+  };
+}
+
 /**
- * Calls server-side Gemini according to the user's chosen model preset
- * (`gemini-3.5-flash-lite` or `gemini-4-hydrogen` with configurable ThinkingLevel)
- * to explain the active chart, clicked candle, or brush-selected region.
+ * Calls either the user's selected multi-provider AI model (Codex, Anthropic Claude,
+ * OpenAI, Custom OpenAI/Anthropic compatible, DeepSeek, OpenRouter, Ollama) or
+ * server-side Gemini presets to explain the active chart, clicked candle, or region.
  */
 export async function explainChartWithAi(
   req: ChartAiExplainRequest,
@@ -487,16 +547,6 @@ export async function explainChartWithAi(
       mode: req.mode,
       statusCode: 400,
       error: 'K 线数据不足（至少需要 15 根 K 线）才能进行均线与 ICT 结构解盘。',
-    };
-  }
-
-  const ai = createGeminiClient(env);
-  if (!ai) {
-    return {
-      ok: false,
-      mode: req.mode,
-      statusCode: 503,
-      error: '服务端尚未检测到 GEMINI_API_KEY，请在 Settings > Secrets 中配置后再使用 AI 盘面解盘插件。',
     };
   }
 
@@ -542,6 +592,103 @@ export async function explainChartWithAi(
 
   const systemInstruction =
     '你是资深机构价格行为（ICT / Smart Money Concepts）与技术指标交易导师，专注于复盘教学、策略提醒拆解与风险控制指导（强调策略仅作学习提醒辅助，绝不鼓励盲目实盘自动下单）。请严格基于提供的 K 线数值、已开启指标、框选区间与 ICT 结构进行客观解释；禁止编造不存在的价位；回答清晰易懂、有条理，使用简体中文。';
+
+  // Multi-provider route (Codex, Anthropic Claude, OpenAI, Custom Compatible, DeepSeek, OpenRouter, Ollama)
+  if (req.provider && req.provider !== 'gemini') {
+    let resolved;
+    try {
+      resolved = resolveAgentLanguageModel(
+        {
+          provider: req.provider,
+          modelId: req.modelId,
+          wireApi: req.wireApi,
+          ollamaBaseUrl: req.ollamaBaseUrl,
+        },
+        env
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        mode: req.mode,
+        statusCode: 503,
+        error: err instanceof Error ? err.message : '模型提供商未就绪。',
+      };
+    }
+
+    const jsonSchemaHint =
+      req.mode === 'breakdown'
+        ? '请严格只输出一个合法 JSON 对象（不要输出额外前后缀），字段包括：{"bias":"BULLISH|NEUTRAL|BEARISH","confidencePct":35-95,"headline":"26字内标题","marketStructureSummary":"...","maAnalysis":"...","ictAnalysis":"...","actionablePlan":"...","keyLevels":[{"label":"...","price":123.45,"kind":"SUPPORT|RESISTANCE|INVALIDATION|TARGET","reason":"..."}],"riskWarnings":["...","..."]}。'
+        : '请严格只输出一个合法 JSON 对象（不要输出额外前后缀），字段包括：{"answer":"180-360字专业简体中文解答","keyLevels":[{"label":"...","price":123.45,"kind":"SUPPORT|RESISTANCE|INVALIDATION|TARGET","reason":"..."}]}。';
+
+    try {
+      const result = await generateText({
+        model: resolved.model,
+        system: `${systemInstruction}\n\n${jsonSchemaHint}`,
+        prompt,
+        ...(resolved.supportsTemperature ? { temperature: 0.25 } : {}),
+      });
+      const rawText = (result.text ?? '').trim();
+      const parsed = extractJsonObject(rawText);
+      const modelTag = `${resolved.provider}/${resolved.modelId}`;
+
+      if (req.mode === 'breakdown') {
+        if (!parsed) {
+          return {
+            ok: true,
+            mode: 'breakdown',
+            model: modelTag,
+            breakdown: buildBreakdownFromParsed(
+              {
+                bias: 'NEUTRAL',
+                confidencePct: 65,
+                headline: `${req.symbol} 结构解析`,
+                marketStructureSummary: rawText.slice(0, 320),
+                maAnalysis: '详见结构汇总。',
+                ictAnalysis: rawText.slice(0, 460),
+                actionablePlan: '请结合盘面关键支撑阻力与风控位复核。',
+                keyLevels: [],
+                riskWarnings: [],
+              },
+              req.symbol,
+              modelTag
+            ),
+          };
+        }
+        return {
+          ok: true,
+          mode: 'breakdown',
+          model: modelTag,
+          breakdown: buildBreakdownFromParsed(parsed, req.symbol, modelTag),
+        };
+      }
+
+      return {
+        ok: true,
+        mode: 'qa',
+        model: modelTag,
+        answer: parsed ? String(parsed.answer ?? rawText).slice(0, 1200) : rawText.slice(0, 1200),
+        keyLevels: parsed ? sanitizeKeyLevels(parsed.keyLevels) : [],
+      };
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : '未知错误';
+      return {
+        ok: false,
+        mode: req.mode,
+        statusCode: 502,
+        error: `调用 ${resolved.provider}/${resolved.modelId} 失败：${raw.slice(0, 180)}`,
+      };
+    }
+  }
+
+  const ai = createGeminiClient(env);
+  if (!ai) {
+    return {
+      ok: false,
+      mode: req.mode,
+      statusCode: 503,
+      error: '服务端尚未检测到 GEMINI_API_KEY，请在 Settings > Secrets 中配置，或切换至已配置的 Codex / Anthropic 模型。',
+    };
+  }
 
   let lastErrMessage = 'AI 解盘服务暂时繁忙，请稍后重试。';
 

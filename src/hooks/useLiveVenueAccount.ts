@@ -4,8 +4,10 @@ import type {
   ExchangeId,
   ExecutionStatusPayload,
   LiveAccountSnapshot,
+  OrderPlanRecord,
   SymbolId,
   SymbolTradeHistoryPayload,
+  SyncHealthState,
   UnifiedPnlLedgerPayload,
   WalletTransferRecord,
 } from '../quant/types';
@@ -29,6 +31,8 @@ const VENUE_PRIORITY: ExchangeId[] = [
   'ctp',
 ];
 
+const STALE_THRESHOLD_SEC = 60;
+
 export function useLiveVenueAccount({
   executionStatus,
   activeExchange,
@@ -38,6 +42,11 @@ export function useLiveVenueAccount({
 }: UseLiveVenueAccountParams) {
   const [liveAccountSnapshot, setLiveAccountSnapshot] = useState<LiveAccountSnapshot | null>(null);
   const [syncingLiveAccount, setSyncingLiveAccount] = useState(false);
+  const [syncState, setSyncState] = useState<SyncHealthState>('LOADING');
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [lastSyncLatencyMs, setLastSyncLatencyMs] = useState<number | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [orderPlans, setOrderPlans] = useState<OrderPlanRecord[]>([]);
   const [liveTransferHistory, setLiveTransferHistory] = useState<WalletTransferRecord[]>([]);
   const [loadingTransferHistory, setLoadingTransferHistory] = useState(false);
   const [livePnlLedger, setLivePnlLedger] = useState<UnifiedPnlLedgerPayload | null>(null);
@@ -46,6 +55,20 @@ export function useLiveVenueAccount({
   const [liveTradeHistory, setLiveTradeHistory] = useState<SymbolTradeHistoryPayload | null>(null);
   const [loadingLiveTrades, setLoadingLiveTrades] = useState(false);
   const autoSyncedVenueRef = useRef<string | null>(null);
+  const hasGoodSnapshotRef = useRef(false);
+
+  const refreshOrderPlans = useCallback(async () => {
+    try {
+      const res = await fetch('/api/orders/plans');
+      if (!res.ok) return;
+      const payload = (await res.json()) as { ok?: boolean; plans?: OrderPlanRecord[] };
+      if (payload.ok && Array.isArray(payload.plans)) {
+        setOrderPlans(payload.plans);
+      }
+    } catch {
+      // Preserve last loaded order plans on transient error
+    }
+  }, []);
 
   const syncLiveAccount = useCallback(
     async (explicitVenueId?: ExchangeId) => {
@@ -61,19 +84,74 @@ export function useLiveVenueAccount({
       if (!targetVenue || targetVenue === 'paper') return;
 
       setSyncingLiveAccount(true);
+      if (!hasGoodSnapshotRef.current) {
+        setSyncState('LOADING');
+      }
+      const started = Date.now();
       try {
         const res = await fetch(`/api/venues/${encodeURIComponent(targetVenue)}/account`);
-        if (!res.ok) return;
+        const latency = Date.now() - started;
+        if (!res.ok) {
+          setSyncError(`同步接口返回 HTTP ${res.status}，已保留上次确认的持仓与挂单快照。`);
+          setSyncState(hasGoodSnapshotRef.current ? 'STALE' : 'SYNC_ERROR');
+          return;
+        }
         const data = (await res.json()) as LiveAccountSnapshot;
-        setLiveAccountSnapshot(data);
+        if (!data.ok) {
+          // CRITICAL: NEVER overwrite a good live positions/orders snapshot with empty arrays on API failure!
+          setSyncError(data.message || '交易所同步异常，已保留上次确认的持仓快照。');
+          setSyncState(hasGoodSnapshotRef.current ? 'STALE' : 'SYNC_ERROR');
+          setLiveAccountSnapshot((prev) => {
+            if (prev && prev.ok) {
+              return {
+                ...prev,
+                syncState: 'STALE',
+                message: `同步降级（保留上次数据）：${data.message}`,
+              };
+            }
+            return { ...data, syncState: 'SYNC_ERROR' };
+          });
+          return;
+        }
+
+        hasGoodSnapshotRef.current = true;
+        const resolvedState: SyncHealthState =
+          data.syncState ??
+          ((data.positions?.length ?? 0) === 0 && (data.openOrders?.length ?? 0) === 0
+            ? 'EMPTY_CONFIRMED'
+            : 'SYNCED');
+        setLiveAccountSnapshot({
+          ...data,
+          syncState: resolvedState,
+          latencyMs: data.latencyMs ?? latency,
+        });
+        setSyncState(resolvedState);
+        setLastSyncedAt(data.timestamp || Math.floor(Date.now() / 1000));
+        setLastSyncLatencyMs(data.latencyMs ?? latency);
+        setSyncError(null);
+        void refreshOrderPlans();
       } catch {
-        // Keep previous snapshot on transient network errors
+        // Keep previous snapshot intact on transient network errors
+        setSyncError('网络请求异常，已保留上次确认的持仓与挂单快照。');
+        setSyncState(hasGoodSnapshotRef.current ? 'STALE' : 'SYNC_ERROR');
       } finally {
         setSyncingLiveAccount(false);
       }
     },
-    [executionStatus, activeExchange]
+    [executionStatus, activeExchange, refreshOrderPlans]
   );
+
+  // Mark snapshot STALE if no fresh sync arrives within STALE_THRESHOLD_SEC
+  useEffect(() => {
+    if (!lastSyncedAt) return;
+    const timer = window.setInterval(() => {
+      const age = Math.floor(Date.now() / 1000) - lastSyncedAt;
+      if (age > STALE_THRESHOLD_SEC && (syncState === 'SYNCED' || syncState === 'EMPTY_CONFIRMED')) {
+        setSyncState('STALE');
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [lastSyncedAt, syncState]);
 
   const fetchLiveTradesForSymbol = useCallback(async (venueId: ExchangeId, symbol: SymbolId) => {
     if (!venueId || venueId === 'paper') {
@@ -152,12 +230,19 @@ export function useLiveVenueAccount({
 
   // Auto-sync first configured venue once executionStatus loads
   useEffect(() => {
+    void refreshOrderPlans();
+  }, [refreshOrderPlans]);
+
+  useEffect(() => {
     if (!executionStatus?.venues) return;
     const preferred: ExchangeId | undefined =
       activeExchange !== 'paper' && executionStatus.venues[activeExchange]?.configured
         ? activeExchange
         : VENUE_PRIORITY.find((id) => executionStatus.venues[id]?.configured);
-    if (!preferred) return;
+    if (!preferred) {
+      setSyncState('EMPTY_CONFIRMED');
+      return;
+    }
     if (autoSyncedVenueRef.current === preferred) return;
     autoSyncedVenueRef.current = preferred;
     void syncLiveAccount(preferred);
@@ -207,6 +292,12 @@ export function useLiveVenueAccount({
     liveAccountSnapshot,
     setLiveAccountSnapshot,
     syncingLiveAccount,
+    syncState,
+    lastSyncedAt,
+    lastSyncLatencyMs,
+    syncError,
+    orderPlans,
+    refreshOrderPlans,
     liveTransferHistory,
     setLiveTransferHistory,
     loadingTransferHistory,

@@ -876,8 +876,17 @@ export function TradingViewChart({
         ctx.moveTo(boxLeft, Math.round(yTpFinal) + 0.5);
         ctx.lineTo(plotRight, Math.round(yTpFinal) + 0.5);
         ctx.stroke();
+        const fmtTargetSrc = (src?: 'MARKET_STRUCTURE' | 'ATR_VOLATILITY' | 'MATHEMATICAL_RR'): string =>
+          src === 'MARKET_STRUCTURE'
+            ? ' [结构]'
+            : src === 'ATR_VOLATILITY'
+              ? ' [ATR]'
+              : src === 'MATHEMATICAL_RR'
+                ? ' [数学]'
+                : '';
+
         drawPlanTag(
-          `${plan.tp2Price ? 'TP2' : 'TP'} ${fmtPx(tpFinalPrice)} · ${plan.riskRewardRatio.toFixed(1)}R`,
+          `${plan.tp2Price ? 'TP2' : 'TP'} ${fmtPx(tpFinalPrice)}${fmtTargetSrc(plan.tp2Source ?? plan.tp1Source)} · ${plan.riskRewardRatio.toFixed(1)}R`,
           yTpFinal,
           '#11352F',
           '#4ADE80'
@@ -893,7 +902,12 @@ export function TradingViewChart({
           ctx.lineTo(plotRight, Math.round(yTp1) + 0.5);
           ctx.stroke();
           ctx.setLineDash([]);
-          drawPlanTag(`TP1 ${fmtPx(plan.tp1Price!)}`, yTp1, '#0F2A26', '#5EEAD4');
+          drawPlanTag(
+            `TP1 ${fmtPx(plan.tp1Price!)}${fmtTargetSrc(plan.tp1Source)}`,
+            yTp1,
+            '#0F2A26',
+            '#5EEAD4'
+          );
         }
 
         // SL Border
@@ -2678,6 +2692,18 @@ export function TradingViewChart({
               <span className="text-[var(--qd-text)]">
                 {activeSymbolPlan.timeframe} · {activeSymbolPlan.riskRewardRatio.toFixed(1)}R
               </span>
+              {activeSymbolPlan.tp1Source && (
+                <>
+                  <span className="text-[var(--qd-text-muted)]">·</span>
+                  <span className="font-sans text-[var(--qd-accent-text)]">
+                    {activeSymbolPlan.tp1Source === 'MARKET_STRUCTURE'
+                      ? '结构目标'
+                      : activeSymbolPlan.tp1Source === 'ATR_VOLATILITY'
+                        ? 'ATR波动目标'
+                        : '数学参考目标'}
+                  </span>
+                </>
+              )}
               {activeSymbolPlan.tag && (
                 <>
                   <span className="text-[var(--qd-text-muted)]">·</span>

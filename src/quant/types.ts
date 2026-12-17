@@ -334,6 +334,133 @@ export type OrderStatus = 'FILLED' | 'OPEN' | 'REJECTED' | 'CANCELED';
 export type ExecutionMode = 'PAPER' | 'LIVE';
 export type OrderExecutionChannel = 'PAPER_SIM' | 'TESTNET_API' | 'LIVE_API';
 
+export type OrderLifecycleState =
+  | 'ENTRY_PENDING'
+  | 'ENTRY_PARTIALLY_FILLED'
+  | 'ENTRY_FILLED'
+  | 'PROTECTION_PENDING'
+  | 'PARTIALLY_PROTECTED'
+  | 'PROTECTED'
+  | 'UNPROTECTED'
+  | 'PROTECTION_FAILED'
+  | 'CANCELLED'
+  | 'CLOSED'
+  | 'RECONCILING'
+  | 'UNKNOWN';
+
+export type ProtectiveLegStatus =
+  | 'PENDING_ENTRY_FILL'
+  | 'SUBMITTING'
+  | 'VERIFIED_ACTIVE'
+  | 'TRIGGERED'
+  | 'CANCELLED'
+  | 'FAILED'
+  | 'UNVERIFIED';
+
+export interface ProtectiveOrderLeg {
+  id?: string;
+  planId?: string;
+  symbol?: SymbolId;
+  venueId?: ExchangeId;
+  side?: OrderSide;
+  kind: 'STOP_LOSS' | 'TAKE_PROFIT';
+  orderType: 'STOP_MARKET' | 'TAKE_PROFIT_MARKET' | 'TRAILING_STOP_MARKET';
+  algoId?: string;
+  exchangeOrderId?: string;
+  clientAlgoId: string;
+  triggerPrice: number;
+  activatePrice?: number;
+  quantity?: number;
+  closePosition?: boolean;
+  workingType?: 'MARK_PRICE' | 'CONTRACT_PRICE';
+  positionSide?: 'BOTH' | 'LONG' | 'SHORT';
+  reduceOnly?: boolean;
+  status: ProtectiveLegStatus;
+  exchangeStatus?: string;
+  verifiedOnExchange: boolean;
+  verifiedAt?: number;
+  httpStatus?: number;
+  errorCode?: string | number;
+  errorMessage?: string;
+  deterministicFailure?: boolean;
+  createdAt?: number;
+  updatedAt: number;
+}
+
+export interface OrderPlanEntryLeg {
+  legIndex: number;
+  splitIndex?: number;
+  splitTotal?: number;
+  clientOrderId: string;
+  exchangeOrderId?: string;
+  side?: OrderSide;
+  type?: OrderType;
+  price: number;
+  quantity: number;
+  executedQty: number;
+  avgFillPrice?: number;
+  takeProfitTarget?: number;
+  status: 'PENDING' | 'OPEN' | 'PARTIALLY_FILLED' | 'FILLED' | 'CANCELED' | 'REJECTED' | 'TIMEOUT_RECONCILING';
+  message?: string;
+  updatedAt: number;
+}
+
+export interface OrderPlanRecord {
+  planId: string;
+  idempotencyKey?: string;
+  venueId: ExchangeId;
+  symbol: SymbolId;
+  nativeSymbol?: string;
+  executionMode?: ExecutionMode;
+  marketType: MarketType;
+  futuresAction?: FuturesOrderAction;
+  direction: 'LONG' | 'SHORT';
+  leverage: number;
+  totalQuantity?: number;
+  totalTargetQuantity: number;
+  filledQuantity: number;
+  protectedSlQuantity: number;
+  protectedTpQuantity: number;
+  protectionCoveragePct: number;
+  plannedEntryPrice: number;
+  plannedStopLoss?: number;
+  plannedTakeProfit?: number;
+  plannedTakeProfit2?: number;
+  plannedTp1?: number;
+  plannedTp2?: number;
+  plannedRiskUsd?: number;
+  sharedRiskBudgetUsd?: number;
+  estimatedNotionalUsd?: number;
+  estimatedInitialMarginUsd?: number;
+  estimatedFeeAndSlippageUsd?: number;
+  splitReason?: string;
+  lifecycleState: OrderLifecycleState;
+  entryLegs: OrderPlanEntryLeg[];
+  protectiveLegs: ProtectiveOrderLeg[];
+  provenanceId?: string;
+  strategySignalId?: string;
+  strategySummary?: string;
+  reconcileNotes?: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type SyncHealthState =
+  | 'IDLE'
+  | 'LOADING'
+  | 'SYNCED'
+  | 'STALE'
+  | 'SYNC_ERROR'
+  | 'EMPTY_CONFIRMED';
+
+export interface ReconciliationDiffItem {
+  category: 'ORDER' | 'CONDITIONAL_ORDER' | 'POSITION' | 'PROTECTION';
+  severity: 'INFO' | 'WARN' | 'CRITICAL';
+  symbol: string;
+  detail: string;
+  detectedAt: number;
+}
+
 export interface OrderRequest {
   symbol: SymbolId;
   exchange: ExchangeId;
@@ -352,6 +479,14 @@ export interface OrderRequest {
   stopLossPrice?: number;
   referenceMarketPrice?: number;
   clientOrderId?: string;
+  planId?: string;
+  idempotencyKey?: string;
+  splitIndex?: number;
+  splitTotal?: number;
+  splitReason?: string;
+  planTotalRiskUsd?: number;
+  planTotalQuantity?: number;
+  allowUnprotectedOpen?: boolean;
   provenance?: TradeStrategyProvenance;
 }
 
@@ -366,6 +501,8 @@ export interface OrderRecord extends OrderRequest {
   notionalUsdt: number;
   feeUsdt: number;
   status: OrderStatus;
+  executedQty?: number;
+  lifecycleState?: OrderLifecycleState;
   rejectReason?: string;
   nativeSymbol?: string;
   exchangeOrderId?: string;
@@ -374,6 +511,9 @@ export interface OrderRecord extends OrderRequest {
   venueMessage?: string;
   takeProfitOrderId?: string;
   stopLossOrderId?: string;
+  protectiveLegs?: ProtectiveOrderLeg[];
+  isConditional?: boolean;
+  clientAlgoId?: string;
   provenanceId?: string;
 }
 
@@ -391,6 +531,8 @@ export interface ExecutionStatusPayload {
   liveTradingArmed: boolean;
   serverMaxLiveNotionalUsd: number;
   venues: Record<ExchangeId, VenueReadinessItem>;
+  protectionModuleHealthy?: boolean;
+  protectionModuleReason?: string;
 }
 
 export interface VenueBalanceItem {
@@ -420,6 +562,7 @@ export interface VenuePositionItem {
   marketType?: MarketType;
   leverage?: number;
   liquidationPrice?: number;
+  markPrice?: number;
   marketValue?: number;
   unrealizedPnl?: number;
   unrealizedPnlPct?: number;
@@ -497,20 +640,30 @@ export interface VenueConnectivityResult {
 export interface VenueOpenOrderItem {
   exchangeOrderId: string;
   clientOrderId?: string;
+  algoId?: string;
+  clientAlgoId?: string;
+  algoType?: string;
+  algoStatus?: string;
   symbol: SymbolId;
   nativeSymbol: string;
   marketType: MarketType;
   side: OrderSide;
   futuresAction?: FuturesOrderAction;
+  positionSide?: 'BOTH' | 'LONG' | 'SHORT';
   type: OrderType;
   /** Exchange conditional order sub-type (e.g. STOP_MARKET, TAKE_PROFIT_MARKET) */
   orderSubType?: string;
   /** Trigger price for conditional SL/TP orders */
   stopPrice?: number;
-  /** True when synced from Binance PAPI conditional book or STOP_MARKET/TAKE_PROFIT_MARKET */
+  triggerPrice?: number;
+  activatePrice?: number;
+  workingType?: 'MARK_PRICE' | 'CONTRACT_PRICE';
+  closePosition?: boolean;
+  /** True when synced from Binance PAPI/FAPI Algo/Conditional book or STOP_MARKET/TAKE_PROFIT_MARKET */
   isConditional?: boolean;
   price: number;
   quantity: number;
+  executedQty?: number;
   notionalUsdt: number;
   reduceOnly?: boolean;
   timestamp: number;
@@ -535,6 +688,8 @@ export interface LiveAccountSnapshot {
   ok: boolean;
   environment: VenueReadinessItem['environment'];
   timestamp: number;
+  syncState?: SyncHealthState;
+  latencyMs?: number;
   totalEquityUsd?: number;
   availableCashUsd?: number;
   futuresAvailableUsd?: number;
@@ -551,6 +706,9 @@ export interface LiveAccountSnapshot {
   positions: VenuePositionItem[];
   openOrders?: VenueOpenOrderItem[];
   openOrdersSynced?: boolean;
+  conditionalOrdersSynced?: boolean;
+  conditionalOrdersSyncError?: string;
+  reconciliationDiffs?: ReconciliationDiffItem[];
   message: string;
   missingEnvVars?: string[];
 }
@@ -721,13 +879,18 @@ export interface OrderExecuteResponse {
   approved: boolean;
   executed: boolean;
   executionChannel: OrderExecutionChannel;
+  planId?: string;
+  idempotencyKey?: string;
+  deduplicated?: boolean;
   clientOrderId: string;
   exchangeOrderId?: string;
   nativeSymbol: string;
   normalizedQty: number;
+  executedQty?: number;
   filledPrice: number;
   fee: number;
   status: OrderStatus;
+  lifecycleState?: OrderLifecycleState;
   message: string;
   marketType?: MarketType;
   futuresAction?: FuturesOrderAction;
@@ -736,7 +899,12 @@ export interface OrderExecuteResponse {
   stopLossPrice?: number;
   takeProfitOrderId?: string;
   stopLossOrderId?: string;
+  protectiveLegs?: ProtectiveOrderLeg[];
+  protectionVerified?: boolean;
+  protectionFailed?: boolean;
+  protectionErrorCode?: string | number;
   tpSlWarning?: string;
+  orderPlan?: OrderPlanRecord;
   rejectCode?: string;
   missingEnvVars?: string[];
 }
@@ -982,6 +1150,18 @@ export type ChartIndicatorId =
   | 'rsi_14'
   | 'macd_12_26_9';
 
+export type PriceAlertMarketScope = 'BINANCE_USDM_PERP' | 'SPOT' | 'EQUITY';
+export type PriceAlertPriceType = 'LAST_PRICE' | 'MARK_PRICE';
+export type PriceAlertConfirmMode = 'TOUCH_ONLY' | 'CLOSE_5M_CONFIRM';
+export type PriceAlertSessionFilter = 'ALL_24X7' | 'US_REGULAR' | 'US_EXTENDED';
+export type PriceAlertSyncState =
+  | 'LOCAL'
+  | 'SYNCED'
+  | 'MONITORING'
+  | 'TRIGGERED'
+  | 'EXPIRED'
+  | 'ERROR';
+
 export interface ChartPriceAlert {
   id: string;
   symbol: SymbolId;
@@ -992,15 +1172,47 @@ export interface ChartPriceAlert {
   source?: 'MANUAL' | 'CHART_CTX' | 'RADAR_PLAN';
   createdAt: number;
   createdPrice: number;
-  status: 'ACTIVE' | 'TRIGGERED';
+  status: 'ACTIVE' | 'TRIGGERED' | 'DISABLED' | 'EXPIRED' | 'ERROR';
   triggeredAt?: number;
   triggeredPrice?: number;
-  /** When true, touching targetPrice arms the alert and waits for reversal wick/close or orderbook bid confirmation */
+  /** When true, touching targetPrice arms the alert and waits for reversal wick/close or 5m candle close confirmation */
   requireReversalConfirm?: boolean;
-  /** Unix sec timestamp when target price was touched while waiting for reversal confirmation */
+  /** Unix sec timestamp when target price was touched while waiting for confirmation */
   armedAt?: number;
   armedPrice?: number;
   confirmReason?: string;
+  /** Per-user owner partition for server-side isolation */
+  userId?: string;
+  /** Strict market scope; server USD-M worker only evaluates BINANCE_USDM_PERP contracts */
+  marketType?: PriceAlertMarketScope;
+  /** Canonical Binance USD-M contract symbol (e.g., PLTRUSDT, METAUSDT, BTCUSDT) */
+  contractSymbol?: string;
+  /** Price stream type monitored by worker (default LAST_PRICE) */
+  priceType?: PriceAlertPriceType;
+  /** Whether rule is enabled (false = paused without deleting) */
+  enabled?: boolean;
+  /** Explicit server/worker sync status shown in UI */
+  syncState?: PriceAlertSyncState;
+  /** TOUCH_ONLY or CLOSE_5M_CONFIRM (closed 5m candle confirmation) */
+  confirmMode?: PriceAlertConfirmMode;
+  /** Optional custom expiration Unix timestamp (seconds); null/undefined = GTC */
+  expiresAt?: number | null;
+  /** Trading session filter (handles US Eastern DST accurately) */
+  sessionFilter?: PriceAlertSessionFilter;
+  /** One-shot rule (default true): atomically persists TRIGGERED until explicitly rearmed */
+  oneShot?: boolean;
+  /** Optional cooldown seconds between triggers when oneShot=false or after rearm */
+  cooldownSec?: number;
+  /** Counter incremented on each explicit rearm so dedupe keys remain distinct across cycles */
+  rearmCount?: number;
+  /** Explicit marker when initial stream load already observed price beyond threshold */
+  initialCrossedState?: 'NOT_CROSSED' | 'ALREADY_CROSSED_AT_LOAD';
+  lastObservedPrice?: number;
+  lastObservedEventTimeMs?: number;
+  lastError?: string;
+  updatedAt?: number;
+  /** Original browser localStorage alert ID for idempotent migration */
+  migratedFromLocalId?: string;
 }
 
 export interface OrderGuardianAlert {
@@ -1017,6 +1229,17 @@ export interface OrderGuardianAlert {
   triggeredAt: number;
 }
 
+export type RadarSignalActionability =
+  | 'ACTIONABLE'
+  | 'HOLDING_MANAGEMENT'
+  | 'WATCH_ONLY'
+  | 'NO_TRADE';
+
+export type TargetDerivationKind =
+  | 'MARKET_STRUCTURE'
+  | 'ATR_VOLATILITY'
+  | 'MATHEMATICAL_RR';
+
 export interface ChartRadarPlanProjection {
   id: string;
   symbol: SymbolId;
@@ -1028,7 +1251,11 @@ export interface ChartRadarPlanProjection {
   splitEntries?: RadarSplitEntry[];
   stopLossPrice: number;
   tp1Price?: number;
+  tp1Basis?: string;
+  tp1Source?: TargetDerivationKind;
   tp2Price?: number;
+  tp2Basis?: string;
+  tp2Source?: TargetDerivationKind;
   targetPrice: number;
   cancelIfPriceExceeds?: number;
   riskRewardRatio: number;
@@ -1108,8 +1335,11 @@ export interface StrategyBenchmarkRow {
   totalTrades: number;
   longTrades: number;
   longWinRatePct: number;
+  longProfitFactor?: number;
   shortTrades: number;
   shortWinRatePct: number;
+  shortProfitFactor?: number;
+  instantState?: 'LONG' | 'SHORT' | 'NEUTRAL';
   isRecommendedForTf: boolean;
   isActive: boolean;
 }
@@ -1151,6 +1381,8 @@ export interface AddPositionTier {
 }
 
 export interface AddPositionPlan {
+  /** Strictly identifies this plan as an independent spot scaling-in reference, never an executable directional trade signal */
+  scope?: 'SPOT_SCALING_REFERENCE';
   symbol: SymbolId;
   symbolName: string;
   timeframe?: Timeframe;
@@ -1218,6 +1450,8 @@ export interface RadarAggressiveEntryTier {
   tp1Price: number;
   tp2Price: number;
   tp1Rr: number;
+  tp1Source?: TargetDerivationKind;
+  tp2Source?: TargetDerivationKind;
   riskRewardRatio: number;
   basis: string;
   distanceFromSpotPct: number;
@@ -1237,9 +1471,11 @@ export interface RadarRotationCandidate {
   targetPrice: number;
   tp1Price?: number;
   tp1Basis?: string;
+  tp1Source?: TargetDerivationKind;
   tp1Rr?: number;
   tp2Price?: number;
   tp2Basis?: string;
+  tp2Source?: TargetDerivationKind;
   riskRewardRatio: number;
   changePct: number;
   suggestedCapitalUsd: number;
@@ -1272,6 +1508,10 @@ export interface RadarSignalItem {
   symbolName: string;
   timeframe: Timeframe;
   kind: RadarSignalKind;
+  /** Explicit execution eligibility; WATCH_ONLY / NO_TRADE must NEVER project executable plans or prefill orders */
+  actionability?: RadarSignalActionability;
+  /** Explicit unbiased directional state derived strictly from strategy signal */
+  signalDirection?: 'LONG' | 'SHORT' | 'NEUTRAL';
   severity: RadarSeverity;
   score: number;
   timestamp: number;
@@ -1328,6 +1568,10 @@ export interface RadarSignalItem {
     profitFactor: number;
     totalTrades: number;
     totalReturnPct?: number;
+    longWinRatePct?: number;
+    longProfitFactor?: number;
+    shortWinRatePct?: number;
+    shortProfitFactor?: number;
   };
   /** True when active strategy historical backtest PF < 1.0 (negative expectancy circuit breaker applied) */
   negativeExpectancy?: boolean;
@@ -1346,6 +1590,8 @@ export interface RadarSignalItem {
   inStrikeZone?: boolean;
   /** Absolute percentage distance from currentPrice to tradeSetup.entryPrice */
   strikeDistancePct?: number;
+  /** Unified opportunity lifecycle, 6-bucket radar classification, PF sample-sufficiency & RS/ATR profile */
+  opportunityProfile?: OpportunityQualityProfile;
   tradeSetup?: {
     direction: 'BUY' | 'SELL';
     entryPrice: number;
@@ -1353,9 +1599,11 @@ export interface RadarSignalItem {
     targetPrice: number;
     tp1Price?: number;
     tp1Basis?: string;
+    tp1Source?: TargetDerivationKind;
     tp1Rr?: number;
     tp2Price?: number;
     tp2Basis?: string;
+    tp2Source?: TargetDerivationKind;
     riskRewardRatio: number;
     entryMode?: RadarEntryMode;
     entryBasis?: string;
@@ -1377,6 +1625,8 @@ export interface RadarSignalItem {
   };
   addPlan?: AddPositionPlan;
   rotationCandidates?: RadarRotationCandidate[];
+  /** Unbiased multi-strategy bidirectional quant sensor telemetry snapshot */
+  telemetry?: SymbolQuantTelemetry;
 }
 
 export interface RadarThresholds {
@@ -1409,6 +1659,8 @@ export interface RadarScanResult {
   rotationShortCandidates: RadarRotationCandidate[];
   rotationLongCandidates: RadarRotationCandidate[];
   summaryText: string;
+  /** Keyed unbiased multi-strategy sensor matrix for every scanned symbol (even when no directional signal fires) */
+  telemetryBySymbol?: Record<SymbolId, SymbolQuantTelemetry>;
 }
 
 export interface RadarTicketPrefill {
@@ -1429,6 +1681,8 @@ export interface RadarTicketPrefill {
   takeProfit2Price?: number;
   /** Risk-based position sizing budget as % of total account equity (default 0.5% when stopLossPrice is supplied) */
   riskBudgetPct?: number;
+  /** Guards the order ticket so WATCH_ONLY / NO_TRADE states can never accidentally prefill */
+  actionability?: RadarSignalActionability;
   badge: string;
   reason: string;
   pinLevel?: ChartAiPriceLevel;
@@ -1500,6 +1754,141 @@ export interface OverlayModulationVerdict {
   orderbookImbalanceRatio?: number | null;
   bidDepth1PctUsd?: number | null;
   askDepth1PctUsd?: number | null;
+  /** Unbiased risk/opportunity feature tags for AI Agent reasoning (no directional hard block) */
+  featureTags?: OverlayFeatureTag[];
+}
+
+export interface OverlayFeatureTag {
+  code: string;
+  polarity: 'BULLISH_CONTEXT' | 'BEARISH_CONTEXT' | 'RISK_NOTE';
+  label: string;
+  detail: string;
+}
+
+export interface TelemetryPriceLevel {
+  kind:
+    | 'BEAR_OB'
+    | 'BEAR_FVG'
+    | 'VAH'
+    | 'BSL_HIGH'
+    | 'BULL_OB'
+    | 'BULL_FVG'
+    | 'POC'
+    | 'VAL'
+    | 'SSL_LOW'
+    | 'EMA200';
+  label: string;
+  price: number;
+  /** Signed percentage distance from currentPrice (+x.xx% overhead, -x.xx% support) */
+  distancePct: number;
+  zoneLow?: number;
+  zoneHigh?: number;
+}
+
+export interface TelemetryStrategyRef {
+  strategyMode: StrategyMode;
+  shortName: string;
+  category: 'SHORT_TERM' | 'LONG_TERM' | 'HYBRID';
+  instantState: 'LONG' | 'SHORT' | 'NEUTRAL';
+  totalTrades: number;
+  winRatePct: number;
+  profitFactor: number;
+  longTrades: number;
+  longWinRatePct: number;
+  longProfitFactor: number;
+  shortTrades: number;
+  shortWinRatePct: number;
+  shortProfitFactor: number;
+  isRecommendedForTf: boolean;
+}
+
+export interface SymbolQuantTelemetry {
+  symbol: SymbolId;
+  symbolName: string;
+  assetClass: AssetClass;
+  timeframe: Timeframe;
+  timestamp: number;
+  currentPrice: number;
+  precision: number;
+  currency: 'USDT' | 'USD' | 'HKD' | 'CNY';
+  change24hPct: number;
+  recentMovePct: number;
+  /** Objective plain-Chinese anomaly triggers (e.g. Z-Score ±2σ, OB/FVG test, volume burst, Keltner break) */
+  anomalyTriggers: string[];
+  structureAndVpvr: {
+    ictBias: 'BULLISH' | 'BEARISH' | 'RANGING';
+    dealingRangePct: number;
+    zone: 'PREMIUM' | 'EQUILIBRIUM' | 'DISCOUNT';
+    rangeHigh: number | null;
+    rangeLow: number | null;
+    equilibrium: number | null;
+    pocPrice: number | null;
+    vahPrice: number | null;
+    valPrice: number | null;
+    overheadLvnVacuum: boolean;
+    downsideLvnVacuum: boolean;
+    acceptanceState: IctAcceptanceState;
+    acceptanceNote: string | null;
+    nearestResistances: TelemetryPriceLevel[];
+    nearestSupports: TelemetryPriceLevel[];
+    recentStructureEvents: Array<{
+      type: 'BOS' | 'CHOCH';
+      direction: 'BULLISH' | 'BEARISH';
+      price: number;
+      barsAgo: number;
+    }>;
+    recentLiquiditySweeps: Array<{
+      kind: 'BSL_SWEEP' | 'SSL_SWEEP';
+      sweptLevel: number;
+      barsAgo: number;
+    }>;
+  };
+  trendAndExtremes: {
+    maAlignment: 'BULLISH' | 'BEARISH' | 'MIXED';
+    ema9: number | null;
+    ema26: number | null;
+    ema50: number | null;
+    ema200: number | null;
+    aboveEma200: boolean | null;
+    zScore20: number | null;
+    zScoreState:
+      | 'EXTREME_HIGH_2SD'
+      | 'HIGH_1SD'
+      | 'NEUTRAL'
+      | 'LOW_1SD'
+      | 'EXTREME_LOW_2SD';
+    zScoreLabel: string;
+    keltnerState: 'ABOVE_UPPER' | 'BELOW_LOWER' | 'INSIDE';
+    keltnerUpper: number | null;
+    keltnerMiddle: number | null;
+    keltnerLower: number | null;
+    rsi14: number | null;
+    atr14: number | null;
+    atrPct: number | null;
+    volumeSpikeRatio: number;
+  };
+  /** Bidirectional historical backtest win-rate & PF reference across strategies (allowShort=true) */
+  strategyReferences: TelemetryStrategyRef[];
+  derivativesAndMicrostructure: {
+    supported: boolean;
+    fundingRatePct: number | null;
+    oiChangePct24h: number | null;
+    globalLongShortRatio: number | null;
+    topTraderLongShortRatio: number | null;
+    orderbookBidAskRatio1Pct: number | null;
+    bidDepth1PctUsd: number | null;
+    askDepth1PctUsd: number | null;
+    orderbookTag: string | null;
+    cmeReferencePrice: number | null;
+    cmeGapPct: number | null;
+    cmeGapNote: string | null;
+    sessionRegime: MarketSessionRegime;
+    sessionLabel: string;
+    saCompositeScore: number | null;
+    pricedInStatus: OverlayModulationVerdict['pricedInStatus'];
+    pricedInNote: string | null;
+    featureTags: OverlayFeatureTag[];
+  };
 }
 
 export type ProvenanceHealthStatus =
@@ -1572,6 +1961,347 @@ export interface ProvenanceHealthReport {
   strategyMode: StrategyMode | null;
   strategyShortName: string | null;
 }
+
+export type OpportunityLifecycleState =
+  | 'WATCH'
+  | 'SETUP'
+  | 'PENDING'
+  | 'TRIGGERED'
+  | 'INVALIDATED'
+  | 'EXPIRED';
+
+export type RadarBucketCategory =
+  | 'HOLDING_RISK'
+  | 'TRIGGERED'
+  | 'NEAR_TRIGGER'
+  | 'TREND_ANOMALY'
+  | 'WAITING_PULLBACK'
+  | 'INVALIDATED';
+
+export type StrategyEntryPattern =
+  | 'TREND_PULLBACK'
+  | 'VOLUME_BREAKOUT'
+  | 'BREAKOUT_RETEST'
+  | 'RALLY_SHORT'
+  | 'BREAKDOWN_RETEST'
+  | 'RANGE_MEAN_REVERSION'
+  | 'ANOMALY_WATCH'
+  | 'OBSERVATION_ONLY';
+
+export interface OpportunityQualityProfile {
+  lifecycleState: OpportunityLifecycleState;
+  bucket: RadarBucketCategory;
+  entryPattern: StrategyEntryPattern;
+  sampleSufficient: boolean;
+  pfReliabilityLabel: string;
+  entryDistancePct: number | null;
+  atrDistance: number | null;
+  relativeStrengthVsQqq: number | null;
+  relativeStrengthVsSpy: number | null;
+  correlationGroup: string;
+  resonanceCount: number;
+  conflictExplanation?: string;
+  invalidationReason?: string;
+  validUntilSec?: number | null;
+}
+
+export type InstrumentMarketCategory =
+  | 'US_EQUITY'
+  | 'HK_EQUITY'
+  | 'CN_EQUITY'
+  | 'CN_FUTURES'
+  | 'CRYPTO_SPOT'
+  | 'CRYPTO_PERP'
+  | 'COMMODITY_PERP'
+  | 'BINANCE_EQUITY_PERP'
+  | 'BINANCE_TOKENIZED_SPOT';
+
+export interface InstrumentDescriptor {
+  canonicalSymbol: SymbolId;
+  category: InstrumentMarketCategory;
+  exchange: string;
+  quoteCurrency: string;
+  shortable: boolean;
+  is24x7: boolean;
+  tradingSession: 'OPEN' | 'PRE_MARKET' | 'AFTER_HOURS' | 'CLOSED' | 'CONTINUOUS_24X7';
+  underlyingEquitySymbol?: SymbolId;
+  linkedPerpSymbol?: SymbolId;
+  lastPrice?: number;
+  indexPrice?: number;
+  markPrice?: number;
+  basisUsd?: number;
+  basisPct?: number;
+  quoteUpdatedAtSec?: number;
+  isDataStale: boolean;
+  staleReason?: string;
+}
+
+export interface SectorExposureBreakdown {
+  sector: string;
+  symbols: string[];
+  grossNotionalUsd: number;
+  netNotionalUsd: number;
+  shareOfEquityPct: number;
+  warning: boolean;
+}
+
+export interface PortfolioRiskSnapshot {
+  totalEquityUsd: number;
+  currentPositionRiskUsd: number;
+  pendingOrdersRiskUsd: number;
+  verifiedStopCoveragePct: number;
+  unprotectedNotionalUsd: number;
+  unprotectedPositionCount: number;
+  marginUtilizationPct: number;
+  totalNotionalUsd: number;
+  netLongExposureUsd: number;
+  netShortExposureUsd: number;
+  netExposureUsd: number;
+  dailyRealizedPnlUsd: number;
+  dailyUnrealizedPnlUsd: number;
+  dailyTotalPnlUsd: number;
+  sectorConcentration: SectorExposureBreakdown[];
+}
+
+export interface BackgroundMonitorPermissions {
+  monitoringEnabled: boolean;
+  advisoryEnabled: boolean;
+  /** Strictly false by default: monitor-only, never executes live trades unless explicitly unlocked */
+  autoExecutionEnabled: boolean;
+}
+
+export interface BackgroundMonitorAlertItem {
+  id: string;
+  timestamp: number;
+  category:
+    | 'POSITION_RISK'
+    | 'PROTECTION_FAILURE'
+    | 'SIGNAL_TRIGGERED'
+    | 'DATA_DISCONNECT'
+    | 'HOURLY_BRIEFING';
+  severity: 'CRITICAL' | 'WARN' | 'INFO';
+  symbol?: string;
+  title: string;
+  detail: string;
+  dedupeKey: string;
+}
+
+export interface HourlyMarketBriefing {
+  generatedAt: number;
+  summary: string;
+  positionAlerts: string[];
+  triggeredOpportunities: string[];
+  nearTriggers: string[];
+  unprotectedExposureUsd: number;
+}
+
+export interface BackgroundMonitorStatus {
+  running: boolean;
+  startedAt: number;
+  lastHeartbeatAt: number;
+  lastPositionRiskCheckAt?: number;
+  lastKlineScanByTimeframe: Partial<Record<Timeframe, number>>;
+  wsReconnectCount: number;
+  dataFresh: boolean;
+  permissions: BackgroundMonitorPermissions;
+  recentAlerts: BackgroundMonitorAlertItem[];
+  latestBriefing?: HourlyMarketBriefing;
+}
+
+export type AlertDataQuality =
+  | 'LIVE'
+  | 'DEGRADED_STALE'
+  | 'DEGRADED_OUT_OF_ORDER'
+  | 'DISCONNECTED'
+  | 'SOURCE_CONFLICT'
+  | 'UNKNOWN_UNVERIFIED';
+
+export type AlertTriggerOrigin = 'REALTIME' | 'BACKFILL_DELAYED' | 'UNKNOWN_UNVERIFIED';
+
+export interface AlertAsyncTechnicalAnalysis {
+  status: 'VERIFIED' | 'UNVERIFIED' | 'FAILED';
+  computedAtMs: number;
+  timeframe1hPoc?: number | null;
+  timeframe1hVal?: number | null;
+  timeframe1hVah?: number | null;
+  nearestSupport?: number | null;
+  nearestResistance?: number | null;
+  invalidationPrice?: number | null;
+  confirm5mSummary?: string;
+  reclaimed5m?: boolean | null;
+  feeBpsRoundTrip: number;
+  slippageBpsRoundTrip: number;
+  /** Net R after round-trip fees + slippage; null/UNVERIFIED when geometry or data insufficient */
+  netR?: number | null;
+  note: string;
+}
+
+export interface AlertTriggerEvent {
+  eventId: string;
+  dedupeKey: string;
+  userId: string;
+  alertId: string;
+  symbol: SymbolId;
+  contractSymbol: string;
+  market: 'BINANCE_USDM_PERP';
+  priceType: PriceAlertPriceType;
+  source: 'BINANCE_USDM_WS' | 'BINANCE_USDM_REST_BACKFILL' | 'MANUAL_TEST';
+  direction: 'ABOVE' | 'BELOW';
+  threshold: number;
+  prevPrice: number;
+  triggerPrice: number;
+  latestPrice: number;
+  exchangeEventTimeMs: number;
+  detectedAtMs: number;
+  latencyMs: number;
+  utcTime: string;
+  beijingTime: string;
+  usEasternTime: string;
+  triggerOrigin: AlertTriggerOrigin;
+  dataQuality: AlertDataQuality;
+  confirmMode: PriceAlertConfirmMode;
+  reclaimed: boolean | null;
+  label?: string;
+  note?: string;
+  detailUrl: string;
+  analysis?: AlertAsyncTechnicalAnalysis;
+  /** Structured stable payload with [OpenQuant Alert] prefix for Slack/Gmail/ChatGPT automation */
+  structuredPayload: AlertAutomationPayload;
+}
+
+export interface AlertAutomationPayload {
+  prefix: '[OpenQuant Alert]';
+  headline: string;
+  event_id: string;
+  symbol: string;
+  contract_symbol: string;
+  market: 'BINANCE_USDM_PERP';
+  price_type: PriceAlertPriceType;
+  source: string;
+  direction: 'ABOVE' | 'BELOW';
+  direction_zh: '上穿' | '下穿';
+  threshold: number;
+  trigger_price: number;
+  latest_price: number;
+  utc_time: string;
+  beijing_time: string;
+  us_eastern_time: string;
+  trigger_origin: AlertTriggerOrigin;
+  data_quality: AlertDataQuality;
+  confirm_mode: PriceAlertConfirmMode;
+  reclaimed: boolean | null;
+  levels: {
+    poc_1h: number | null;
+    nearest_support: number | null;
+    nearest_resistance: number | null;
+    invalidation_price: number | null;
+  };
+  net_r_after_costs: number | 'UNVERIFIED';
+  detail_url: string;
+  note?: string;
+}
+
+export type NotificationChannelType = 'IN_APP' | 'SLACK' | 'EMAIL';
+
+export interface UserNotificationChannelConfig {
+  userId: string;
+  inAppEnabled: boolean;
+  slackEnabled: boolean;
+  /** Optional display label (e.g. #openquant-alerts); actual webhook secret lives only in server process.env */
+  slackChannelLabel?: string;
+  emailEnabled: boolean;
+  /** User-configured recipient email address; API key lives only in server process.env */
+  emailTo?: string;
+  updatedAtMs: number;
+}
+
+export interface NotificationChannelRuntimeStatus {
+  externalPushConfigured: boolean;
+  statusBanner: string;
+  slack: {
+    secretConfigured: boolean;
+    enabled: boolean;
+    maskedTarget: string | null;
+    channelLabel: string;
+  };
+  email: {
+    secretConfigured: boolean;
+    enabled: boolean;
+    fromConfigured: boolean;
+    recipientConfigured: boolean;
+    recipientMasked: string | null;
+  };
+  inApp: {
+    enabled: boolean;
+  };
+}
+
+export type OutboxDeliveryStatus =
+  | 'PENDING'
+  | 'RETRYING'
+  | 'SENT'
+  | 'FAILED'
+  | 'SKIPPED_UNCONFIGURED';
+
+export interface NotificationOutboxItem {
+  outboxId: string;
+  eventId: string;
+  userId: string;
+  channel: NotificationChannelType;
+  status: OutboxDeliveryStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextRetryAtMs: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  sentAtMs?: number;
+  httpStatus?: number;
+  lastError?: string;
+  subject: string;
+  bodyText: string;
+  structuredPayload: AlertAutomationPayload;
+}
+
+export interface ContractFeedTelemetry {
+  contractSymbol: string;
+  canonicalSymbol: SymbolId;
+  priceType: PriceAlertPriceType;
+  source: string;
+  lastPrice: number | null;
+  exchangeEventTimeMs: number | null;
+  receivedAtMs: number | null;
+  latencyMs: number | null;
+  dataQuality: AlertDataQuality;
+  lastError?: string;
+}
+
+export interface AlertWorkerHealthSnapshot {
+  workerId: string;
+  pid: number;
+  mode: 'EMBEDDED' | 'STANDALONE_DAEMON';
+  running: boolean;
+  startedAtMs: number;
+  lastHeartbeatAtMs: number;
+  lastHeartbeatUtc: string;
+  lastHeartbeatBeijing: string;
+  wsConnected: boolean;
+  wsReconnectCount: number;
+  overallDataQuality: AlertDataQuality;
+  watchedContracts: string[];
+  activeAlertCount: number;
+  contracts: Record<string, ContractFeedTelemetry>;
+  outboxSummary: {
+    pending: number;
+    retrying: number;
+    sent: number;
+    failed: number;
+    skippedUnconfigured: number;
+  };
+  /** Explicit read-only safety invariant: alert worker NEVER holds trading write capability */
+  tradingWriteCapability: false;
+}
+
+
 
 
 

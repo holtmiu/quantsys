@@ -56,6 +56,7 @@ import {
   anchorEventsToCandles,
   mapSymbolToSeekingAlphaTicker,
   scoreBaselineSentiment,
+  summarizeChartSentiment,
 } from './quant/sentiment';
 import {
   loadTradingState,
@@ -72,6 +73,11 @@ import {
 } from './quant/strategies/deploymentStore';
 import { getActiveStrategyBenchmark } from './quant/strategies/benchmark';
 import { getDefaultConfigForMode, getStrategyPlugin } from './quant/strategies/registry';
+import { buildSymbolQuantTelemetry } from './quant/quantTelemetry';
+import {
+  computeAccountTotalLeveragePreview,
+  detectExchangeProtectionForPosition,
+} from './quant/provenance';
 import type {
   AgentUiDirective,
   AmbientTicketDraft,
@@ -410,6 +416,12 @@ export default function App() {
     setPnlLookbackDays,
     liveTradeHistory,
     loadingLiveTrades,
+    syncState,
+    lastSyncedAt,
+    lastSyncLatencyMs,
+    syncError,
+    orderPlans,
+    refreshOrderPlans,
     syncLiveAccount,
     fetchLiveTradesForSymbol,
     fetchLiveTransferHistory,
@@ -579,7 +591,7 @@ export default function App() {
   }, [effectiveActiveStrategyConfig]);
 
   // Unified Multi-Source Sentiment & News Gateway state
-  const [gatewaySubTab, setGatewaySubTab] = useState<'venues' | 'sentiment'>('venues');
+  const [gatewaySubTab, setGatewaySubTab] = useState<'venues' | 'sentiment' | 'ai_models' | 'alerts_push'>('venues');
   const [sentimentProviders, setSentimentProviders] = useState<SentimentProviderInfo[]>([]);
   const [enabledSentimentProviders, setEnabledSentimentProviders] = useState<SentimentProviderId[]>(
     () => loadEnabledSentimentProviders()
@@ -1578,7 +1590,20 @@ export default function App() {
   const executeOrder = useCallback(
     async (
       req: OrderRequest
-    ): Promise<{ approved: boolean; message: string; missingEnvVars?: string[] }> => {
+    ): Promise<{
+      approved: boolean;
+      message: string;
+      missingEnvVars?: string[];
+      planId?: string;
+      lifecycleState?: import('./quant/types.ts').OrderLifecycleState;
+      protectionFailed?: boolean;
+      protectionVerified?: boolean;
+      protectiveLegs?: import('./quant/types.ts').ProtectiveOrderLeg[];
+      orderPlan?: import('./quant/types.ts').OrderPlanRecord;
+      stopLossOrderId?: string;
+      takeProfitOrderId?: string;
+      exchangeOrderId?: string;
+    }> => {
       const cur = stateRef.current;
       const mode: ExecutionMode = req.executionMode ?? executionMode;
       const effectiveMarketType =
@@ -1766,6 +1791,14 @@ export default function App() {
             stopLossPrice: finalReq.stopLossPrice,
             referenceMarketPrice: finalReq.referenceMarketPrice,
             clientOrderId: finalReq.clientOrderId,
+            planId: finalReq.planId,
+            idempotencyKey: finalReq.idempotencyKey,
+            splitIndex: finalReq.splitIndex,
+            splitTotal: finalReq.splitTotal,
+            splitReason: finalReq.splitReason,
+            planTotalRiskUsd: finalReq.planTotalRiskUsd,
+            planTotalQuantity: finalReq.planTotalQuantity,
+            allowUnprotectedOpen: finalReq.allowUnprotectedOpen,
             provenance: finalReq.provenance,
             executionMode: mode,
             source: finalReq.source,
@@ -1932,6 +1965,9 @@ export default function App() {
         stopLossPrice: serverResult.stopLossPrice ?? finalReq.stopLossPrice,
         takeProfitOrderId: serverResult.takeProfitOrderId,
         stopLossOrderId: serverResult.stopLossOrderId,
+        protectiveLegs: serverResult.protectiveLegs,
+        lifecycleState: serverResult.lifecycleState,
+        planId: serverResult.planId ?? finalReq.planId,
         timestamp: now,
         notionalUsdt: execNotional,
         feeUsdt,
@@ -2119,17 +2155,28 @@ export default function App() {
 
       if (serverResult.executionChannel !== 'PAPER_SIM') {
         void syncLiveAccount(finalReq.exchange);
+        void refreshOrderPlans();
         window.setTimeout(() => {
           void syncLiveAccount(finalReq.exchange);
+          void refreshOrderPlans();
         }, 1500);
       }
 
       return {
         approved: true,
         message: serverResult.message,
+        planId: serverResult.planId ?? finalReq.planId,
+        lifecycleState: serverResult.lifecycleState,
+        protectionFailed: serverResult.protectionFailed,
+        protectionVerified: serverResult.protectionVerified,
+        protectiveLegs: serverResult.protectiveLegs,
+        orderPlan: serverResult.orderPlan,
+        stopLossOrderId: serverResult.stopLossOrderId,
+        takeProfitOrderId: serverResult.takeProfitOrderId,
+        exchangeOrderId: serverResult.exchangeOrderId,
       };
     },
-    [adapters, executionMode, syncLiveAccount]
+    [adapters, executionMode, refreshOrderPlans, syncLiveAccount]
   );
 
   const handleCancelOrder = useCallback(
@@ -2163,6 +2210,8 @@ export default function App() {
             symbol: order.symbol,
             exchangeOrderId: targetOrderId,
             marketType: order.marketType,
+            isConditional: order.isConditional,
+            clientAlgoId: order.clientAlgoId ?? (order.isConditional ? order.clientOrderId : undefined),
           }),
         });
         const data = (await res.json()) as {
@@ -2565,6 +2614,10 @@ export default function App() {
 
   const handleApplyAgentUiDirective = useCallback(
     (directive: AgentUiDirective) => {
+      if (directive.type === 'PROPOSE_ACTION_CARD') {
+        // Rendered interactively inside GlobalAgentCopilotDrawer; user clicks Project / Prefill / Alert buttons intentionally
+        return;
+      }
       if (directive.type === 'SWITCH_ACTIVE_STRATEGY') {
         const { strategyMode, timeframe, fastPeriod, slowPeriod } = directive.payload;
         const targetTf = timeframe ?? state.activeTimeframe;
@@ -2606,7 +2659,7 @@ export default function App() {
     const wsMode: 'LIVE' | 'PAPER' = isPaperSandbox ? 'PAPER' : 'LIVE';
     const activeTicker = tickers[state.activeSymbol];
     const currentPrice =
-      activeTicker?.price ?? candles[candles.length - 1]?.close ?? 0;
+      activeTicker?.price ?? structuralCandles[structuralCandles.length - 1]?.close ?? 0;
     const change24hPct = activeTicker?.change24hPct ?? 0;
 
     const resolvedScan = resolveDeployedStrategyForScan(
@@ -2618,14 +2671,29 @@ export default function App() {
     const activeMode: StrategyMode = activeStrategyCfg.strategyMode ?? 'MA_ICT_CONFLUENCE';
     const activePlugin = getStrategyPlugin(activeMode);
     const liveBench =
-      candles.length >= 40
+      structuralCandles.length >= 40
         ? getActiveStrategyBenchmark(
             state.activeSymbol,
             state.activeTimeframe,
-            candles,
+            structuralCandles,
             activeMode,
             activeStrategyCfg
           )
+        : null;
+
+    const saChartSummary = summarizeChartSentiment(anchoredSentimentEvents);
+    const activeTelemetry =
+      structuralCandles.length >= 15
+        ? buildSymbolQuantTelemetry({
+            symbol: state.activeSymbol,
+            timeframe: state.activeTimeframe,
+            candles: structuralCandles,
+            livePrice: currentPrice,
+            change24hPct,
+            saCompositeScore:
+              saChartSummary.totalCount > 0 ? saChartSummary.compositeScore : null,
+            strategyConfig: activeStrategyCfg,
+          })
         : null;
 
     const liveEq =
@@ -2643,17 +2711,35 @@ export default function App() {
         ? liveAccountSnapshot.futuresAvailableUsd ?? 0
         : state.futuresCashUsdt;
 
+    const liveRemoteOpenOrders =
+      wsMode === 'LIVE' && liveAccountSnapshot?.ok ? (liveAccountSnapshot.openOrders ?? []) : [];
+
     const positionsSummary =
       wsMode === 'LIVE' && liveAccountSnapshot?.ok
-        ? (liveAccountSnapshot.positions ?? []).slice(0, 6).map((p) => ({
-            symbol: p.symbol,
-            side: (p.side === 'SHORT' ? 'SHORT' : 'LONG') as 'LONG' | 'SHORT',
-            quantity: p.quantity,
-            avgEntryPrice: p.avgEntryPrice,
-            unrealizedPnlUsd: p.unrealizedPnl,
-            unrealizedPnlPct: p.unrealizedPnlPct,
-          }))
-        : state.positions.slice(0, 6).map((p) => {
+        ? (liveAccountSnapshot.positions ?? []).slice(0, 8).map((p) => {
+            const pSide = (p.side === 'SHORT' ? 'SHORT' : 'LONG') as 'LONG' | 'SHORT';
+            const prot = detectExchangeProtectionForPosition(liveRemoteOpenOrders, {
+              symbol: p.symbol,
+              side: pSide,
+              avgEntryPrice: p.avgEntryPrice,
+            });
+            const overrideKey = `${p.symbol}::${pSide}`;
+            const localSl = liveTpSlOverrides[overrideKey]?.stopLossPrice;
+            const resolvedSl = localSl && localSl > 0 ? localSl : null;
+            return {
+              symbol: p.symbol,
+              side: pSide,
+              quantity: p.quantity,
+              avgEntryPrice: p.avgEntryPrice,
+              marketValueUsd: p.marketValue,
+              leverage: p.leverage,
+              hasStopLoss: Boolean(prot.hasStopLoss || (localSl && localSl > 0)),
+              stopLossPrice: resolvedSl,
+              unrealizedPnlUsd: p.unrealizedPnl,
+              unrealizedPnlPct: p.unrealizedPnlPct,
+            };
+          })
+        : state.positions.slice(0, 8).map((p) => {
             const mark = tickers[p.symbol]?.price ?? p.avgEntryPrice;
             const sign = p.side === 'SHORT' ? -1 : 1;
             const pnlUsd = Number(((mark - p.avgEntryPrice) * p.quantity * sign).toFixed(2));
@@ -2666,6 +2752,10 @@ export default function App() {
               side: p.side,
               quantity: p.quantity,
               avgEntryPrice: p.avgEntryPrice,
+              marketValueUsd: Number((Math.abs(p.quantity) * mark).toFixed(2)),
+              leverage: p.leverage,
+              hasStopLoss: Boolean(p.stopLossPrice && p.stopLossPrice > 0),
+              stopLossPrice: p.stopLossPrice && p.stopLossPrice > 0 ? p.stopLossPrice : null,
               unrealizedPnlUsd: pnlUsd,
               unrealizedPnlPct: pnlPct,
             };
@@ -2690,6 +2780,39 @@ export default function App() {
         executionChannel: o.executionChannel,
       }));
 
+    const levPreview = computeAccountTotalLeveragePreview({
+      positions:
+        wsMode === 'LIVE' && liveAccountSnapshot?.ok
+          ? (liveAccountSnapshot.positions ?? []).map((p) => ({
+              symbol: p.symbol,
+              marketType: p.marketType,
+              quantity: p.quantity,
+              avgEntryPrice: p.avgEntryPrice,
+              marketValue: p.marketValue,
+            }))
+          : state.positions.map((p) => ({
+              symbol: p.symbol,
+              marketType: p.marketType,
+              quantity: p.quantity,
+              avgEntryPrice: p.avgEntryPrice,
+            })),
+      openOrders: openOrdersSummary.map((o) => ({
+        status: 'OPEN',
+        marketType: o.marketType,
+        side: o.side,
+        quantity: o.quantity,
+        price: o.price,
+      })),
+      newOrderNotionalUsd: 0,
+      newOrderMarginUsd: 0,
+      isNewOrderOpeningFutures: false,
+      accountEquityUsd: liveEq,
+      availableFuturesMarginUsd: liveFutCash,
+      priceMap,
+    });
+
+    const nakedPositionCount = positionsSummary.filter((p) => !p.hasStopLoss).length;
+
     return {
       workspaceMode: wsMode,
       executionMode: wsMode,
@@ -2707,6 +2830,57 @@ export default function App() {
         winRatePct: liveBench?.winRatePct,
         profitFactor: liveBench?.profitFactor,
         totalTrades: liveBench?.totalTrades,
+        longWinRatePct: liveBench?.longWinRatePct,
+        longProfitFactor: liveBench?.longProfitFactor,
+        shortWinRatePct: liveBench?.shortWinRatePct,
+        shortProfitFactor: liveBench?.shortProfitFactor,
+      },
+      telemetrySummary: activeTelemetry
+        ? {
+            dealingRangePct: activeTelemetry.structureAndVpvr.dealingRangePct,
+            zone: activeTelemetry.structureAndVpvr.zone,
+            ictBias: activeTelemetry.structureAndVpvr.ictBias,
+            maAlignment: activeTelemetry.trendAndExtremes.maAlignment,
+            zScore20: activeTelemetry.trendAndExtremes.zScore20,
+            zScoreLabel: activeTelemetry.trendAndExtremes.zScoreLabel,
+            keltnerState: activeTelemetry.trendAndExtremes.keltnerState,
+            pocPrice: activeTelemetry.structureAndVpvr.pocPrice,
+            nearestResistance: activeTelemetry.structureAndVpvr.nearestResistances[0]
+              ? {
+                  label: activeTelemetry.structureAndVpvr.nearestResistances[0].label,
+                  price: activeTelemetry.structureAndVpvr.nearestResistances[0].price,
+                  distancePct: activeTelemetry.structureAndVpvr.nearestResistances[0].distancePct,
+                }
+              : null,
+            nearestSupport: activeTelemetry.structureAndVpvr.nearestSupports[0]
+              ? {
+                  label: activeTelemetry.structureAndVpvr.nearestSupports[0].label,
+                  price: activeTelemetry.structureAndVpvr.nearestSupports[0].price,
+                  distancePct: activeTelemetry.structureAndVpvr.nearestSupports[0].distancePct,
+                }
+              : null,
+            anomalyTriggers: activeTelemetry.anomalyTriggers.slice(0, 4),
+          }
+        : null,
+      strategyMatrixSummary: activeTelemetry
+        ? activeTelemetry.strategyReferences.slice(0, 5).map((sr) => ({
+            strategyMode: sr.strategyMode,
+            shortName: sr.shortName,
+            instantState: sr.instantState,
+            longWinRatePct: sr.longWinRatePct,
+            longProfitFactor: sr.longProfitFactor,
+            shortWinRatePct: sr.shortWinRatePct,
+            shortProfitFactor: sr.shortProfitFactor,
+          }))
+        : undefined,
+      sentimentSummary: {
+        eventCount: anchoredSentimentEvents.length,
+        saCompositeScore: saChartSummary.totalCount > 0 ? saChartSummary.compositeScore : null,
+        topHeadlines: anchoredSentimentEvents.slice(0, 3).map((ev) => ({
+          title: ev.title,
+          polarity: ev.baselinePolarity,
+          isOpinion: ev.eventType === 'SUBSCRIBER_NOTE' || ev.eventType === 'ANALYSIS',
+        })),
       },
       selectedRegion: terminalAmbientPatch.selectedRegion ?? null,
       ticketDraft: terminalAmbientPatch.ticketDraft ?? null,
@@ -2715,6 +2889,9 @@ export default function App() {
         totalEquityUsd: liveEq,
         availableCashUsd: liveSpotCash,
         futuresCashUsd: liveFutCash,
+        totalEffectiveLeverage: levPreview.currentTotalLeverage,
+        futuresNotionalUsd: levPreview.currentFuturesNotionalUsd,
+        nakedPositionCount,
         positions: positionsSummary,
         openOrders: openOrdersSummary,
       },
@@ -2730,7 +2907,10 @@ export default function App() {
     state.futuresCashUsdt,
     state.positions,
     state.orders,
-    candles,
+    structuralCandles,
+    anchoredSentimentEvents,
+    liveTpSlOverrides,
+    priceMap,
     deploymentStore,
     liveAccountSnapshot,
     totalEquityUsdt,
@@ -2793,7 +2973,7 @@ export default function App() {
               whileTap={{ scale: 0.96 }}
               transition={SPRING_TACTILE}
               onClick={() => setAgentDrawerOpen((v) => !v)}
-              title="打开 QuantDesk AI Agent 副驾 (Cmd/Ctrl + J)"
+              title="打开 ✨ AI 决策官 (Cmd/Ctrl + J)"
               className={`inline-flex items-center gap-1.5 h-9 md:h-8 px-2.5 md:px-3 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 agentDrawerOpen
                   ? 'border-[var(--qd-accent)] bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)]'
@@ -2801,7 +2981,7 @@ export default function App() {
               }`}
             >
               <Sparkles className="h-3.5 w-3.5 text-[var(--qd-accent-text)]" />
-              <span>Agent</span>
+              <span>AI 决策官</span>
               <span className="hidden lg:inline text-[10px] font-mono text-[var(--qd-text-muted)]">
                 ⌘J
               </span>
@@ -2884,6 +3064,12 @@ export default function App() {
             dailyPnlPct={dailyPnlPct}
             liveAccountSnapshot={liveAccountSnapshot}
             syncingLiveAccount={syncingLiveAccount}
+            syncState={syncState}
+            lastSyncedAt={lastSyncedAt}
+            lastSyncLatencyMs={lastSyncLatencyMs}
+            syncError={syncError}
+            orderPlans={orderPlans}
+            onRefreshOrderPlans={refreshOrderPlans}
             liveTradeHistory={liveTradeHistory}
             loadingLiveTrades={loadingLiveTrades}
             manualCostOverrides={manualCostOverrides}
@@ -2948,6 +3134,10 @@ export default function App() {
             }}
             onOpenSentimentGateway={() => {
               setGatewaySubTab('sentiment');
+              setActiveTab('exchanges');
+            }}
+            onOpenAlertPushSettings={() => {
+              setGatewaySubTab('alerts_push');
               setActiveTab('exchanges');
             }}
             onOpenPaperSandbox={openPaperSandbox}
@@ -3125,6 +3315,10 @@ export default function App() {
                     setGatewaySubTab('sentiment');
                     setActiveTab('exchanges');
                   }}
+                  onOpenAlertPushSettings={() => {
+                    setGatewaySubTab('alerts_push');
+                    setActiveTab('exchanges');
+                  }}
                   deploymentStore={deploymentStore}
                   onChangeDeploymentStore={setDeploymentStore}
                   onOpenGlobalAgent={openGlobalAgent}
@@ -3158,6 +3352,7 @@ export default function App() {
             onRefreshStatus={refreshExecutionStatus}
             onAccountSynced={setLiveAccountSnapshot}
             onJumpToTerminal={() => setActiveTab('terminal')}
+            onOpenAgentDrawer={() => setAgentDrawerOpen(true)}
           />
         )}
 
@@ -3240,6 +3435,10 @@ export default function App() {
           if (target) {
             void handleCancelOrder(target);
           }
+        }}
+        onOpenModelGateway={() => {
+          setGatewaySubTab('ai_models');
+          setActiveTab('exchanges');
         }}
       />
     </div>

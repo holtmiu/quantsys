@@ -219,6 +219,7 @@ export function validateOrderRisk(params: {
 
   if (isFutures) {
     // 1. Single-trade max stop-loss risk check (default <= 1.5% of total account equity; 0 = unlimited)
+    // Uses shared planTotalRiskUsd when a trade is split into multiple legs so split orders cannot bypass risk limits.
     const maxSingleTradeRiskPct =
       riskConfig.maxSingleTradeRiskPct === undefined ? 1.5 : riskConfig.maxSingleTradeRiskPct;
     if (
@@ -228,13 +229,23 @@ export function validateOrderRisk(params: {
       order.stopLossPrice > 0 &&
       accountEquityUsdt > 0
     ) {
-      const stopLossUsd = Math.abs(order.price - order.stopLossPrice) * order.quantity;
-      const stopLossRiskPct = (stopLossUsd / accountEquityUsdt) * 100;
+      const legStopLossUsd = Math.abs(order.price - order.stopLossPrice) * order.quantity;
+      const effectiveStopLossUsd =
+        typeof order.planTotalRiskUsd === 'number' &&
+        Number.isFinite(order.planTotalRiskUsd) &&
+        order.planTotalRiskUsd > legStopLossUsd
+          ? order.planTotalRiskUsd
+          : legStopLossUsd;
+      const stopLossRiskPct = (effectiveStopLossUsd / accountEquityUsdt) * 100;
       if (stopLossRiskPct > maxSingleTradeRiskPct + 1e-6) {
+        const splitHint =
+          order.planTotalRiskUsd && order.planTotalRiskUsd > legStopLossUsd
+            ? '（按分批计划总风险合并计算）'
+            : '';
         return {
           approved: false,
           code: 'MAX_SINGLE_TRADE_RISK_EXCEEDED',
-          reason: `${order.symbol} 合约单笔止损风险达 ${stopLossRiskPct.toFixed(2)}%（预计亏 -$${stopLossUsd.toFixed(2)}），超出单笔最大风险上限 ${maxSingleTradeRiskPct.toFixed(1)}% 权益，可在账号设置放宽或用「以损定仓」缩减数量。`,
+          reason: `${order.symbol} 合约单笔止损风险达 ${stopLossRiskPct.toFixed(2)}%${splitHint}（预计亏 -$${effectiveStopLossUsd.toFixed(2)}），超出单笔最大风险上限 ${maxSingleTradeRiskPct.toFixed(1)}% 权益，可在账号设置放宽或用「以损定仓」缩减数量。`,
           projectedExposurePct,
         };
       }

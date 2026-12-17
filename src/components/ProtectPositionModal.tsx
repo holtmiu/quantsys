@@ -14,6 +14,7 @@ export interface ProtectPositionTarget {
   suggestedStopLoss?: number | null;
   suggestedTakeProfit?: number | null;
   provenanceId?: string;
+  planId?: string;
 }
 
 export interface ProtectPositionResult {
@@ -46,6 +47,7 @@ export const ProtectPositionModal: React.FC<ProtectPositionModalProps> = ({
 }) => {
   const [slInput, setSlInput] = useState('');
   const [tpInput, setTpInput] = useState('');
+  const [closePositionMode, setClosePositionMode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
 
@@ -67,6 +69,7 @@ export const ProtectPositionModal: React.FC<ProtectPositionModalProps> = ({
         : null;
     setSlInput(suggestedSl ? fmtInput(suggestedSl) : '');
     setTpInput(suggestedTp ? fmtInput(suggestedTp) : '');
+    setClosePositionMode(false);
     setServerError(null);
   }, [target]);
 
@@ -262,6 +265,8 @@ export const ProtectPositionModal: React.FC<ProtectPositionModalProps> = ({
           stopLossPrice: validation.slNum ?? null,
           takeProfitPrice: validation.tpNum ?? null,
           provenanceId: target.provenanceId,
+          planId: target.planId,
+          closePosition: closePositionMode,
         }),
       });
       const json = (await resp.json()) as ProtectPositionResult;
@@ -303,11 +308,20 @@ export const ProtectPositionModal: React.FC<ProtectPositionModalProps> = ({
                 id="protect-position-modal-title"
                 className="text-sm font-semibold text-[var(--qd-text)]"
               >
-                持仓条件止盈 / 止损保护 (STOP_MARKET)
+                持仓条件止盈 / 止损保护 (Algo Order API)
               </h3>
               <p className="text-[11px] text-[var(--qd-text-muted)]">
-                直发交易所条件触发单，触发前不立即成交、绝不误平仓
+                通过 Binance Algo 条件单接口直发 STOP_MARKET / TAKE_PROFIT_MARKET（触发前不成交）
               </p>
+              <label className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-[var(--qd-text-secondary)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={closePositionMode}
+                  onChange={(e) => setClosePositionMode(e.target.checked)}
+                  className="rounded border-[var(--qd-border)]"
+                />
+                <span>使用整仓保护 (closePosition=true，默认按当前持仓数量 reduceOnly=true)</span>
+              </label>
             </div>
           </div>
           <button

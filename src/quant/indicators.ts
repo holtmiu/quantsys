@@ -227,3 +227,54 @@ export function calculateMACD(
   return { macd, signal, histogram };
 }
 
+/**
+ * Rolling Z-Score standard deviation departure: (value - SMA(period)) / RollingStd(period).
+ * Quantifies objective extreme price deviation (e.g., > +2σ overbought stretch vs < -2σ oversold washout).
+ */
+export function calculateZScore(values: number[], period = 20): (number | null)[] {
+  if (period <= 1) {
+    throw new Error('Z-Score period must be > 1');
+  }
+  const sma = calculateSMA(values, period);
+  const std = calculateRollingStd(values, period);
+  const result: (number | null)[] = new Array(values.length).fill(null);
+  for (let i = 0; i < values.length; i++) {
+    const m = sma[i];
+    const s = std[i];
+    if (m !== null && s !== null) {
+      result[i] = s <= 1e-12 ? 0 : (values[i] - m) / s;
+    }
+  }
+  return result;
+}
+
+/**
+ * Keltner Volatility Channels: EMA(emaPeriod) ± atrMultiplier * ATR(atrPeriod)
+ */
+export function calculateKeltnerChannels(
+  candles: Candle[],
+  emaPeriod = 20,
+  atrPeriod = 14,
+  atrMultiplier = 1.5
+): {
+  upper: (number | null)[];
+  middle: (number | null)[];
+  lower: (number | null)[];
+} {
+  const closes = candles.map((c) => c.close);
+  const middle = calculateEMA(closes, emaPeriod);
+  const atr = calculateATR(candles, atrPeriod);
+  const upper: (number | null)[] = new Array(candles.length).fill(null);
+  const lower: (number | null)[] = new Array(candles.length).fill(null);
+  for (let i = 0; i < candles.length; i++) {
+    const m = middle[i];
+    const a = atr[i];
+    if (m !== null && a !== null) {
+      upper[i] = m + atrMultiplier * a;
+      lower[i] = m - atrMultiplier * a;
+    }
+  }
+  return { upper, middle, lower };
+}
+
+

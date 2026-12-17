@@ -22,6 +22,8 @@ export interface StrategyBenchmarkInput {
   activeConfigOverride?: Partial<MaStrategyConfig>;
   /** Optional cap on bars evaluated (defaults to full loaded array up to 1500 bars) */
   lookbackBars?: number;
+  /** When true (default for Quant Telemetry sensors), forces allowShort=true on all plugins for unbiased bidirectional stats */
+  bidirectional?: boolean;
 }
 
 export interface StrategyBenchmarkResult {
@@ -35,7 +37,7 @@ export interface StrategyBenchmarkResult {
   computedAt: number;
 }
 
-const BENCHMARK_CACHE_LIMIT = 64;
+const BENCHMARK_CACHE_LIMIT = 96;
 const benchmarkCache = new Map<string, StrategyBenchmarkResult>();
 
 function computeCompositeRank(row: StrategyBenchmarkRow): number {
@@ -65,13 +67,47 @@ export function clearStrategyBenchmarkCache(): void {
   benchmarkCache.clear();
 }
 
+function deriveInstantStrategyState(
+  candles: Candle[],
+  trades: ReturnType<typeof runMaTrendBacktest>['trades'],
+  fastMa: (number | null)[],
+  slowMa: (number | null)[]
+): 'LONG' | 'SHORT' | 'NEUTRAL' {
+  if (candles.length === 0) return 'NEUTRAL';
+  const lastTime = candles[candles.length - 1].time;
+  const recentWindowSec =
+    candles.length >= 2 ? Math.max(60, (lastTime - candles[candles.length - 2].time) * 4) : 3600;
+  // Check if last simulated trade is still open at the latest bar or entered recently
+  if (trades.length > 0) {
+    const lastTrade = trades[trades.length - 1];
+    if (lastTrade.exitReason === 'END_OF_DATA' || lastTime - lastTrade.entryTime <= recentWindowSec) {
+      return lastTrade.side;
+    }
+  }
+  const idx = candles.length - 1;
+  const f = fastMa[idx];
+  const s = slowMa[idx];
+  if (f !== null && s !== null) {
+    if (f > s * 1.0005) return 'LONG';
+    if (f < s * 0.9995) return 'SHORT';
+  }
+  return 'NEUTRAL';
+}
+
 /**
- * Benchmarks all 5 registered QuantStrategyPlugins in-memory on the currently loaded
+ * Benchmarks all registered QuantStrategyPlugins in-memory on the currently loaded
  * candles for a symbol & timeframe, using strict position-level aggregation from
- * `runMaTrendBacktest`. Memoized by `(symbol, timeframe, lastBarTime, barCount, override)`.
+ * `runMaTrendBacktest`. Memoized by `(symbol, timeframe, lastBarTime, barCount, bidirectional, override)`.
  */
 export function benchmarkAllStrategies(input: StrategyBenchmarkInput): StrategyBenchmarkResult {
-  const { symbol, timeframe, activeStrategyMode, activeConfigOverride, lookbackBars } = input;
+  const {
+    symbol,
+    timeframe,
+    activeStrategyMode,
+    activeConfigOverride,
+    lookbackBars,
+    bidirectional = true,
+  } = input;
   const effectiveCandles =
     lookbackBars && lookbackBars > 60 && input.candles.length > lookbackBars
       ? input.candles.slice(-lookbackBars)
@@ -82,11 +118,10 @@ export function benchmarkAllStrategies(input: StrategyBenchmarkInput): StrategyB
   const lastBarTime = effectiveCandles.length > 0 ? effectiveCandles[effectiveCandles.length - 1].time : 0;
   const overrideFp = buildConfigFingerprint(activeConfigOverride);
   const fp = activeStrategyMode && overrideFp ? `${activeStrategyMode}:${overrideFp}` : '';
-  const cacheKey = `${symbol}|${timeframe}|${lastBarTime}|${effectiveCandles.length}|${fp}`;
+  const cacheKey = `${symbol}|${timeframe}|${lastBarTime}|${effectiveCandles.length}|bidir=${bidirectional ? 1 : 0}|${fp}`;
 
   const cached = benchmarkCache.get(cacheKey);
   if (cached) {
-    // Refresh activeRow flag in case caller passed a different activeStrategyMode without changing override
     const refreshedRows = cached.rows.map((r) => ({
       ...r,
       isActive: activeStrategyMode ? r.strategyMode === activeStrategyMode : r.isActive,
@@ -107,7 +142,9 @@ export function benchmarkAllStrategies(input: StrategyBenchmarkInput): StrategyB
     const plugin = STRATEGY_PLUGINS[mode];
     const baseCfg: MaStrategyConfig = {
       ...plugin.defaultConfig,
+      ...(bidirectional ? { allowShort: true } : {}),
       ...(activeStrategyMode === mode && activeConfigOverride ? activeConfigOverride : {}),
+      ...(bidirectional && activeConfigOverride?.allowShort === undefined ? { allowShort: true } : {}),
       strategyMode: mode,
     };
 
@@ -125,8 +162,11 @@ export function benchmarkAllStrategies(input: StrategyBenchmarkInput): StrategyB
         totalTrades: 0,
         longTrades: 0,
         longWinRatePct: 0,
+        longProfitFactor: 0,
         shortTrades: 0,
         shortWinRatePct: 0,
+        shortProfitFactor: 0,
+        instantState: 'NEUTRAL',
         isRecommendedForTf: plugin.recommendedTimeframes.includes(timeframe),
         isActive: activeStrategyMode === mode,
       });
@@ -148,8 +188,11 @@ export function benchmarkAllStrategies(input: StrategyBenchmarkInput): StrategyB
       totalTrades: m.totalTrades,
       longTrades: m.longStats?.trades ?? 0,
       longWinRatePct: Number((m.longStats?.winRatePct ?? 0).toFixed(1)),
+      longProfitFactor: Number((m.longStats?.profitFactor ?? 0).toFixed(2)),
       shortTrades: m.shortStats?.trades ?? 0,
       shortWinRatePct: Number((m.shortStats?.winRatePct ?? 0).toFixed(1)),
+      shortProfitFactor: Number((m.shortStats?.profitFactor ?? 0).toFixed(2)),
+      instantState: deriveInstantStrategyState(effectiveCandles, res.trades, res.fastMa, res.slowMa),
       isRecommendedForTf: plugin.recommendedTimeframes.includes(timeframe),
       isActive: activeStrategyMode === mode,
     });
@@ -199,6 +242,7 @@ export function getActiveStrategyBenchmark(
     candles,
     activeStrategyMode: strategyMode,
     activeConfigOverride: configOverride,
+    bidirectional: true,
   });
   return (
     bench.rows.find((r) => r.strategyMode === strategyMode) ??
@@ -217,8 +261,11 @@ export function getActiveStrategyBenchmark(
         totalTrades: 0,
         longTrades: 0,
         longWinRatePct: 0,
+        longProfitFactor: 0,
         shortTrades: 0,
         shortWinRatePct: 0,
+        shortProfitFactor: 0,
+        instantState: 'NEUTRAL',
         isRecommendedForTf: plugin.recommendedTimeframes.includes(timeframe),
         isActive: true,
       };

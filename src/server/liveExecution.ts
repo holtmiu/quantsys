@@ -13,6 +13,24 @@ import {
   shouldPaperLimitOrderFill,
   validateTpSlLevels,
 } from '../quant/tpSl.ts';
+import {
+  computeOrderPlanLifecycle,
+  generateClientAlgoId,
+  generateOrderPlanId,
+  isDeterministicExchangeError,
+  isProtectionEndpointOutageError,
+  reconcilePlansAgainstExchange,
+} from '../quant/orderLifecycle.ts';
+import {
+  executeWithIdempotency,
+  getOrderPlanById,
+  getProtectionModuleHealth,
+  listOrderPlans,
+  recordProtectionOutcome,
+  resetProtectionModuleHealth,
+  saveAllOrderPlans,
+  upsertOrderPlan,
+} from './orderPlanStore.ts';
 import type {
   ExchangeId,
   ExecutionMode,
@@ -22,15 +40,21 @@ import type {
   LiveAccountSnapshot,
   MarketType,
   OrderExecuteResponse,
+  OrderLifecycleState,
+  OrderPlanEntryLeg,
+  OrderPlanRecord,
   OrderRecord,
   OrderSide,
   OrderStatus,
   OrderType,
   PositionRecord,
   PositionTradeFill,
+  ProtectiveOrderLeg,
+  ReconciliationDiffItem,
   RiskConfig,
   SymbolId,
   SymbolTradeHistoryPayload,
+  SyncHealthState,
   VenueBalanceItem,
   VenueConnectivityResult,
   VenueDiagnosticCheck,
@@ -56,6 +80,8 @@ import {
 } from '../quant/pnlLedger.ts';
 import type { UnifiedPnlCapitalFlowSummary, UnifiedPnlLedgerPayload } from '../quant/types.ts';
 
+export { getProtectionModuleHealth, resetProtectionModuleHealth };
+
 export interface SignedHttpRequest {
   url: string;
   method: 'GET' | 'POST' | 'DELETE';
@@ -79,6 +105,16 @@ export interface ExecuteLiveOrderParams {
   stopLossPrice?: number;
   referenceMarketPrice?: number;
   clientOrderId?: string;
+  planId?: string;
+  idempotencyKey?: string;
+  splitIndex?: number;
+  splitTotal?: number;
+  splitReason?: string;
+  planTotalRiskUsd?: number;
+  planTotalQuantity?: number;
+  allowUnprotectedOpen?: boolean;
+  /** Optional custom file path for order plan & idempotency persistence (for isolated tests) */
+  planStorePath?: string;
   executionMode: ExecutionMode;
   source: 'MANUAL' | 'AUTO_MA_STRATEGY' | 'KILL_SWITCH';
   riskContext: {
@@ -97,6 +133,8 @@ export interface CancelLiveOrderParams {
   venueId: ExchangeId;
   symbol: SymbolId;
   exchangeOrderId: string;
+  clientAlgoId?: string;
+  isConditional?: boolean;
   marketType?: MarketType;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
@@ -478,10 +516,13 @@ export function evaluateExecutionStatus(
     },
   };
 
+  const protHealth = getProtectionModuleHealth();
   return {
     liveTradingArmed,
     serverMaxLiveNotionalUsd,
     venues,
+    protectionModuleHealthy: protHealth.healthy,
+    protectionModuleReason: protHealth.reason,
   };
 }
 
@@ -503,6 +544,10 @@ export function buildBinanceSignedRequest(params: {
     | '/sapi/v1/account/apiRestrictions'
     | '/fapi/v1/order'
     | '/fapi/v1/openOrders'
+    | '/fapi/v1/algoOrder'
+    | '/fapi/v1/algoOpenOrders'
+    | '/fapi/v1/openAlgoOrders'
+    | '/fapi/v1/allAlgoOrders'
     | '/fapi/v1/leverage'
     | '/fapi/v1/marginType'
     | '/fapi/v2/account'
@@ -515,8 +560,11 @@ export function buildBinanceSignedRequest(params: {
     | '/papi/v1/um/positionRisk'
     | '/papi/v1/um/order'
     | '/papi/v1/um/openOrders'
-    | '/papi/v1/um/conditional/order'
-    | '/papi/v1/um/conditional/openOrders'
+    | '/papi/v1/um/algo/order'
+    | '/papi/v1/um/algo/allOpenOrders'
+    | '/papi/v1/um/algo/algoOrder'
+    | '/papi/v1/um/algo/openAlgoOrders'
+    | '/papi/v1/um/algo/allAlgoOrders'
     | '/papi/v1/um/leverage'
     | '/papi/v1/um/income'
     | '/papi/v1/um/userTrades';
@@ -563,6 +611,77 @@ export function buildBinanceSignedRequest(params: {
 export interface BinanceSymbolFilterSpec {
   tickSize?: string;
   stepSize?: string;
+  minQty?: string;
+  minNotional?: string;
+}
+
+/**
+ * Pure Binance Algo Order API payload builder (shared by PAPI /papi/v1/um/algo/order
+ * and Classic FAPI /fapi/v1/algoOrder).
+ * Enforces official 2026 Algo Order field names (`algoType=CONDITIONAL`, `type`,
+ * `triggerPrice`, `activatePrice`, `clientAlgoId`) and strict One-Way vs Hedge Mode
+ * compatibility (`reduceOnly` omitted in Hedge Mode; `quantity` & `reduceOnly` omitted
+ * whenever `closePosition=true`).
+ */
+export function buildBinanceAlgoOrderPayload(params: {
+  nativeSymbol: string;
+  side: OrderSide;
+  type: 'STOP_MARKET' | 'TAKE_PROFIT_MARKET' | 'TRAILING_STOP_MARKET';
+  triggerPrice: string;
+  activatePrice?: string;
+  callbackRate?: number;
+  quantity?: string;
+  closePosition?: boolean;
+  hedgePositionSide?: 'LONG' | 'SHORT';
+  workingType?: 'MARK_PRICE' | 'CONTRACT_PRICE';
+  clientAlgoId: string;
+}): Record<string, string | number> {
+  const query: Record<string, string | number> = {
+    algoType: 'CONDITIONAL',
+    symbol: params.nativeSymbol,
+    side: params.side,
+    type: params.type,
+    workingType: params.workingType ?? 'MARK_PRICE',
+    clientAlgoId: params.clientAlgoId,
+  };
+
+  if (params.type === 'TRAILING_STOP_MARKET') {
+    if (params.activatePrice) {
+      query.activatePrice = params.activatePrice;
+    } else {
+      query.activatePrice = params.triggerPrice;
+    }
+    if (params.callbackRate !== undefined && Number.isFinite(params.callbackRate)) {
+      query.callbackRate = Number(Math.max(0.1, Math.min(5, params.callbackRate)).toFixed(2));
+    }
+  } else {
+    query.triggerPrice = params.triggerPrice;
+  }
+
+  if (params.hedgePositionSide) {
+    // Hedge Mode (双向持仓): positionSide specifies the leg; reduceOnly is forbidden by Binance
+    query.positionSide = params.hedgePositionSide;
+    if (params.closePosition) {
+      query.closePosition = 'true';
+    } else if (params.quantity && Number(params.quantity) > 0) {
+      query.quantity = params.quantity;
+    } else {
+      query.closePosition = 'true';
+    }
+  } else {
+    // One-Way Mode (单向持仓)
+    if (params.closePosition) {
+      // Binance strictly rejects closePosition=true combined with quantity or reduceOnly
+      query.closePosition = 'true';
+    } else if (params.quantity && Number(params.quantity) > 0) {
+      query.quantity = params.quantity;
+      query.reduceOnly = 'true';
+    } else {
+      query.closePosition = 'true';
+    }
+  }
+
+  return query;
 }
 
 /**
@@ -643,17 +762,28 @@ function parseBinanceExchangeInfoFilters(
     const filters = Array.isArray(rec.filters) ? rec.filters : [];
     let tickSize: string | undefined;
     let stepSize: string | undefined;
+    let minQty: string | undefined;
+    let minNotional: string | undefined;
     for (const f of filters) {
       if (!f || typeof f !== 'object') continue;
       const fr = f as Record<string, unknown>;
       if (fr.filterType === 'PRICE_FILTER' && typeof fr.tickSize === 'string') {
         tickSize = fr.tickSize;
-      } else if (fr.filterType === 'LOT_SIZE' && typeof fr.stepSize === 'string') {
-        stepSize = fr.stepSize;
+      } else if (fr.filterType === 'LOT_SIZE') {
+        if (typeof fr.stepSize === 'string') stepSize = fr.stepSize;
+        if (typeof fr.minQty === 'string') minQty = fr.minQty;
+      } else if (fr.filterType === 'MIN_NOTIONAL' || fr.filterType === 'NOTIONAL') {
+        if (typeof fr.notional === 'string') minNotional = fr.notional;
+        else if (typeof fr.minNotional === 'string') minNotional = fr.minNotional;
       }
     }
-    if (tickSize || stepSize) {
-      map.set(sym, { tickSize, stepSize });
+    if (tickSize || stepSize || minQty || minNotional) {
+      const spec: BinanceSymbolFilterSpec = {};
+      if (tickSize !== undefined) spec.tickSize = tickSize;
+      if (stepSize !== undefined) spec.stepSize = stepSize;
+      if (minQty !== undefined) spec.minQty = minQty;
+      if (minNotional !== undefined) spec.minNotional = minNotional;
+      map.set(sym, spec);
     }
   }
   return map;
@@ -2371,6 +2501,7 @@ export async function fetchLiveAccountSnapshot(
             symbol: `${base}/USDT:PERP`,
             quantity: absQty,
             avgEntryPrice: entryPx,
+            markPrice: Number.isFinite(markPx) && markPx > 0 ? markPx : undefined,
             marketValue: Number(notional.toFixed(2)),
             unrealizedPnl: Number(uPnl.toFixed(2)),
             unrealizedPnlPct: uPct,
@@ -2390,21 +2521,27 @@ export async function fetchLiveAccountSnapshot(
         isConditionalBook = false
       ): VenueOpenOrderItem[] => {
         const parsed = JSON.parse(rawText) as unknown;
-        if (!Array.isArray(parsed)) return [];
+        const rows = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).orders)
+            ? ((parsed as Record<string, unknown>).orders as unknown[])
+            : [];
         const out: VenueOpenOrderItem[] = [];
-        for (const row of parsed as Array<Record<string, unknown>>) {
+        for (const row of rows as Array<Record<string, unknown>>) {
           const nativeSym = String(row.symbol ?? '').toUpperCase();
           if (!nativeSym) continue;
-          const origQty = Number(row.origQty ?? 0);
+          const rawOrigQty = Number(row.origQty ?? row.quantity ?? 0);
           const execQty = Number(row.executedQty ?? 0);
           const closePos =
             row.closePosition === true || String(row.closePosition ?? '').toLowerCase() === 'true';
-          const remainingQty = Math.max(0, origQty - (Number.isFinite(execQty) ? execQty : 0));
-          const rawStopPx = Number(row.stopPrice ?? 0);
+          const remainingQty = Math.max(0, rawOrigQty - (Number.isFinite(execQty) ? execQty : 0));
+          const rawTriggerPx = Number(row.triggerPrice ?? row.stopPrice ?? 0);
+          const rawActivatePx = Number(row.activatePrice ?? row.activationPrice ?? 0);
           const rawLimitPx = Number(row.price ?? 0);
           const price =
             (Number.isFinite(rawLimitPx) && rawLimitPx > 0 ? rawLimitPx : 0) ||
-            (Number.isFinite(rawStopPx) && rawStopPx > 0 ? rawStopPx : 0);
+            (Number.isFinite(rawTriggerPx) && rawTriggerPx > 0 ? rawTriggerPx : 0) ||
+            (Number.isFinite(rawActivatePx) && rawActivatePx > 0 ? rawActivatePx : 0);
           if ((!closePos && (!Number.isFinite(remainingQty) || remainingQty <= 0)) || !Number.isFinite(price) || price <= 0) {
             continue;
           }
@@ -2422,7 +2559,9 @@ export async function fetchLiveAccountSnapshot(
             closePos ||
             row.reduceOnly === true ||
             String(row.reduceOnly ?? '').toLowerCase() === 'true';
-          const posSide = String(row.positionSide ?? 'BOTH').toUpperCase();
+          const posSideRaw = String(row.positionSide ?? 'BOTH').toUpperCase();
+          const posSide: 'BOTH' | 'LONG' | 'SHORT' =
+            posSideRaw === 'LONG' ? 'LONG' : posSideRaw === 'SHORT' ? 'SHORT' : 'BOTH';
           let futuresAction: FuturesOrderAction | undefined;
           if (marketType === 'FUTURES') {
             if (posSide === 'SHORT') {
@@ -2435,35 +2574,63 @@ export async function fetchLiveAccountSnapshot(
               futuresAction = side === 'BUY' ? 'OPEN_LONG' : 'OPEN_SHORT';
             }
           }
-          const rawSubType = String(row.strategyType ?? row.type ?? 'LIMIT').toUpperCase();
+          const rawSubType = String(row.orderType ?? row.type ?? row.strategyType ?? 'LIMIT').toUpperCase();
+          const rawAlgoType = typeof row.algoType === 'string' ? row.algoType.toUpperCase() : undefined;
+          const rawAlgoStatus =
+            typeof row.algoStatus === 'string'
+              ? row.algoStatus.toUpperCase()
+              : typeof row.strategyStatus === 'string'
+                ? row.strategyStatus.toUpperCase()
+                : undefined;
           const isCond =
             isConditionalBook ||
+            rawAlgoType === 'CONDITIONAL' ||
             rawSubType.includes('STOP') ||
             rawSubType.includes('TAKE_PROFIT') ||
             rawSubType.includes('TRAILING');
           const orderType: OrderType = rawSubType === 'MARKET' ? 'MARKET' : 'LIMIT';
-          const tsMs = Number(row.updateTime ?? row.bookTime ?? row.time ?? now * 1000);
-          const idStr = String(row.orderId ?? row.strategyId ?? '');
+          const tsMs = Number(row.updateTime ?? row.createTime ?? row.bookTime ?? row.time ?? now * 1000);
+          const algoIdStr =
+            row.algoId !== undefined && row.algoId !== null && String(row.algoId) !== ''
+              ? String(row.algoId)
+              : undefined;
+          const idStr = String(algoIdStr ?? row.orderId ?? row.strategyId ?? '');
+          const clientAlgoIdStr =
+            typeof row.clientAlgoId === 'string' && row.clientAlgoId.trim()
+              ? row.clientAlgoId.trim()
+              : undefined;
           const clientIdStr =
-            typeof row.clientOrderId === 'string'
+            clientAlgoIdStr ??
+            (typeof row.clientOrderId === 'string'
               ? row.clientOrderId
               : typeof row.newClientStrategyId === 'string'
                 ? row.newClientStrategyId
-                : undefined;
+                : undefined);
+          const workingTypeRaw = String(row.workingType ?? 'MARK_PRICE').toUpperCase();
           out.push({
             exchangeOrderId: idStr,
             clientOrderId: clientIdStr,
+            algoId: algoIdStr,
+            clientAlgoId: clientAlgoIdStr,
+            algoType: rawAlgoType ?? (isCond ? 'CONDITIONAL' : undefined),
+            algoStatus: rawAlgoStatus,
             symbol: canonicalSym,
             nativeSymbol: nativeSym,
             marketType,
             side,
             futuresAction,
+            positionSide: posSide,
             type: orderType,
             orderSubType: rawSubType,
-            stopPrice: Number.isFinite(rawStopPx) && rawStopPx > 0 ? rawStopPx : undefined,
+            stopPrice: Number.isFinite(rawTriggerPx) && rawTriggerPx > 0 ? rawTriggerPx : undefined,
+            triggerPrice: Number.isFinite(rawTriggerPx) && rawTriggerPx > 0 ? rawTriggerPx : undefined,
+            activatePrice: Number.isFinite(rawActivatePx) && rawActivatePx > 0 ? rawActivatePx : undefined,
+            workingType: workingTypeRaw === 'CONTRACT_PRICE' ? 'CONTRACT_PRICE' : 'MARK_PRICE',
+            closePosition: closePos || undefined,
             isConditional: isCond,
             price,
             quantity: Number(remainingQty.toFixed(6)),
+            executedQty: Number.isFinite(execQty) && execQty > 0 ? Number(execQty.toFixed(6)) : 0,
             notionalUsdt: Number((remainingQty * price).toFixed(2)),
             reduceOnly,
             timestamp: Number.isFinite(tsMs) && tsMs > 1e11 ? Math.floor(tsMs / 1000) : now,
@@ -2490,6 +2657,8 @@ export async function fetchLiveAccountSnapshot(
       let syncedViaPapi = false;
       let syncedViaFapi = false;
       let papiDiagDetail = '';
+      let conditionalOrdersSynced = false;
+      let conditionalOrdersSyncError: string | undefined;
 
       // Tier 1: Probe Binance Portfolio Margin (统一账户 PAPI) on Mainnet
       if (binanceCfg.environment === 'MAINNET') {
@@ -2550,7 +2719,7 @@ export async function fetchLiveAccountSnapshot(
             sendSignedRequest(
               buildBinanceSignedRequest({
                 method: 'GET',
-                path: '/papi/v1/um/conditional/openOrders',
+                path: '/papi/v1/um/algo/openAlgoOrders',
                 queryParams: {},
                 apiKey: binanceApiKey,
                 apiSecret: binanceApiSecret,
@@ -2769,15 +2938,22 @@ export async function fetchLiveAccountSnapshot(
               try {
                 openOrders.push(...parseBinanceOpenOrders(papiProbe.condOpenOrdRes.value.text, 'FUTURES', true));
                 openOrdersSynced = true;
+                conditionalOrdersSynced = true;
               } catch {
-                // Ignore malformed conditional openOrders payload
+                // Ignore malformed algo openOrders payload
               }
+            } else if (papiProbe.condOpenOrdRes.status === 'fulfilled') {
+              conditionalOrdersSyncError = extractExchangeError(
+                papiProbe.condOpenOrdRes.value.data,
+                papiProbe.condOpenOrdRes.value.status,
+                '条件/Algo挂单同步失败'
+              );
             }
           }
         }
       }
 
-      // Tier 2: Classic USD-M Futures FAPI (/fapi/v2/account + /fapi/v2/positionRisk)
+      // Tier 2: Classic USD-M Futures FAPI (/fapi/v2/account + /fapi/v2/positionRisk + /fapi/v1/openAlgoOrders)
       if (!syncedViaPapi) {
         const posReq = buildBinanceSignedRequest({
           method: 'GET',
@@ -2809,10 +2985,21 @@ export async function fetchLiveAccountSnapshot(
           baseUrlOverride: futuresCfg.baseUrl,
           proxyToken: futuresCfg.proxyToken,
         });
-        const [posSettled, acctSettled, fapiOpenOrdSettled] = await Promise.allSettled([
+        const algoOpenOrdReq = buildBinanceSignedRequest({
+          method: 'GET',
+          path: '/fapi/v1/openAlgoOrders',
+          queryParams: {},
+          apiKey: binanceApiKey,
+          apiSecret: binanceApiSecret,
+          useTestnet: futuresCfg.useTestnet,
+          baseUrlOverride: futuresCfg.baseUrl,
+          proxyToken: futuresCfg.proxyToken,
+        });
+        const [posSettled, acctSettled, fapiOpenOrdSettled, fapiAlgoOpenSettled] = await Promise.allSettled([
           sendSignedRequest(posReq, fetchImpl),
           sendSignedRequest(acctReq, fetchImpl),
           sendSignedRequest(openOrdReq, fetchImpl),
+          sendSignedRequest(algoOpenOrdReq, fetchImpl),
         ]);
 
         if (acctSettled.status === 'fulfilled' && acctSettled.value.ok) {
@@ -2894,11 +3081,26 @@ export async function fetchLiveAccountSnapshot(
             }
             if (fapiOpenOrdSettled.status === 'fulfilled' && fapiOpenOrdSettled.value.ok) {
               try {
-                openOrders.push(...parseBinanceOpenOrders(fapiOpenOrdSettled.value.text, 'FUTURES'));
+                openOrders.push(...parseBinanceOpenOrders(fapiOpenOrdSettled.value.text, 'FUTURES', false));
                 openOrdersSynced = true;
               } catch {
                 // Ignore malformed fapi openOrders
               }
+            }
+            if (fapiAlgoOpenSettled.status === 'fulfilled' && fapiAlgoOpenSettled.value.ok) {
+              try {
+                openOrders.push(...parseBinanceOpenOrders(fapiAlgoOpenSettled.value.text, 'FUTURES', true));
+                openOrdersSynced = true;
+                conditionalOrdersSynced = true;
+              } catch {
+                // Ignore malformed fapi algo openOrders
+              }
+            } else if (fapiAlgoOpenSettled.status === 'fulfilled') {
+              conditionalOrdersSyncError = extractExchangeError(
+                fapiAlgoOpenSettled.value.data,
+                fapiAlgoOpenSettled.value.status,
+                'FAPI Algo条件单同步失败'
+              );
             }
           } else {
             // Classic FAPI returned 200 OK with $0 — still allow Tier 3 SAPI check in case user upgraded to Portfolio Margin!
@@ -3151,11 +3353,38 @@ export async function fetchLiveAccountSnapshot(
     }
   }
 
+  // Reconcile persisted order plans against authoritative exchange state & surface diffs
+  let reconciliationDiffs: ReconciliationDiffItem[] = [];
+  if (openOrdersSynced) {
+    try {
+      const existingPlans = listOrderPlans();
+      const venuePlans = existingPlans.filter((p) => p.venueId === venueId && p.executionMode === 'LIVE');
+      const otherPlans = existingPlans.filter((p) => !(p.venueId === venueId && p.executionMode === 'LIVE'));
+      const reconciled = reconcilePlansAgainstExchange({
+        plans: venuePlans,
+        positions,
+        openOrders,
+        nowSec: now,
+      });
+      reconciliationDiffs = reconciled.diffs;
+      if (venuePlans.length > 0 && fetchImpl === fetch) {
+        saveAllOrderPlans([...reconciled.updatedPlans, ...otherPlans]);
+      }
+    } catch {
+      // Non-blocking plan reconciliation
+    }
+  }
+
+  const syncState: SyncHealthState =
+    positions.length === 0 && openOrders.length === 0 ? 'EMPTY_CONFIRMED' : 'SYNCED';
+
   return {
     venueId,
     ok: true,
     environment: testRes.environment,
     timestamp: now,
+    syncState,
+    latencyMs: testRes.latencyMs,
     totalEquityUsd,
     availableCashUsd,
     futuresAvailableUsd,
@@ -3172,6 +3401,8 @@ export async function fetchLiveAccountSnapshot(
     positions,
     openOrders,
     openOrdersSynced,
+    conditionalOrdersSynced: venueId === 'binance' ? openOrdersSynced : undefined,
+    reconciliationDiffs,
     message: testRes.message,
   };
 }
@@ -3181,6 +3412,21 @@ export async function fetchLiveAccountSnapshot(
 // ============================================================================
 
 export async function executeUnifiedOrder(
+  params: ExecuteLiveOrderParams
+): Promise<OrderExecuteResponse> {
+  const effectiveIdempotencyKey =
+    params.executionMode === 'LIVE'
+      ? params.idempotencyKey?.trim() || params.clientOrderId?.trim() || undefined
+      : undefined;
+
+  return executeWithIdempotency(
+    effectiveIdempotencyKey,
+    () => executeUnifiedOrderCore(params),
+    params.planStorePath
+  );
+}
+
+async function executeUnifiedOrderCore(
   params: ExecuteLiveOrderParams
 ): Promise<OrderExecuteResponse> {
   const env = params.env ?? process.env;
@@ -3232,6 +3478,10 @@ export async function executeUnifiedOrder(
       ? params.clientOrderId.trim()
       : generateClientOrderId('qd');
   const clientOrderId = safeClientOrderId;
+  const effectivePlanId =
+    typeof params.planId === 'string' && /^[A-Za-z0-9_-]{4,40}$/.test(params.planId.trim())
+      ? params.planId.trim()
+      : generateOrderPlanId(params.symbol);
   const finalQty = params.quantity > 0 ? normalized.normalizedQty : 0;
   const meta = getSymbolMeta(params.symbol);
 
@@ -3459,6 +3709,7 @@ export async function executeUnifiedOrder(
       executed: false,
       executionChannel: targetChannel,
       clientOrderId,
+      planId: effectivePlanId,
       nativeSymbol: normalized.nativeSymbol,
       normalizedQty: finalQty,
       filledPrice: params.price,
@@ -3469,6 +3720,39 @@ export async function executeUnifiedOrder(
       futuresAction: effectiveFuturesAction,
       leverage: effectiveLeverage,
       message: `实盘服务端硬风控拦截：单笔名义金额 ${orderNotional.toFixed(2)} 超出服务端上限 ${execStatus.serverMaxLiveNotionalUsd} USD。`,
+    };
+  }
+
+  // 3b. Protection Module Circuit Breaker:
+  // If Binance protective Algo endpoint recently suffered a systemic outage (e.g., HTTP 404 / -4120),
+  // default-block new leveraged opening orders that rely on auto-protection, while ALWAYS allowing reduceOnly/close!
+  const protectionHealth = getProtectionModuleHealth();
+  if (
+    !protectionHealth.healthy &&
+    effectiveMarketType === 'FUTURES' &&
+    Boolean(openingDir) &&
+    !effectiveReduceOnly &&
+    (safeSl !== undefined || safeTp !== undefined) &&
+    !params.allowUnprotectedOpen
+  ) {
+    return {
+      approved: false,
+      executed: false,
+      executionChannel: targetChannel,
+      clientOrderId,
+      planId: effectivePlanId,
+      nativeSymbol: normalized.nativeSymbol,
+      normalizedQty: finalQty,
+      filledPrice: params.price,
+      fee: 0,
+      status: 'REJECTED',
+      rejectCode: 'PROTECTION_MODULE_DEGRADED',
+      marketType: effectiveMarketType,
+      futuresAction: effectiveFuturesAction,
+      leverage: effectiveLeverage,
+      protectionFailed: true,
+      protectionVerified: false,
+      message: `保护单熔断拦截：${protectionHealth.reason ?? '条件保护单模块当前不可用'}。系统已禁止新增依赖自动止损/止盈的杠杆开仓，仍允许正常减仓与平仓。`,
     };
   }
 
@@ -3555,6 +3839,61 @@ export async function executeUnifiedOrder(
           const levPath = usePapi ? '/papi/v1/um/leverage' : '/fapi/v1/leverage';
           const orderPath = usePapi ? '/papi/v1/um/order' : '/fapi/v1/order';
 
+          const alignedQtyStr = formatFuturesQty(finalQty, activeFilters);
+          const alignedQtyNum = Number(alignedQtyStr);
+          if (!Number.isFinite(alignedQtyNum) || alignedQtyNum <= 0) {
+            return {
+              res: {
+                ok: false,
+                status: 400,
+                data: { code: -1013, msg: `Aligned quantity ${alignedQtyStr} is zero after stepSize floor.` },
+                text: '',
+              },
+              cfg,
+              usedPapi: usePapi,
+              filterRejected: true,
+              reconciledFromTimeout: false,
+            };
+          }
+          if (activeFilters?.minQty && alignedQtyNum < Number(activeFilters.minQty)) {
+            return {
+              res: {
+                ok: false,
+                status: 400,
+                data: {
+                  code: -1013,
+                  msg: `数量 ${alignedQtyStr} 低于交易所最小下单数量 minQty (${activeFilters.minQty})`,
+                },
+                text: '',
+              },
+              cfg,
+              usedPapi: usePapi,
+              filterRejected: true,
+              reconciledFromTimeout: false,
+            };
+          }
+          if (
+            !effectiveReduceOnly &&
+            activeFilters?.minNotional &&
+            alignedQtyNum * params.price < Number(activeFilters.minNotional)
+          ) {
+            return {
+              res: {
+                ok: false,
+                status: 400,
+                data: {
+                  code: -4164,
+                  msg: `名义价值 ${(alignedQtyNum * params.price).toFixed(2)} USDT 低于交易所最小下单额 minNotional (${activeFilters.minNotional} USDT)`,
+                },
+                text: '',
+              },
+              cfg,
+              usedPapi: usePapi,
+              filterRejected: true,
+              reconciledFromTimeout: false,
+            };
+          }
+
           // Best-effort leverage alignment
           try {
             const levReq = buildBinanceSignedRequest({
@@ -3575,7 +3914,6 @@ export async function executeUnifiedOrder(
             // Non-fatal if leverage already matches
           }
 
-          const alignedQtyStr = formatFuturesQty(finalQty, activeFilters);
           const baseQuery: Record<string, string | number> = {
             symbol: resolvedFuturesSymbol,
             side: effectiveSide,
@@ -3591,21 +3929,59 @@ export async function executeUnifiedOrder(
             baseQuery.reduceOnly = 'true';
           }
 
-          let orderRes = await sendSignedRequest(
-            buildBinanceSignedRequest({
-              method: 'POST',
-              path: orderPath,
-              queryParams: baseQuery,
-              apiKey,
-              apiSecret,
-              useTestnet: cfg.useTestnet,
-              baseUrlOverride: cfg.baseUrl,
-              proxyToken: cfg.proxyToken,
-            }),
-            fetchImpl
-          );
+          let orderRes: {
+            ok: boolean;
+            status: number;
+            data: Record<string, unknown>;
+            text: string;
+            serverHeader?: string;
+          };
+          let reconciledFromTimeout = false;
+          try {
+            orderRes = await sendSignedRequest(
+              buildBinanceSignedRequest({
+                method: 'POST',
+                path: orderPath,
+                queryParams: baseQuery,
+                apiKey,
+                apiSecret,
+                useTestnet: cfg.useTestnet,
+                baseUrlOverride: cfg.baseUrl,
+                proxyToken: cfg.proxyToken,
+              }),
+              fetchImpl
+            );
+          } catch (submitErr) {
+            // Timeout-first reconciliation: NEVER blindly resubmit on timeout; query exchange by origClientOrderId first!
+            try {
+              const queryRes = await sendSignedRequest(
+                buildBinanceSignedRequest({
+                  method: 'GET',
+                  path: orderPath,
+                  queryParams: {
+                    symbol: resolvedFuturesSymbol,
+                    origClientOrderId: clientOrderId,
+                  },
+                  apiKey,
+                  apiSecret,
+                  useTestnet: cfg.useTestnet,
+                  baseUrlOverride: cfg.baseUrl,
+                  proxyToken: cfg.proxyToken,
+                }),
+                fetchImpl
+              );
+              if (queryRes.ok && (queryRes.data.orderId !== undefined || queryRes.data.status !== undefined)) {
+                orderRes = queryRes;
+                reconciledFromTimeout = true;
+              } else {
+                throw submitErr;
+              }
+            } catch {
+              throw submitErr;
+            }
+          }
 
-          // Auto-retry in Hedge Mode (双向持仓) when Binance returns -4061
+          // Auto-retry ONCE in Hedge Mode (双向持仓) when Binance returns -4061
           if (!orderRes.ok && Number(orderRes.data.code) === -4061) {
             const hedgeQuery: Record<string, string | number> = { ...baseQuery };
             delete hedgeQuery.reduceOnly;
@@ -3628,7 +4004,7 @@ export async function executeUnifiedOrder(
             );
           }
 
-          return { res: orderRes, cfg, usedPapi: usePapi };
+          return { res: orderRes, cfg, usedPapi: usePapi, filterRejected: false, reconciledFromTimeout };
         };
 
         let activeSymFilters = symFilters;
@@ -3637,6 +4013,7 @@ export async function executeUnifiedOrder(
         // Auto-retry once with live-refreshed exchangeInfo filters if Binance returns -4014 (tick size) or -1111 (precision)
         if (
           !attempt.res.ok &&
+          !attempt.filterRejected &&
           (Number(attempt.res.data.code) === -4014 || Number(attempt.res.data.code) === -1111)
         ) {
           const refreshed = await fetchBinanceSymbolFilters({
@@ -3656,7 +4033,7 @@ export async function executeUnifiedOrder(
 
         // Automatic fallback from Classic FAPI -> Portfolio Margin PAPI on Mainnet
         // when Binance indicates Portfolio Margin / unified account or permission mismatch on FAPI.
-        if (!attempt.res.ok && !preferPapi && futuresCfg.environment === 'MAINNET') {
+        if (!attempt.res.ok && !attempt.filterRejected && !preferPapi && futuresCfg.environment === 'MAINNET') {
           const errCode = attempt.res.data.code !== undefined ? Number(attempt.res.data.code) : null;
           const errMsg = String(attempt.res.data.msg ?? '').toLowerCase();
           const shouldTryPapi =
@@ -3677,7 +4054,7 @@ export async function executeUnifiedOrder(
           }
         }
 
-        const { res, cfg: activeFuturesCfg, usedPapi } = attempt;
+        const { res, cfg: activeFuturesCfg, usedPapi, filterRejected } = attempt;
 
         if (!res.ok) {
           const code = res.data.code !== undefined ? Number(res.data.code) : null;
@@ -3723,12 +4100,13 @@ export async function executeUnifiedOrder(
             executed: false,
             executionChannel: targetChannel,
             clientOrderId,
+            planId: effectivePlanId,
             nativeSymbol: resolvedFuturesSymbol,
             normalizedQty: finalQty,
             filledPrice: params.price,
             fee: 0,
             status: 'REJECTED',
-            rejectCode: 'EXCHANGE_REJECTED',
+            rejectCode: filterRejected ? 'EXCHANGE_FILTER_REJECTED' : 'EXCHANGE_REJECTED',
             marketType: 'FUTURES',
             futuresAction: effectiveFuturesAction,
             leverage: effectiveLeverage,
@@ -3736,12 +4114,13 @@ export async function executeUnifiedOrder(
           };
         }
 
+        const nowSec = Math.floor(Date.now() / 1000);
         const exOrderId = String(res.data.orderId ?? clientOrderId);
-        const rawStatus = String(res.data.status ?? 'NEW');
+        const rawStatus = String(res.data.status ?? 'NEW').toUpperCase();
         const mappedStatus: OrderStatus =
           rawStatus === 'FILLED'
             ? 'FILLED'
-            : rawStatus === 'CANCELED' || rawStatus === 'REJECTED'
+            : rawStatus === 'CANCELED' || rawStatus === 'REJECTED' || rawStatus === 'EXPIRED'
               ? 'REJECTED'
               : 'OPEN';
         const executedQty = Number(res.data.executedQty ?? 0);
@@ -3754,65 +4133,166 @@ export async function executeUnifiedOrder(
               ? cumQuote / executedQty
               : params.price;
 
-        // Attach protective TAKE_PROFIT_MARKET / STOP_MARKET conditional orders
-        // (PAPI uses /papi/v1/um/conditional/order with strategyType; FAPI uses /fapi/v1/order with type)
+        // Attach protective TAKE_PROFIT_MARKET / STOP_MARKET orders via Binance Algo Order API:
+        // - Portfolio Margin (PAPI): POST /papi/v1/um/algo/order (replaces deprecated /papi/v1/um/conditional/order)
+        // - Classic USD-M Futures (FAPI): POST /fapi/v1/algoOrder (replaces legacy /fapi/v1/order -4120)
+        // CRITICAL: Never silently swallow failures, never infinitely retry deterministic 4xx/404,
+        // and never auto-reverse or auto-market-close without explicit user consent!
         let takeProfitOrderId: string | undefined;
         let stopLossOrderId: string | undefined;
         const tpSlWarnings: string[] = [];
+        const protectiveLegs: ProtectiveOrderLeg[] = [];
+        let protectionFailed = false;
+        let protectionErrorCode: string | number | undefined;
+
         if (openingDir && (safeTp !== undefined || safeSl !== undefined)) {
           const closeSide: OrderSide = openingDir === 'SHORT' ? 'BUY' : 'SELL';
           const alignedProtectiveQty = formatFuturesQty(finalQty, activeSymFilters);
           const hasProtectiveQty = Number(alignedProtectiveQty) > 0;
-          const submitProtectiveOrder = async (
+          const algoOrderPath = usedPapi ? '/papi/v1/um/algo/order' : '/fapi/v1/algoOrder';
+          const algoQueryPath = usedPapi ? '/papi/v1/um/algo/algoOrder' : '/fapi/v1/algoOrder';
+
+          const submitProtectiveAlgoOrder = async (
             kind: 'TAKE_PROFIT_MARKET' | 'STOP_MARKET',
-            stopPriceVal: number
-          ): Promise<string | null> => {
-            const condPath = usedPapi ? '/papi/v1/um/conditional/order' : '/fapi/v1/order';
-            const alignedStopPrice = formatFuturesPrice(stopPriceVal, activeSymFilters);
-            const qtyParams: Record<string, string | number> = hasProtectiveQty
-              ? { quantity: alignedProtectiveQty, reduceOnly: 'true' }
-              : { closePosition: 'true' };
-            const condQuery: Record<string, string | number> = usedPapi
-              ? {
-                  symbol: resolvedFuturesSymbol,
-                  side: closeSide,
-                  strategyType: kind,
-                  stopPrice: alignedStopPrice,
-                  workingType: 'MARK_PRICE',
-                  ...qtyParams,
-                }
-              : {
-                  symbol: resolvedFuturesSymbol,
-                  side: closeSide,
-                  type: kind,
-                  stopPrice: alignedStopPrice,
-                  workingType: 'MARK_PRICE',
-                  ...qtyParams,
-                };
-            let condRes = await sendSignedRequest(
-              buildBinanceSignedRequest({
-                method: 'POST',
-                path: condPath,
-                queryParams: condQuery,
-                apiKey,
-                apiSecret,
-                useTestnet: activeFuturesCfg.useTestnet,
-                baseUrlOverride: activeFuturesCfg.baseUrl,
-                proxyToken: activeFuturesCfg.proxyToken,
-              }),
-              fetchImpl
-            );
-            if (!condRes.ok && Number(condRes.data.code) === -4061) {
-              const hedgeCondQuery: Record<string, string | number> = {
-                ...condQuery,
-                positionSide: openingDir,
+            triggerPriceVal: number
+          ): Promise<ProtectiveOrderLeg> => {
+            const legKind: 'STOP_LOSS' | 'TAKE_PROFIT' =
+              kind === 'STOP_MARKET' ? 'STOP_LOSS' : 'TAKE_PROFIT';
+            const clientAlgoId = generateClientAlgoId({
+              planId: effectivePlanId,
+              kind: kind === 'STOP_MARKET' ? 'SL' : 'TP',
+              symbol: resolvedFuturesSymbol,
+              legIndex: params.splitIndex,
+            });
+            const alignedTriggerPrice = formatFuturesPrice(triggerPriceVal, activeSymFilters);
+            const qtyValidForMin =
+              !hasProtectiveQty ||
+              !activeSymFilters?.minQty ||
+              Number(alignedProtectiveQty) >= Number(activeSymFilters.minQty);
+
+            if (!qtyValidForMin) {
+              const errMsg = `保护单数量 ${alignedProtectiveQty} 低于 minQty (${activeSymFilters?.minQty})`;
+              tpSlWarnings.push(`${kind === 'TAKE_PROFIT_MARKET' ? '止盈单' : '止损单'}失败：${errMsg}`);
+              protectionFailed = true;
+              return {
+                kind: legKind,
+                orderType: kind,
+                clientAlgoId,
+                triggerPrice: Number(alignedTriggerPrice),
+                quantity: Number(alignedProtectiveQty),
+                workingType: 'MARK_PRICE',
+                reduceOnly: true,
+                status: 'FAILED',
+                verifiedOnExchange: false,
+                errorCode: 'MIN_QTY',
+                errorMessage: errMsg,
+                updatedAt: nowSec,
               };
-              delete hedgeCondQuery.reduceOnly;
-              condRes = await sendSignedRequest(
+            }
+
+            const algoQuery = buildBinanceAlgoOrderPayload({
+              nativeSymbol: resolvedFuturesSymbol,
+              side: closeSide,
+              type: kind,
+              triggerPrice: alignedTriggerPrice,
+              quantity: hasProtectiveQty ? alignedProtectiveQty : undefined,
+              closePosition: !hasProtectiveQty,
+              workingType: 'MARK_PRICE',
+              clientAlgoId,
+            });
+
+            let algoRes: {
+              ok: boolean;
+              status: number;
+              data: Record<string, unknown>;
+              text: string;
+              serverHeader?: string;
+            } | null = null;
+            let usedHedgeSide: 'LONG' | 'SHORT' | undefined;
+
+            try {
+              algoRes = await sendSignedRequest(
                 buildBinanceSignedRequest({
                   method: 'POST',
-                  path: condPath,
-                  queryParams: hedgeCondQuery,
+                  path: algoOrderPath,
+                  queryParams: algoQuery,
+                  apiKey,
+                  apiSecret,
+                  useTestnet: activeFuturesCfg.useTestnet,
+                  baseUrlOverride: activeFuturesCfg.baseUrl,
+                  proxyToken: activeFuturesCfg.proxyToken,
+                }),
+                fetchImpl
+              );
+            } catch (algoErr) {
+              // Timeout-first query reconciliation by clientAlgoId before declaring failure!
+              try {
+                const lookupRes = await sendSignedRequest(
+                  buildBinanceSignedRequest({
+                    method: 'GET',
+                    path: algoQueryPath,
+                    queryParams: {
+                      symbol: resolvedFuturesSymbol,
+                      clientAlgoId,
+                    },
+                    apiKey,
+                    apiSecret,
+                    useTestnet: activeFuturesCfg.useTestnet,
+                    baseUrlOverride: activeFuturesCfg.baseUrl,
+                    proxyToken: activeFuturesCfg.proxyToken,
+                  }),
+                  fetchImpl
+                );
+                if (lookupRes.ok && (lookupRes.data.algoId !== undefined || lookupRes.data.algoStatus !== undefined)) {
+                  algoRes = lookupRes;
+                }
+              } catch {
+                // Keep algoRes null -> report network/timeout failure without blind retry
+              }
+              if (!algoRes) {
+                const errMsg =
+                  algoErr instanceof Error && algoErr.name === 'AbortError'
+                    ? '保护单请求超时且交易所查询未确认，请先刷新挂单确认后再补挂'
+                    : '保护单请求网络异常，未确认是否生效';
+                tpSlWarnings.push(`${kind === 'TAKE_PROFIT_MARKET' ? '止盈单' : '止损单'}失败：${errMsg}`);
+                protectionFailed = true;
+                return {
+                  kind: legKind,
+                  orderType: kind,
+                  clientAlgoId,
+                  triggerPrice: Number(alignedTriggerPrice),
+                  quantity: hasProtectiveQty ? Number(alignedProtectiveQty) : undefined,
+                  closePosition: !hasProtectiveQty,
+                  workingType: 'MARK_PRICE',
+                  reduceOnly: hasProtectiveQty ? true : undefined,
+                  status: 'FAILED',
+                  verifiedOnExchange: false,
+                  errorCode: 'TIMEOUT_UNCONFIRMED',
+                  errorMessage: errMsg,
+                  updatedAt: nowSec,
+                };
+              }
+            }
+
+            // Single Hedge-Mode retry ONLY on Binance -4061 (positionSide mismatch)
+            if (!algoRes.ok && Number(algoRes.data.code) === -4061) {
+              usedHedgeSide = openingDir;
+              const hedgeAlgoQuery = buildBinanceAlgoOrderPayload({
+                nativeSymbol: resolvedFuturesSymbol,
+                side: closeSide,
+                type: kind,
+                triggerPrice: alignedTriggerPrice,
+                quantity: hasProtectiveQty ? alignedProtectiveQty : undefined,
+                closePosition: !hasProtectiveQty,
+                hedgePositionSide: openingDir,
+                workingType: 'MARK_PRICE',
+                clientAlgoId,
+              });
+              algoRes = await sendSignedRequest(
+                buildBinanceSignedRequest({
+                  method: 'POST',
+                  path: algoOrderPath,
+                  queryParams: hedgeAlgoQuery,
                   apiKey,
                   apiSecret,
                   useTestnet: activeFuturesCfg.useTestnet,
@@ -3822,31 +4302,183 @@ export async function executeUnifiedOrder(
                 fetchImpl
               );
             }
-            if (!condRes.ok) {
+
+            if (!algoRes.ok) {
+              const exCode = algoRes.data.code !== undefined ? Number(algoRes.data.code) : undefined;
+              const errMsg = extractExchangeError(algoRes.data, algoRes.status, '交易所拒单');
+              const isOutage = isProtectionEndpointOutageError({
+                httpStatus: algoRes.status,
+                errorCode: exCode,
+                message: errMsg,
+              });
+              // Never infinitely retry deterministic 4xx / 404 / -4120! Record health and return structured failure.
+              recordProtectionOutcome({
+                ok: false,
+                isEndpointOutage: isOutage,
+                httpStatus: algoRes.status,
+                errorCode: exCode ?? algoRes.status,
+                errorMessage: errMsg,
+              });
+              protectionFailed = true;
+              protectionErrorCode = exCode ?? algoRes.status;
               tpSlWarnings.push(
-                `${kind === 'TAKE_PROFIT_MARKET' ? '止盈单' : '止损单'}失败：${extractExchangeError(condRes.data, condRes.status, '交易所拒单')}`
+                `${kind === 'TAKE_PROFIT_MARKET' ? '止盈单' : '止损单'}失败：${errMsg}${
+                  isDeterministicExchangeError({ httpStatus: algoRes.status, errorCode: exCode, message: errMsg })
+                    ? '（确定性错误，已停止重试）'
+                    : ''
+                }`
               );
-              return null;
+              return {
+                kind: legKind,
+                orderType: kind,
+                clientAlgoId,
+                triggerPrice: Number(alignedTriggerPrice),
+                quantity: hasProtectiveQty ? Number(alignedProtectiveQty) : undefined,
+                closePosition: !hasProtectiveQty,
+                workingType: 'MARK_PRICE',
+                positionSide: usedHedgeSide,
+                reduceOnly: !usedHedgeSide && hasProtectiveQty ? true : undefined,
+                status: 'FAILED',
+                verifiedOnExchange: false,
+                httpStatus: algoRes.status,
+                errorCode: exCode ?? algoRes.status,
+                errorMessage: errMsg,
+                updatedAt: nowSec,
+              };
             }
-            return String(condRes.data.orderId ?? condRes.data.strategyId ?? '');
+
+            const confirmedAlgoId = String(
+              algoRes.data.algoId ?? algoRes.data.orderId ?? algoRes.data.strategyId ?? ''
+            );
+            const algoStatus = String(algoRes.data.algoStatus ?? algoRes.data.status ?? 'NEW').toUpperCase();
+            recordProtectionOutcome({ ok: true });
+            return {
+              kind: legKind,
+              orderType: kind,
+              algoId: confirmedAlgoId || undefined,
+              clientAlgoId: String(algoRes.data.clientAlgoId ?? clientAlgoId),
+              triggerPrice: Number(alignedTriggerPrice),
+              quantity: hasProtectiveQty ? Number(alignedProtectiveQty) : undefined,
+              closePosition: !hasProtectiveQty,
+              workingType: 'MARK_PRICE',
+              positionSide: usedHedgeSide,
+              reduceOnly: !usedHedgeSide && hasProtectiveQty ? true : undefined,
+              status: 'VERIFIED_ACTIVE',
+              exchangeStatus: algoStatus,
+              verifiedOnExchange: Boolean(confirmedAlgoId),
+              verifiedAt: nowSec,
+              updatedAt: nowSec,
+            };
           };
 
           if (safeTp !== undefined) {
-            const tpId = await submitProtectiveOrder('TAKE_PROFIT_MARKET', safeTp);
-            if (tpId) takeProfitOrderId = tpId;
+            const tpLeg = await submitProtectiveAlgoOrder('TAKE_PROFIT_MARKET', safeTp);
+            protectiveLegs.push(tpLeg);
+            if (tpLeg.verifiedOnExchange && tpLeg.algoId) {
+              takeProfitOrderId = tpLeg.algoId;
+            }
           }
           if (safeSl !== undefined) {
-            const slId = await submitProtectiveOrder('STOP_MARKET', safeSl);
-            if (slId) stopLossOrderId = slId;
+            const slLeg = await submitProtectiveAlgoOrder('STOP_MARKET', safeSl);
+            protectiveLegs.push(slLeg);
+            if (slLeg.verifiedOnExchange && slLeg.algoId) {
+              stopLossOrderId = slLeg.algoId;
+            }
           }
         }
 
-        const tpSlNote =
-          takeProfitOrderId || stopLossOrderId
-            ? ` · 已挂保护单(${[takeProfitOrderId ? `TP #${takeProfitOrderId}` : null, stopLossOrderId ? `SL #${stopLossOrderId}` : null].filter(Boolean).join(' / ')})`
-            : tpSlWarnings.length > 0
-              ? ` · 提示：${tpSlWarnings.join('；')}`
-              : '';
+        const entryLeg: OrderPlanEntryLeg = {
+          legIndex: Math.max(0, (params.splitIndex ?? 1) - 1),
+          clientOrderId,
+          exchangeOrderId: exOrderId,
+          splitIndex: params.splitIndex,
+          splitTotal: params.splitTotal,
+          quantity: finalQty,
+          executedQty: rawStatus === 'FILLED' && executedQty <= 0 ? finalQty : executedQty,
+          price: avgFill,
+          status:
+            rawStatus === 'FILLED'
+              ? 'FILLED'
+              : rawStatus === 'PARTIALLY_FILLED'
+                ? 'PARTIALLY_FILLED'
+                : mappedStatus === 'REJECTED'
+                  ? 'REJECTED'
+                  : 'OPEN',
+          updatedAt: nowSec,
+        };
+
+        const existingPlan = getOrderPlanById(effectivePlanId, params.planStorePath);
+        const combinedEntryLegs = existingPlan
+          ? [...existingPlan.entryLegs.filter((l) => l.clientOrderId !== clientOrderId), entryLeg]
+          : [entryLeg];
+        const combinedProtectiveLegs = existingPlan
+          ? [
+              ...existingPlan.protectiveLegs.filter(
+                (l) => !protectiveLegs.some((nl) => nl.clientAlgoId === l.clientAlgoId)
+              ),
+              ...protectiveLegs,
+            ]
+          : protectiveLegs;
+
+        const computedLifecycle = computeOrderPlanLifecycle({
+          entryLegs: combinedEntryLegs,
+          protectiveLegs: combinedProtectiveLegs,
+          plannedStopLoss: safeSl,
+          plannedTakeProfit: safeTp,
+        });
+
+        const persistedPlan = upsertOrderPlan(
+          {
+            planId: effectivePlanId,
+            symbol: params.symbol,
+            nativeSymbol: resolvedFuturesSymbol,
+            venueId: params.venueId,
+            executionMode: params.executionMode,
+            marketType: 'FUTURES',
+            direction: openingDir ?? (effectiveSide === 'BUY' ? 'LONG' : 'SHORT'),
+            leverage: effectiveLeverage,
+            totalTargetQuantity: params.planTotalQuantity ?? combinedEntryLegs.reduce((s, l) => s + l.quantity, 0),
+            filledQuantity: computedLifecycle.filledQuantity,
+            protectedSlQuantity: computedLifecycle.protectedSlQuantity,
+            protectedTpQuantity: computedLifecycle.protectedTpQuantity,
+            protectionCoveragePct: computedLifecycle.protectionCoveragePct,
+            plannedEntryPrice: params.price,
+            plannedStopLoss: safeSl,
+            plannedTakeProfit: safeTp,
+            plannedRiskUsd: params.planTotalRiskUsd,
+            splitReason: params.splitReason,
+            lifecycleState: computedLifecycle.lifecycleState,
+            entryLegs: combinedEntryLegs,
+            protectiveLegs: combinedProtectiveLegs,
+            createdAt: existingPlan?.createdAt ?? nowSec,
+            updatedAt: nowSec,
+          },
+          params.planStorePath
+        );
+
+        const slVerified =
+          safeSl === undefined ||
+          protectiveLegs.some((p) => p.kind === 'STOP_LOSS' && p.verifiedOnExchange);
+        const tpVerified =
+          safeTp === undefined ||
+          protectiveLegs.some((p) => p.kind === 'TAKE_PROFIT' && p.verifiedOnExchange);
+        const protectionVerified =
+          (safeSl !== undefined || safeTp !== undefined) ? slVerified && tpVerified : false;
+
+        const channelTitle = `Binance ${usedPapi ? '统一账户合约' : 'U本位合约'} ${effectiveLeverage}x · ${actionLabel}`;
+        const verifiedProtParts = [
+          stopLossOrderId ? `SL #${stopLossOrderId}` : null,
+          takeProfitOrderId ? `TP #${takeProfitOrderId}` : null,
+        ].filter(Boolean);
+
+        let resultMessage: string;
+        if (protectionFailed) {
+          resultMessage = `[${channelTitle}] 主单已受理 #${exOrderId} (${rawStatus})，但保护单挂单失败【当前仓位未受保护】：${tpSlWarnings.join('；')}。请立即人工补挂止损或减仓！`;
+        } else if (verifiedProtParts.length > 0) {
+          resultMessage = `[${channelTitle}] 委托成功 · 单号 #${exOrderId} (${rawStatus}) · 已确认保护单(${verifiedProtParts.join(' / ')})`;
+        } else {
+          resultMessage = `[${channelTitle}] 委托成功 · 单号 #${exOrderId} (${rawStatus})`;
+        }
 
         return {
           approved: true,
@@ -3854,6 +4486,8 @@ export async function executeUnifiedOrder(
           executionChannel: targetChannel,
           clientOrderId,
           exchangeOrderId: exOrderId,
+          planId: effectivePlanId,
+          lifecycleState: computedLifecycle.lifecycleState,
           nativeSymbol: resolvedFuturesSymbol,
           normalizedQty: finalQty,
           filledPrice: avgFill,
@@ -3866,8 +4500,13 @@ export async function executeUnifiedOrder(
           stopLossPrice: safeSl,
           takeProfitOrderId,
           stopLossOrderId,
+          protectiveLegs: protectiveLegs.length > 0 ? protectiveLegs : undefined,
+          protectionVerified,
+          protectionFailed,
+          protectionErrorCode,
+          orderPlan: persistedPlan,
           tpSlWarning: tpSlWarnings.length > 0 ? tpSlWarnings.join('；') : undefined,
-          message: `[Binance ${usedPapi ? '统一账户合约' : 'U本位合约'} ${effectiveLeverage}x · ${actionLabel}] 委托成功 · 单号 #${exOrderId} (${rawStatus})${tpSlNote}`,
+          message: resultMessage,
         };
       }
 
@@ -4306,12 +4945,106 @@ export async function cancelUnifiedOrder(
             ? '/papi/v1/um/order'
             : '/fapi/v1/order'
           : '/api/v3/order';
+      const algoCancelPath = usePapiCancel ? '/papi/v1/um/algo/order' : '/fapi/v1/algoOrder';
+      const algoQueryPath = usePapiCancel ? '/papi/v1/um/algo/algoOrder' : '/fapi/v1/algoOrder';
       const marketLabel =
         effectiveMarketType === 'FUTURES'
           ? usePapiCancel
             ? '统一账户合约'
             : '合约'
           : '现货';
+
+      const tryCancelBinanceAlgoOrder = async (): Promise<{
+        ok: boolean;
+        status: number;
+        data: Record<string, unknown>;
+        text: string;
+      }> => {
+        const algoQuery: Record<string, string | number> = {
+          symbol: normalized.nativeSymbol,
+        };
+        if (params.clientAlgoId && params.clientAlgoId.trim()) {
+          algoQuery.clientAlgoId = params.clientAlgoId.trim();
+        } else {
+          algoQuery.algoId = params.exchangeOrderId;
+        }
+        return sendSignedRequest(
+          buildBinanceSignedRequest({
+            method: 'DELETE',
+            path: algoCancelPath,
+            queryParams: algoQuery,
+            apiKey,
+            apiSecret,
+            useTestnet: binanceCfg.useTestnet,
+            baseUrlOverride: binanceCfg.baseUrl,
+            proxyToken: binanceCfg.proxyToken,
+          }),
+          fetchImpl
+        );
+      };
+
+      // Route directly to Binance Algo Order cancel endpoint when explicitly flagged as conditional/Algo
+      if (effectiveMarketType === 'FUTURES' && params.isConditional) {
+        const algoRes = await tryCancelBinanceAlgoOrder();
+        if (algoRes.ok) {
+          return {
+            ok: true,
+            resolvedStatus: 'CANCELED',
+            message: `Binance ${marketLabel}条件保护单 (Algo #${params.exchangeOrderId}) 已撤销。`,
+          };
+        }
+        const algoErrCode = Number(algoRes.data?.code ?? 0);
+        const algoErrMsg = String(algoRes.data?.msg ?? algoRes.text ?? '').toLowerCase();
+        if (
+          algoErrCode === -2011 ||
+          algoErrCode === -2013 ||
+          algoErrMsg.includes('unknown') ||
+          algoErrMsg.includes('not exist') ||
+          algoErrMsg.includes('not found')
+        ) {
+          try {
+            const checkAlgoRes = await sendSignedRequest(
+              buildBinanceSignedRequest({
+                method: 'GET',
+                path: algoQueryPath,
+                queryParams: params.clientAlgoId
+                  ? { symbol: normalized.nativeSymbol, clientAlgoId: params.clientAlgoId }
+                  : { symbol: normalized.nativeSymbol, algoId: params.exchangeOrderId },
+                apiKey,
+                apiSecret,
+                useTestnet: binanceCfg.useTestnet,
+                baseUrlOverride: binanceCfg.baseUrl,
+                proxyToken: binanceCfg.proxyToken,
+              }),
+              fetchImpl
+            );
+            if (checkAlgoRes.ok) {
+              const st = String(checkAlgoRes.data?.algoStatus ?? checkAlgoRes.data?.status ?? '').toUpperCase();
+              if (st === 'FINISHED' || st === 'TRIGGERED' || st === 'FILLED') {
+                return {
+                  ok: true,
+                  alreadyClosed: true,
+                  resolvedStatus: 'FILLED',
+                  message: `交易所确认条件保护单 #${params.exchangeOrderId} 已触发/成交 (${st})。`,
+                };
+              }
+            }
+          } catch {
+            // Fall through to cleaned status
+          }
+          return {
+            ok: true,
+            alreadyClosed: true,
+            resolvedStatus: 'CANCELED',
+            message: `条件保护单 #${params.exchangeOrderId} 在交易所已不存在或已撤单，已同步清理。`,
+          };
+        }
+        return {
+          ok: false,
+          message: extractExchangeError(algoRes.data, algoRes.status, 'Binance 条件保护单撤单失败'),
+        };
+      }
+
       const req = buildBinanceSignedRequest({
         method: 'DELETE',
         path: orderPath,
@@ -4332,7 +5065,7 @@ export async function cancelUnifiedOrder(
       }
 
       // Reconcile Binance -2011 ("Unknown order sent") / -2013 ("Order does not exist"):
-      // Happens when the limit order was ALREADY filled, canceled, or expired on Binance.
+      // Happens when the order is an Algo conditional order or was ALREADY filled/canceled/expired.
       const errCode = Number(res.data?.code ?? 0);
       const errMsg = String(res.data?.msg ?? res.text ?? '').toLowerCase();
       const isUnknownOrder =
@@ -4342,28 +5075,16 @@ export async function cancelUnifiedOrder(
         errMsg.includes('order does not exist');
 
       if (isUnknownOrder) {
-        // In Binance Portfolio Margin (PAPI), STOP_MARKET / TAKE_PROFIT_MARKET live on /papi/v1/um/conditional/order
-        // keyed by strategyId rather than orderId — try cancelling there before assuming already closed.
-        if (usePapiCancel) {
+        // In Binance Futures/Portfolio Margin, STOP_MARKET / TAKE_PROFIT_MARKET live on the Algo Order API
+        // keyed by algoId / clientAlgoId — try cancelling there before assuming already closed.
+        if (effectiveMarketType === 'FUTURES') {
           try {
-            const condCancelRes = await sendSignedRequest(
-              buildBinanceSignedRequest({
-                method: 'DELETE',
-                path: '/papi/v1/um/conditional/order',
-                queryParams: { symbol: normalized.nativeSymbol, strategyId: params.exchangeOrderId },
-                apiKey,
-                apiSecret,
-                useTestnet: binanceCfg.useTestnet,
-                baseUrlOverride: binanceCfg.baseUrl,
-                proxyToken: binanceCfg.proxyToken,
-              }),
-              fetchImpl
-            );
+            const condCancelRes = await tryCancelBinanceAlgoOrder();
             if (condCancelRes.ok) {
               return {
                 ok: true,
                 resolvedStatus: 'CANCELED',
-                message: `Binance 统一账户条件止盈/止损单 #${params.exchangeOrderId} 已撤销。`,
+                message: `Binance ${marketLabel}条件止盈/止损单 (Algo #${params.exchangeOrderId}) 已撤销。`,
               };
             }
           } catch {
@@ -4500,7 +5221,123 @@ export async function cancelUnifiedOrder(
 }
 
 // ============================================================================
-// Standalone Protective Conditional TP/SL Submission (STOP_MARKET / TAKE_PROFIT_MARKET)
+// Binance Algo Order Query & Batch Cancel Helpers
+// ============================================================================
+
+export async function queryBinanceAlgoOrder(params: {
+  symbol: SymbolId;
+  algoId?: string;
+  clientAlgoId?: string;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  ok: boolean;
+  algoId?: string;
+  clientAlgoId?: string;
+  algoStatus?: string;
+  triggerPrice?: number;
+  actualOrderId?: string;
+  raw?: Record<string, unknown>;
+  message: string;
+}> {
+  const env = params.env ?? process.env;
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const apiKey = sanitizeSecret(env.BINANCE_API_KEY);
+  const apiSecret = sanitizeSecret(env.BINANCE_API_SECRET);
+  if (!apiKey || !apiSecret) {
+    return { ok: false, message: 'Binance API 凭据未配置。' };
+  }
+  const resolvedNative = params.symbol.trim().toUpperCase().replace(':PERP', '').replace('/', '');
+  const futuresCfg = resolveBinanceFuturesConfig(env);
+  const papiCfg = resolveBinancePapiConfig(env);
+  const usePapi =
+    !futuresCfg.useTestnet && getPreferredBinanceAccountMode(env, apiKey) === 'PORTFOLIO_MARGIN';
+  const cfg = usePapi ? papiCfg : futuresCfg;
+  const queryPath = usePapi ? '/papi/v1/um/algo/algoOrder' : '/fapi/v1/algoOrder';
+
+  const queryParams: Record<string, string | number> = { symbol: resolvedNative };
+  if (params.algoId) queryParams.algoId = params.algoId;
+  if (params.clientAlgoId) queryParams.clientAlgoId = params.clientAlgoId;
+
+  try {
+    const res = await sendSignedRequest(
+      buildBinanceSignedRequest({
+        method: 'GET',
+        path: queryPath,
+        queryParams,
+        apiKey,
+        apiSecret,
+        useTestnet: cfg.useTestnet,
+        baseUrlOverride: cfg.baseUrl,
+        proxyToken: cfg.proxyToken,
+      }),
+      fetchImpl
+    );
+    if (!res.ok) {
+      return {
+        ok: false,
+        message: extractExchangeError(res.data, res.status, '查询 Binance 条件单失败'),
+      };
+    }
+    return {
+      ok: true,
+      algoId: res.data.algoId !== undefined ? String(res.data.algoId) : undefined,
+      clientAlgoId: res.data.clientAlgoId !== undefined ? String(res.data.clientAlgoId) : undefined,
+      algoStatus: res.data.algoStatus !== undefined ? String(res.data.algoStatus) : undefined,
+      triggerPrice: Number(res.data.triggerPrice ?? res.data.stopPrice ?? 0) || undefined,
+      actualOrderId: res.data.actualOrderId !== undefined ? String(res.data.actualOrderId) : undefined,
+      raw: res.data,
+      message: '查询成功',
+    };
+  } catch {
+    return { ok: false, message: '查询 Binance 条件单超时或网络异常。' };
+  }
+}
+
+export async function cancelAllBinanceAlgoOrders(params: {
+  symbol: SymbolId;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: boolean; message: string }> {
+  const env = params.env ?? process.env;
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const status = evaluateExecutionStatus(env);
+  if (!status.liveTradingArmed || !status.venues.binance.configured) {
+    return { ok: false, message: '实盘总开关未开启或 Binance 未配置。' };
+  }
+  const apiKey = sanitizeSecret(env.BINANCE_API_KEY);
+  const apiSecret = sanitizeSecret(env.BINANCE_API_SECRET);
+  const resolvedNative = params.symbol.trim().toUpperCase().replace(':PERP', '').replace('/', '');
+  const futuresCfg = resolveBinanceFuturesConfig(env);
+  const papiCfg = resolveBinancePapiConfig(env);
+  const usePapi =
+    !futuresCfg.useTestnet && getPreferredBinanceAccountMode(env, apiKey) === 'PORTFOLIO_MARGIN';
+  const cfg = usePapi ? papiCfg : futuresCfg;
+  const cancelAllPath = usePapi ? '/papi/v1/um/algo/allOpenOrders' : '/fapi/v1/algoOpenOrders';
+  try {
+    const res = await sendSignedRequest(
+      buildBinanceSignedRequest({
+        method: 'DELETE',
+        path: cancelAllPath,
+        queryParams: { symbol: resolvedNative },
+        apiKey,
+        apiSecret,
+        useTestnet: cfg.useTestnet,
+        baseUrlOverride: cfg.baseUrl,
+        proxyToken: cfg.proxyToken,
+      }),
+      fetchImpl
+    );
+    return res.ok
+      ? { ok: true, message: `已批量撤销 ${resolvedNative} 的全部条件保护单。` }
+      : { ok: false, message: extractExchangeError(res.data, res.status, '批量撤销条件保护单失败') };
+  } catch {
+    return { ok: false, message: '批量撤销条件保护单超时或网络异常。' };
+  }
+}
+
+// ============================================================================
+// Standalone Protective Conditional TP/SL Submission (Binance Algo Order API)
 // ============================================================================
 
 export interface StandaloneProtectParams {
@@ -4511,6 +5348,9 @@ export interface StandaloneProtectParams {
   markPrice: number;
   stopLossPrice?: number;
   takeProfitPrice?: number;
+  closePosition?: boolean;
+  planId?: string;
+  planStorePath?: string;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
 }
@@ -4520,8 +5360,12 @@ export interface StandaloneProtectResult {
   venueId: ExchangeId;
   symbol: SymbolId;
   nativeSymbol?: string;
+  planId?: string;
   stopLossOrderId?: string;
   takeProfitOrderId?: string;
+  protectiveLegs?: ProtectiveOrderLeg[];
+  protectionVerified?: boolean;
+  lifecycleState?: OrderLifecycleState;
   warnings?: string[];
   message: string;
 }
@@ -4559,12 +5403,12 @@ export async function submitStandaloneProtectiveTpSl(
       message: '缺少有效的当前参考市价，无法校验保护单触发方向。',
     };
   }
-  if (!Number.isFinite(params.quantity) || params.quantity <= 0) {
+  if (!params.closePosition && (!Number.isFinite(params.quantity) || params.quantity <= 0)) {
     return {
       ok: false,
       venueId: params.venueId,
       symbol: params.symbol,
-      message: '保护单数量必须大于 0。',
+      message: '保护单数量必须大于 0（为防止误反向开仓，已拦截零数量保护单）。',
     };
   }
 
@@ -4634,7 +5478,8 @@ export async function submitStandaloneProtectiveTpSl(
   const preferredMode = getPreferredBinanceAccountMode(env, apiKey);
   const usePapi = !futuresCfg.useTestnet && preferredMode === 'PORTFOLIO_MARGIN';
   const activeCfg = usePapi ? papiCfg : futuresCfg;
-  const condPath = usePapi ? '/papi/v1/um/conditional/order' : '/fapi/v1/order';
+  const algoOrderPath = usePapi ? '/papi/v1/um/algo/order' : '/fapi/v1/algoOrder';
+  const algoQueryPath = usePapi ? '/papi/v1/um/algo/algoOrder' : '/fapi/v1/algoOrder';
 
   const meta = getSymbolMeta(params.symbol);
   const symFilters = await fetchBinanceSymbolFilters({
@@ -4648,67 +5493,147 @@ export async function submitStandaloneProtectiveTpSl(
   const alignedQty = symFilters?.stepSize
     ? quantizeToExchangeStep(params.quantity, symFilters.stepSize, meta.qtyPrecision, 'FLOOR')
     : String(params.quantity);
+  const useClosePos = Boolean(params.closePosition || Number(alignedQty) <= 0);
   const closeSide: OrderSide = params.positionSide === 'SHORT' ? 'BUY' : 'SELL';
+  const nowSec = Math.floor(Date.now() / 1000);
 
   const warnings: string[] = [];
+  const protectiveLegs: ProtectiveOrderLeg[] = [];
   let stopLossOrderId: string | undefined;
   let takeProfitOrderId: string | undefined;
 
   const sendCond = async (
     kind: 'STOP_MARKET' | 'TAKE_PROFIT_MARKET',
     triggerPx: number
-  ): Promise<string | undefined> => {
-    const alignedStopPrice = quantizeToExchangeStep(
+  ): Promise<ProtectiveOrderLeg> => {
+    const legKind: 'STOP_LOSS' | 'TAKE_PROFIT' =
+      kind === 'STOP_MARKET' ? 'STOP_LOSS' : 'TAKE_PROFIT';
+    const clientAlgoId = generateClientAlgoId({
+      planId: params.planId,
+      kind: kind === 'STOP_MARKET' ? 'SL' : 'TP',
+      symbol: resolvedNative,
+    });
+    const alignedTriggerPrice = quantizeToExchangeStep(
       triggerPx,
       symFilters?.tickSize,
       meta.precision,
       'ROUND'
     );
-    const qtyParams: Record<string, string | number> =
-      Number(alignedQty) > 0 ? { quantity: alignedQty, reduceOnly: 'true' } : { closePosition: 'true' };
-    const baseQuery: Record<string, string | number> = usePapi
-      ? {
-          symbol: resolvedNative,
-          side: closeSide,
-          strategyType: kind,
-          stopPrice: alignedStopPrice,
-          workingType: 'MARK_PRICE',
-          ...qtyParams,
-        }
-      : {
-          symbol: resolvedNative,
-          side: closeSide,
-          type: kind,
-          stopPrice: alignedStopPrice,
-          workingType: 'MARK_PRICE',
-          ...qtyParams,
-        };
 
-    let res = await sendSignedRequest(
-      buildBinanceSignedRequest({
-        method: 'POST',
-        path: condPath,
-        queryParams: baseQuery,
-        apiKey,
-        apiSecret,
-        useTestnet: activeCfg.useTestnet,
-        baseUrlOverride: activeCfg.baseUrl,
-        proxyToken: activeCfg.proxyToken,
-      }),
-      fetchImpl
-    );
-
-    // Retry with explicit positionSide in Hedge Mode (-4061)
-    if (!res.ok && Number(res.data?.code) === -4061) {
-      const hedgeQuery: Record<string, string | number> = {
-        ...baseQuery,
-        positionSide: params.positionSide,
+    if (!useClosePos && symFilters?.minQty && Number(alignedQty) < Number(symFilters.minQty)) {
+      const errMsg = `补挂数量 ${alignedQty} 低于 minQty (${symFilters.minQty})，可勾选「整仓平仓 (closePosition)」模式`;
+      warnings.push(`${kind === 'STOP_MARKET' ? '止损单' : '止盈单'}失败：${errMsg}`);
+      return {
+        kind: legKind,
+        orderType: kind,
+        clientAlgoId,
+        triggerPrice: Number(alignedTriggerPrice),
+        quantity: Number(alignedQty),
+        workingType: 'MARK_PRICE',
+        reduceOnly: true,
+        status: 'FAILED',
+        verifiedOnExchange: false,
+        errorCode: 'MIN_QTY',
+        errorMessage: errMsg,
+        updatedAt: nowSec,
       };
-      delete hedgeQuery.reduceOnly;
+    }
+
+    const baseQuery = buildBinanceAlgoOrderPayload({
+      nativeSymbol: resolvedNative,
+      side: closeSide,
+      type: kind,
+      triggerPrice: alignedTriggerPrice,
+      quantity: useClosePos ? undefined : alignedQty,
+      closePosition: useClosePos,
+      workingType: 'MARK_PRICE',
+      clientAlgoId,
+    });
+
+    let res: {
+      ok: boolean;
+      status: number;
+      data: Record<string, unknown>;
+      text: string;
+      serverHeader?: string;
+    } | null = null;
+    let usedHedgeSide: 'LONG' | 'SHORT' | undefined;
+
+    try {
       res = await sendSignedRequest(
         buildBinanceSignedRequest({
           method: 'POST',
-          path: condPath,
+          path: algoOrderPath,
+          queryParams: baseQuery,
+          apiKey,
+          apiSecret,
+          useTestnet: activeCfg.useTestnet,
+          baseUrlOverride: activeCfg.baseUrl,
+          proxyToken: activeCfg.proxyToken,
+        }),
+        fetchImpl
+      );
+    } catch {
+      // Timeout-first reconciliation query by clientAlgoId before declaring failure
+      try {
+        const lookupRes = await sendSignedRequest(
+          buildBinanceSignedRequest({
+            method: 'GET',
+            path: algoQueryPath,
+            queryParams: { symbol: resolvedNative, clientAlgoId },
+            apiKey,
+            apiSecret,
+            useTestnet: activeCfg.useTestnet,
+            baseUrlOverride: activeCfg.baseUrl,
+            proxyToken: activeCfg.proxyToken,
+          }),
+          fetchImpl
+        );
+        if (lookupRes.ok && (lookupRes.data.algoId !== undefined || lookupRes.data.algoStatus !== undefined)) {
+          res = lookupRes;
+        }
+      } catch {
+        // Unconfirmed network failure
+      }
+      if (!res) {
+        const errMsg = '补挂保护单请求超时且查询未确认，请先刷新挂单确认';
+        warnings.push(`${kind === 'STOP_MARKET' ? '止损单' : '止盈单'}失败：${errMsg}`);
+        return {
+          kind: legKind,
+          orderType: kind,
+          clientAlgoId,
+          triggerPrice: Number(alignedTriggerPrice),
+          quantity: useClosePos ? undefined : Number(alignedQty),
+          closePosition: useClosePos,
+          workingType: 'MARK_PRICE',
+          reduceOnly: !useClosePos ? true : undefined,
+          status: 'FAILED',
+          verifiedOnExchange: false,
+          errorCode: 'TIMEOUT_UNCONFIRMED',
+          errorMessage: errMsg,
+          updatedAt: nowSec,
+        };
+      }
+    }
+
+    // Retry ONCE with explicit positionSide in Hedge Mode (-4061)
+    if (!res.ok && Number(res.data?.code) === -4061) {
+      usedHedgeSide = params.positionSide;
+      const hedgeQuery = buildBinanceAlgoOrderPayload({
+        nativeSymbol: resolvedNative,
+        side: closeSide,
+        type: kind,
+        triggerPrice: alignedTriggerPrice,
+        quantity: useClosePos ? undefined : alignedQty,
+        closePosition: useClosePos,
+        hedgePositionSide: params.positionSide,
+        workingType: 'MARK_PRICE',
+        clientAlgoId,
+      });
+      res = await sendSignedRequest(
+        buildBinanceSignedRequest({
+          method: 'POST',
+          path: algoOrderPath,
           queryParams: hedgeQuery,
           apiKey,
           apiSecret,
@@ -4721,25 +5646,116 @@ export async function submitStandaloneProtectiveTpSl(
     }
 
     if (!res.ok) {
-      warnings.push(
-        `${kind === 'STOP_MARKET' ? '止损单' : '止盈单'}失败：${extractExchangeError(res.data, res.status, '交易所拒单')}`
-      );
-      return undefined;
+      const exCode = res.data?.code !== undefined ? Number(res.data.code) : undefined;
+      const errMsg = extractExchangeError(res.data, res.status, '交易所拒单');
+      recordProtectionOutcome({
+        ok: false,
+        isEndpointOutage: isProtectionEndpointOutageError({
+          httpStatus: res.status,
+          errorCode: exCode,
+          message: errMsg,
+        }),
+        httpStatus: res.status,
+        errorCode: exCode ?? res.status,
+        errorMessage: errMsg,
+      });
+      warnings.push(`${kind === 'STOP_MARKET' ? '止损单' : '止盈单'}失败：${errMsg}`);
+      return {
+        kind: legKind,
+        orderType: kind,
+        clientAlgoId,
+        triggerPrice: Number(alignedTriggerPrice),
+        quantity: useClosePos ? undefined : Number(alignedQty),
+        closePosition: useClosePos,
+        workingType: 'MARK_PRICE',
+        positionSide: usedHedgeSide,
+        reduceOnly: !usedHedgeSide && !useClosePos ? true : undefined,
+        status: 'FAILED',
+        verifiedOnExchange: false,
+        httpStatus: res.status,
+        errorCode: exCode ?? res.status,
+        errorMessage: errMsg,
+        updatedAt: nowSec,
+      };
     }
-    return String(res.data.strategyId ?? res.data.orderId ?? 'OK');
+
+    const confirmedId = String(res.data.algoId ?? res.data.strategyId ?? res.data.orderId ?? '');
+    const algoStatus = String(res.data.algoStatus ?? res.data.status ?? 'NEW').toUpperCase();
+    recordProtectionOutcome({ ok: true });
+    return {
+      kind: legKind,
+      orderType: kind,
+      algoId: confirmedId || undefined,
+      clientAlgoId: String(res.data.clientAlgoId ?? clientAlgoId),
+      triggerPrice: Number(alignedTriggerPrice),
+      quantity: useClosePos ? undefined : Number(alignedQty),
+      closePosition: useClosePos,
+      workingType: 'MARK_PRICE',
+      positionSide: usedHedgeSide,
+      reduceOnly: !usedHedgeSide && !useClosePos ? true : undefined,
+      status: 'VERIFIED_ACTIVE',
+      exchangeStatus: algoStatus,
+      verifiedOnExchange: Boolean(confirmedId),
+      verifiedAt: nowSec,
+      updatedAt: nowSec,
+    };
   };
 
   if (sl !== undefined) {
-    stopLossOrderId = await sendCond('STOP_MARKET', sl);
+    const slLeg = await sendCond('STOP_MARKET', sl);
+    protectiveLegs.push(slLeg);
+    if (slLeg.verifiedOnExchange && slLeg.algoId) {
+      stopLossOrderId = slLeg.algoId;
+    }
   }
   if (tp !== undefined) {
-    takeProfitOrderId = await sendCond('TAKE_PROFIT_MARKET', tp);
+    const tpLeg = await sendCond('TAKE_PROFIT_MARKET', tp);
+    protectiveLegs.push(tpLeg);
+    if (tpLeg.verifiedOnExchange && tpLeg.algoId) {
+      takeProfitOrderId = tpLeg.algoId;
+    }
   }
 
+  let updatedLifecycleState: OrderLifecycleState | undefined;
+  if (params.planId) {
+    const existingPlan = getOrderPlanById(params.planId, params.planStorePath);
+    if (existingPlan) {
+      const mergedLegs = [
+        ...existingPlan.protectiveLegs.filter((p) => p.status !== 'FAILED'),
+        ...protectiveLegs,
+      ];
+      const computed = computeOrderPlanLifecycle({
+        entryLegs: existingPlan.entryLegs,
+        protectiveLegs: mergedLegs,
+        plannedStopLoss: sl ?? existingPlan.plannedStopLoss,
+        plannedTakeProfit: tp ?? existingPlan.plannedTakeProfit,
+        actualPositionQty: params.quantity,
+      });
+      updatedLifecycleState = computed.lifecycleState;
+      upsertOrderPlan(
+        {
+          ...existingPlan,
+          plannedStopLoss: sl ?? existingPlan.plannedStopLoss,
+          plannedTakeProfit: tp ?? existingPlan.plannedTakeProfit,
+          protectiveLegs: mergedLegs,
+          protectedSlQuantity: computed.protectedSlQuantity,
+          protectedTpQuantity: computed.protectedTpQuantity,
+          protectionCoveragePct: computed.protectionCoveragePct,
+          lifecycleState: computed.lifecycleState,
+          updatedAt: nowSec,
+        },
+        params.planStorePath
+      );
+    }
+  }
+
+  const allRequestedSucceeded =
+    (sl === undefined || Boolean(stopLossOrderId)) &&
+    (tp === undefined || Boolean(takeProfitOrderId));
   const ok = Boolean(stopLossOrderId || takeProfitOrderId);
   const parts = [
-    stopLossOrderId ? `SL 触发价 ${sl} (#${stopLossOrderId})` : null,
-    takeProfitOrderId ? `TP 触发价 ${tp} (#${takeProfitOrderId})` : null,
+    stopLossOrderId ? `SL 触发价 ${sl} (Algo #${stopLossOrderId})` : null,
+    takeProfitOrderId ? `TP 触发价 ${tp} (Algo #${takeProfitOrderId})` : null,
   ].filter(Boolean);
 
   return {
@@ -4747,11 +5763,15 @@ export async function submitStandaloneProtectiveTpSl(
     venueId: params.venueId,
     symbol: params.symbol,
     nativeSymbol: resolvedNative,
+    planId: params.planId,
     stopLossOrderId,
     takeProfitOrderId,
+    protectiveLegs,
+    protectionVerified: allRequestedSucceeded,
+    lifecycleState: updatedLifecycleState ?? (allRequestedSucceeded ? 'PROTECTED' : ok ? 'PARTIALLY_PROTECTED' : 'PROTECTION_FAILED'),
     warnings: warnings.length > 0 ? warnings : undefined,
     message: ok
-      ? `已为 ${params.symbol} 成功挂出交易所条件保护单：${parts.join(' · ')}${warnings.length > 0 ? `（提示：${warnings.join('；')}）` : ''}`
+      ? `已为 ${params.symbol} 成功挂出交易所 Algo 条件保护单：${parts.join(' · ')}${warnings.length > 0 ? `（警告：${warnings.join('；')}）` : ''}`
       : warnings.join('；') || '条件保护单提交失败。',
   };
 }

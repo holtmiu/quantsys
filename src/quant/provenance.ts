@@ -830,9 +830,11 @@ export function buildProjectionFromProvenance(
 export interface AccountTotalLeveragePreview {
   existingFuturesNotionalUsd: number;
   pendingFuturesNotionalUsd: number;
+  currentFuturesNotionalUsd: number;
   newOrderNotionalUsd: number;
   projectedTotalFuturesNotionalUsd: number;
   accountEquityUsd: number;
+  currentTotalLeverage: number;
   projectedTotalLeverage: number;
   remainingAvailableMarginUsd: number;
   isHeavyLeverage: boolean;
@@ -897,9 +899,11 @@ export function computeAccountTotalLeveragePreview(params: {
   const newNotional = params.isNewOrderOpeningFutures
     ? Math.max(0, params.newOrderNotionalUsd)
     : 0;
+  const currentFuturesNotionalUsd = existingFuturesNotionalUsd + pendingFuturesNotionalUsd;
   const projectedTotalFuturesNotionalUsd =
-    existingFuturesNotionalUsd + pendingFuturesNotionalUsd + newNotional;
+    currentFuturesNotionalUsd + newNotional;
   const eq = Math.max(0, params.accountEquityUsd);
+  const currentTotalLeverage = eq > 0 ? currentFuturesNotionalUsd / eq : 0;
   const projectedTotalLeverage = eq > 0 ? projectedTotalFuturesNotionalUsd / eq : 0;
   const remainingAvailableMarginUsd = Math.max(
     0,
@@ -909,9 +913,11 @@ export function computeAccountTotalLeveragePreview(params: {
   return {
     existingFuturesNotionalUsd: Number(existingFuturesNotionalUsd.toFixed(2)),
     pendingFuturesNotionalUsd: Number(pendingFuturesNotionalUsd.toFixed(2)),
+    currentFuturesNotionalUsd: Number(currentFuturesNotionalUsd.toFixed(2)),
     newOrderNotionalUsd: Number(newNotional.toFixed(2)),
     projectedTotalFuturesNotionalUsd: Number(projectedTotalFuturesNotionalUsd.toFixed(2)),
     accountEquityUsd: Number(eq.toFixed(2)),
+    currentTotalLeverage: Number(currentTotalLeverage.toFixed(2)),
     projectedTotalLeverage: Number(projectedTotalLeverage.toFixed(2)),
     remainingAvailableMarginUsd: Number(remainingAvailableMarginUsd.toFixed(2)),
     isHeavyLeverage: projectedTotalLeverage > 2.0,

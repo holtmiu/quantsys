@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -20,12 +20,25 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { formatFundingRatePct } from '../quant/derivativesOverlay';
+import {
+  isSignalActionableForOrder,
+  resolveSignalActionability,
+} from '../quant/priceAlerts';
+import {
+  RADAR_BUCKET_META,
+  RADAR_BUCKET_ORDER,
+  computeSignalStateTransitions,
+  evaluateOpportunityQuality,
+  type SignalStateTransition,
+} from '../quant/opportunityLifecycle';
+import { describeInstrument } from '../quant/instrument';
 import type {
   AddPositionPlan,
   ChartAiPriceLevel,
   DerivativesSentimentSnapshot,
   MarketTicker,
   OverlayModulationVerdict,
+  RadarBucketCategory,
   RadarRotationCandidate,
   RadarScanResult,
   RadarSignalItem,
@@ -120,22 +133,110 @@ export function StrategyRadarPanel({
   onPopoutFloating,
 }: StrategyRadarPanelProps) {
   const [subView, setSubView] = useState<'all' | 'reduce' | 'rotation' | 'add_map'>('all');
+  const [selectedBucket, setSelectedBucket] = useState<RadarBucketCategory | 'ALL'>('ALL');
+  const [directionFilter, setDirectionFilter] = useState<'ALL' | 'LONG' | 'SHORT' | 'NEUTRAL'>('ALL');
+  const [instrumentFilter, setInstrumentFilter] = useState<'ALL' | 'PERP' | 'US_EQUITY' | 'SPOT'>('ALL');
+  const [distanceFilter, setDistanceFilter] = useState<'ALL' | 'LE_1' | 'LE_2'>('ALL');
+  const [showTransitions, setShowTransitions] = useState(false);
+  const [transitionLog, setTransitionLog] = useState<SignalStateTransition[]>([]);
+  const prevSignalsRef = useRef<RadarSignalItem[]>([]);
   const [showSymbolPicker, setShowSymbolPicker] = useState(false);
 
-  const signals = scanResult?.signals ?? [];
+  const rawSignals = scanResult?.signals ?? [];
+  const signals = useMemo(() => {
+    const qqqChg = tickers?.['QQQ.US']?.change24hPct ?? null;
+    const spyChg = tickers?.['SPY.US']?.change24hPct ?? null;
+    return rawSignals.map((sig) =>
+      sig.opportunityProfile
+        ? sig
+        : {
+            ...sig,
+            opportunityProfile: evaluateOpportunityQuality({
+              signal: sig,
+              benchmarkChange24hPct: { qqq: qqqChg, spy: spyChg },
+              allSignalsForSymbol: rawSignals.filter((s) => s.symbol === sig.symbol),
+            }),
+          }
+    );
+  }, [rawSignals, tickers]);
+
+  useEffect(() => {
+    if (signals.length === 0) return;
+    const nextTransitions = computeSignalStateTransitions({
+      previousSignals: prevSignalsRef.current,
+      currentSignals: signals,
+    });
+    prevSignalsRef.current = signals;
+    if (nextTransitions.length > 0) {
+      setTransitionLog((prev) => [...nextTransitions, ...prev].slice(0, 30));
+    }
+  }, [signals]);
+
   const addPlans = scanResult?.addPlans ?? [];
   const shortCandidates = scanResult?.rotationShortCandidates ?? [];
   const longCandidates = scanResult?.rotationLongCandidates ?? [];
 
   const reduceSignals = useMemo(
-    () => signals.filter((s) => s.kind === 'REDUCE_RISK'),
+    () => signals.filter((s) => s.kind === 'REDUCE_RISK' || s.kind === 'PROFIT_PROTECT'),
     [signals]
   );
 
+  const bucketCounts = useMemo(() => {
+    const counts: Record<RadarBucketCategory, number> = {
+      HOLDING_RISK: 0,
+      TRIGGERED: 0,
+      NEAR_TRIGGER: 0,
+      TREND_ANOMALY: 0,
+      WAITING_PULLBACK: 0,
+      INVALIDATED: 0,
+    };
+    for (const s of signals) {
+      const b = s.opportunityProfile?.bucket ?? 'WAITING_PULLBACK';
+      counts[b] = (counts[b] ?? 0) + 1;
+    }
+    return counts;
+  }, [signals]);
+
   const filteredSignals = useMemo(() => {
-    if (subView === 'reduce') return reduceSignals;
-    return signals;
-  }, [subView, reduceSignals, signals]);
+    let base = subView === 'reduce' ? reduceSignals : signals;
+    if (subView === 'all' && selectedBucket !== 'ALL') {
+      base = base.filter((s) => (s.opportunityProfile?.bucket ?? 'WAITING_PULLBACK') === selectedBucket);
+    }
+    if (directionFilter !== 'ALL') {
+      base = base.filter((s) => {
+        const dir =
+          s.signalDirection ??
+          (s.tradeSetup?.direction === 'SELL'
+            ? 'SHORT'
+            : s.tradeSetup?.direction === 'BUY'
+              ? 'LONG'
+              : 'NEUTRAL');
+        return dir === directionFilter;
+      });
+    }
+    if (instrumentFilter !== 'ALL') {
+      base = base.filter((s) => {
+        const desc = describeInstrument(s.symbol);
+        if (instrumentFilter === 'PERP') {
+          return (
+            desc.category === 'CRYPTO_PERP' ||
+            desc.category === 'BINANCE_EQUITY_PERP' ||
+            desc.category === 'COMMODITY_PERP'
+          );
+        }
+        if (instrumentFilter === 'US_EQUITY') return desc.category === 'US_EQUITY';
+        return desc.category === 'CRYPTO_SPOT' || desc.category === 'BINANCE_TOKENIZED_SPOT';
+      });
+    }
+    if (distanceFilter !== 'ALL') {
+      const maxDist = distanceFilter === 'LE_1' ? 1.0 : 2.0;
+      base = base.filter((s) => {
+        const d = s.opportunityProfile?.entryDistancePct ?? s.strikeDistancePct;
+        return typeof d === 'number' && d <= maxDist;
+      });
+    }
+    return base;
+  }, [subView, reduceSignals, signals, selectedBucket, directionFilter, instrumentFilter, distanceFilter]);
 
   const activePresetLabel =
     SENSITIVITY_PRESETS.find((p) => p.thresholds.dropAlertPct === thresholds.dropAlertPct)?.label ??
@@ -590,6 +691,120 @@ export function StrategyRadarPanel({
         </span>
       </div>
 
+      {/* 6 Prioritized Radar Buckets + Multi-Axis Filters (Direction / Instrument / Distance) */}
+      {subView === 'all' && (
+        <div
+          data-testid="radar-6-buckets-bar"
+          className="px-5 py-2 bg-[#0A0D14] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSelectedBucket('ALL')}
+              className={`px-2 py-0.5 rounded border transition-colors ${
+                selectedBucket === 'ALL'
+                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-200 font-medium'
+                  : 'border-[#242A38] bg-[#121620] text-neutral-400 hover:text-white'
+              }`}
+            >
+              全部分桶 ({signals.length})
+            </button>
+            {RADAR_BUCKET_ORDER.map((bucketId) => {
+              const meta = RADAR_BUCKET_META[bucketId];
+              const cnt = bucketCounts[bucketId] ?? 0;
+              const active = selectedBucket === bucketId;
+              const tone =
+                bucketId === 'HOLDING_RISK'
+                  ? 'border-rose-500/50 bg-rose-500/15 text-rose-200'
+                  : bucketId === 'TRIGGERED'
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                    : bucketId === 'NEAR_TRIGGER'
+                      ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
+                      : bucketId === 'TREND_ANOMALY'
+                        ? 'border-sky-500/50 bg-sky-500/15 text-sky-200'
+                        : bucketId === 'INVALIDATED'
+                          ? 'border-neutral-600 bg-neutral-800/70 text-neutral-300'
+                          : 'border-indigo-500/45 bg-indigo-500/15 text-indigo-200';
+              return (
+                <button
+                  key={bucketId}
+                  type="button"
+                  data-testid={`radar-bucket-${bucketId.toLowerCase()}`}
+                  onClick={() => setSelectedBucket(bucketId)}
+                  title={meta.description}
+                  className={`px-2 py-0.5 rounded border transition-colors ${
+                    active ? `${tone} font-medium` : 'border-[#222836] bg-[#11151E] text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  {meta.shortLabel} ({cnt})
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              aria-label="方向筛选"
+              value={directionFilter}
+              onChange={(e) => setDirectionFilter(e.target.value as 'ALL' | 'LONG' | 'SHORT' | 'NEUTRAL')}
+              className="bg-[#121620] border border-[#252C3D] rounded px-1.5 py-0.5 text-[10px] text-neutral-300"
+            >
+              <option value="ALL">方向: 全部</option>
+              <option value="LONG">仅做多</option>
+              <option value="SHORT">仅做空</option>
+              <option value="NEUTRAL">仅观察/中性</option>
+            </select>
+            <select
+              aria-label="品种类型筛选"
+              value={instrumentFilter}
+              onChange={(e) => setInstrumentFilter(e.target.value as 'ALL' | 'PERP' | 'US_EQUITY' | 'SPOT')}
+              className="bg-[#121620] border border-[#252C3D] rounded px-1.5 py-0.5 text-[10px] text-neutral-300"
+            >
+              <option value="ALL">品种: 全部</option>
+              <option value="PERP">永续合约</option>
+              <option value="US_EQUITY">美股正股</option>
+              <option value="SPOT">现货/代币股</option>
+            </select>
+            <select
+              aria-label="入场距离筛选"
+              value={distanceFilter}
+              onChange={(e) => setDistanceFilter(e.target.value as 'ALL' | 'LE_1' | 'LE_2')}
+              className="bg-[#121620] border border-[#252C3D] rounded px-1.5 py-0.5 text-[10px] text-neutral-300"
+            >
+              <option value="ALL">入场距离: 全部</option>
+              <option value="LE_1">距离 ≤ 1%</option>
+              <option value="LE_2">距离 ≤ 2%</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => setShowTransitions((v) => !v)}
+              className="px-2 py-0.5 rounded border border-[#252C3D] bg-[#121620] text-[10px] text-neutral-400 hover:text-sky-200"
+            >
+              状态日志 ({transitionLog.length})
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showTransitions && transitionLog.length > 0 && (
+        <div
+          data-testid="radar-transition-log"
+          className="px-5 py-2 bg-[#0D1018] border-b border-[#181C26] space-y-1 max-h-36 overflow-y-auto text-[11px]"
+        >
+          <div className="text-[10px] font-medium text-neutral-400">
+            信号生命周期变更记录（最近 {transitionLog.length} 条）
+          </div>
+          {transitionLog.slice(0, 12).map((t, idx) => (
+            <div key={`${t.signalId}-${idx}`} className="flex items-center justify-between gap-2 text-neutral-300">
+              <span className="truncate">{t.note}</span>
+              <span className="font-mono text-[10px] text-neutral-500 shrink-0">
+                {new Date(t.changedAt * 1000).toLocaleTimeString('zh-CN', { hour12: false })}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Main Content Area */}
       <div className="p-4 space-y-3">
         {scanning && !scanResult && (
@@ -715,7 +930,60 @@ export function StrategyRadarPanel({
                             <span className="text-[11px] font-mono text-neutral-500">
                               评分 {sig.score} · 量比 {sig.volumeSpikeRatio.toFixed(1)}x
                             </span>
+                            {sig.opportunityProfile && (
+                              <>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${
+                                    sig.opportunityProfile.lifecycleState === 'TRIGGERED'
+                                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                                      : sig.opportunityProfile.lifecycleState === 'PENDING'
+                                        ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+                                        : sig.opportunityProfile.lifecycleState === 'INVALIDATED' ||
+                                            sig.opportunityProfile.lifecycleState === 'EXPIRED'
+                                          ? 'border-rose-500/45 bg-rose-500/15 text-rose-300'
+                                          : 'border-[#2A3142] bg-[#141925] text-neutral-300'
+                                  }`}
+                                >
+                                  {RADAR_BUCKET_META[sig.opportunityProfile.bucket].shortLabel} · {sig.opportunityProfile.lifecycleState}
+                                </span>
+                                {sig.opportunityProfile.atrDistance !== null && (
+                                  <span className="text-[10px] font-mono text-neutral-400">
+                                    距入场 {sig.opportunityProfile.entryDistancePct?.toFixed(2)}% ({sig.opportunityProfile.atrDistance} ATR)
+                                  </span>
+                                )}
+                                {sig.opportunityProfile.relativeStrengthVsQqq !== null && (
+                                  <span
+                                    className={`text-[10px] font-mono ${
+                                      sig.opportunityProfile.relativeStrengthVsQqq >= 0
+                                        ? 'text-emerald-400'
+                                        : 'text-rose-400'
+                                    }`}
+                                  >
+                                    RS vs QQQ {sig.opportunityProfile.relativeStrengthVsQqq >= 0 ? '+' : ''}
+                                    {sig.opportunityProfile.relativeStrengthVsQqq.toFixed(1)}%
+                                  </span>
+                                )}
+                                {!sig.opportunityProfile.sampleSufficient && (
+                                  <span
+                                    className="px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 text-[10px]"
+                                    title={sig.opportunityProfile.pfReliabilityLabel}
+                                  >
+                                    {sig.opportunityProfile.pfReliabilityLabel}
+                                  </span>
+                                )}
+                              </>
+                            )}
                           </div>
+                          {sig.opportunityProfile?.conflictExplanation && (
+                            <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded px-2 py-1">
+                              {sig.opportunityProfile.conflictExplanation}
+                            </div>
+                          )}
+                          {sig.opportunityProfile?.invalidationReason && (
+                            <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded px-2 py-1">
+                              失效/降级说明：{sig.opportunityProfile.invalidationReason}
+                            </div>
+                          )}
                           <h3 className="text-xs font-semibold text-white">{sig.headline}</h3>
                           <p className="text-xs text-neutral-300 leading-relaxed">{sig.summary}</p>
                         </div>
@@ -733,7 +1001,7 @@ export function StrategyRadarPanel({
                             </button>
                           )}
 
-                          {isShort && sig.tradeSetup && (
+                          {isShort && sig.tradeSetup && isSignalActionableForOrder(sig) && (
                             <button
                               type="button"
                               onClick={() =>
@@ -751,6 +1019,7 @@ export function StrategyRadarPanel({
                                   stopLossPrice: sig.tradeSetup!.stopLossPrice,
                                   takeProfitPrice: sig.tradeSetup!.tp1Price ?? sig.tradeSetup!.targetPrice,
                                   takeProfit2Price: sig.tradeSetup!.tp2Price ?? sig.tradeSetup!.targetPrice,
+                                  actionability: resolveSignalActionability(sig),
                                   badge: '合约开空预填 (默认 1x · 自动带止损)',
                                   reason: sig.headline,
                                   pinLevel: {
@@ -768,7 +1037,7 @@ export function StrategyRadarPanel({
                             </button>
                           )}
 
-                          {(isAdd || isLong) && sig.tradeSetup && (
+                          {(isAdd || isLong) && sig.tradeSetup && isSignalActionableForOrder(sig) && (
                             <>
                               <button
                                 type="button"
@@ -851,7 +1120,7 @@ export function StrategyRadarPanel({
                             </>
                           )}
 
-                          {sig.addPlan && (
+                          {(sig.kind === 'ADD_ZONE_READY' || sig.kind === 'REDUCE_RISK') && sig.addPlan && (
                             <button
                               type="button"
                               onClick={() => {
@@ -1472,7 +1741,7 @@ export function StrategyRadarPanel({
           <div className="space-y-2.5">
             <div className="rounded border border-cyan-500/25 bg-cyan-500/10 px-3 py-2 text-[11px] text-cyan-200/90 flex items-center justify-between gap-2 flex-wrap">
               <span>
-                以下分批加仓位与放弃补仓警戒线已按当前雷达周期（<strong className="font-mono text-white">{scanTimeframe}</strong>）波动幅度动态校准，适用于<strong>现货 / 波段持仓分批低吸</strong>（与短线合约单结构止损相互独立）。
+                以下为<strong>独立现货分批买入参考</strong>（按 <strong className="font-mono text-white">{scanTimeframe}</strong> 波动校准），仅作现货分批低吸参考，不会自动生成方向性交易投影或预填委托单。
               </span>
             </div>
             {addPlans.map((plan) => (

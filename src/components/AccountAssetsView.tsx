@@ -697,23 +697,29 @@ export function AccountAssetsView({
           )}
         </div>
 
-        {activePnlLedger && (
-          <div className="pb-2 flex items-center gap-4 text-xs font-mono tabular-nums">
-            <span className="text-[var(--qd-text-muted)] font-sans">全账户总净盈亏</span>
-            <span
-              className="font-semibold"
-              style={{
-                color:
-                  activePnlLedger.grandTotal.totalNetPnlUsd >= 0
-                    ? 'var(--qd-up)'
-                    : 'var(--qd-down)',
-              }}
-            >
-              {activePnlLedger.grandTotal.totalNetPnlUsd >= 0 ? '+' : '-'}$
-              {fmtUsd(Math.abs(activePnlLedger.grandTotal.totalNetPnlUsd))}
-            </span>
-          </div>
-        )}
+        {activePnlLedger && (() => {
+          const recon = activePnlLedger.allWalletReconciliation;
+          const hasTrueAllWallet =
+            recon?.trueAllWalletPnlUsd !== null && recon?.trueAllWalletPnlUsd !== undefined;
+          const headlinePnl = hasTrueAllWallet
+            ? recon!.trueAllWalletPnlUsd!
+            : activePnlLedger.grandTotal.totalNetPnlUsd;
+          return (
+            <div className="pb-2 flex items-center gap-3 text-xs font-mono tabular-nums">
+              <span className="text-[var(--qd-text-muted)] font-sans">
+                {hasTrueAllWallet ? '全账户净盈亏（净入金口径）' : '全账户总净盈亏'}
+              </span>
+              <span
+                className="font-semibold"
+                style={{
+                  color: headlinePnl >= 0 ? 'var(--qd-up)' : 'var(--qd-down)',
+                }}
+              >
+                {headlinePnl >= 0 ? '+' : '-'}${fmtUsd(Math.abs(headlinePnl))}
+              </span>
+            </div>
+          );
+        })()}
       </div>
 
       {sectionTab === 'pnl' && (

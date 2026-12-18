@@ -615,6 +615,7 @@ export interface SymbolTradeHistoryPayload {
   hasUntrackedQtyGap?: boolean;
   unmatchedSellQty?: number;
   untrackedOutflowQty?: number;
+  transferredOutQty?: number;
   costSource: 'EXCHANGE_TRADES' | 'UNAVAILABLE';
   message?: string;
 }
@@ -793,6 +794,8 @@ export interface UnifiedPnlAssetSummary {
   costSource: 'EXCHANGE_TRADES' | 'CAPITAL_FLOW' | 'PAPER_SIM' | 'UNAVAILABLE';
   /** Reconstructed net qty from visible trades minus real wallet qty (>0 means untracked transfer/swap out). */
   untrackedOutflowQty?: number;
+  /** Confirmed qty transferred out of Spot (e.g. MAIN_FUNDING) reconciled out of moving-average inventory. */
+  transferredOutQty?: number;
   /** Sell qty that had no prior tracked buy in visible history (e.g. deposit/transfer in — excluded from PnL). */
   unmatchedSellQty?: number;
   /** True when visible buy/sell history does not fully reconcile with current wallet balance. */
@@ -841,6 +844,86 @@ export interface UnifiedPnlCapitalFlowSummary {
   excludedFromTotalPnl?: boolean;
 }
 
+export type ExternalCapitalFlowChannel =
+  | 'C2C_BUY'
+  | 'C2C_SELL'
+  | 'DEPOSIT'
+  | 'WITHDRAW'
+  | 'FIAT_DEPOSIT'
+  | 'FIAT_WITHDRAW'
+  | 'PAY_IN'
+  | 'PAY_OUT';
+
+export interface ExternalCapitalFlowRecord {
+  id: string;
+  channel: ExternalCapitalFlowChannel;
+  direction: 'INFLOW' | 'OUTFLOW';
+  asset: string;
+  amount: number;
+  usdValue: number;
+  fiatCurrency?: string;
+  fiatAmount?: number;
+  unitFiatPrice?: number;
+  timestamp: number;
+  note?: string;
+}
+
+export interface WalletBalanceBreakdownItem {
+  walletName: string;
+  balanceUsd: number;
+  includedInTotal: boolean;
+  note?: string;
+}
+
+export interface FundingAssetHoldingItem {
+  asset: string;
+  amount: number;
+  usdValue: number;
+}
+
+export interface ExternalFlowChannelStatus {
+  channel: 'WALLET_BALANCE' | 'FUNDING_ASSET' | 'C2C' | 'DEPOSIT' | 'WITHDRAW' | 'FIAT' | 'PAY';
+  label: string;
+  ok: boolean;
+  recordCount: number;
+  errorNote?: string;
+}
+
+export interface AllWalletNetDepositSummary {
+  /** Whether all-wallet equity & external cashflow endpoints were queried on live exchange */
+  available: boolean;
+  /** True only when core external flow channels (C2C + Deposit + Withdraw) succeeded with real records */
+  reconciled: boolean;
+  coverageDays: number;
+  /** Sum of non-overlapping active Binance wallets (Spot + Portfolio Margin/Futures + Funding + Earn + etc.) */
+  allWalletsEquityUsd: number;
+  /** Balance specifically sitting in Funding Wallet (often excluded from Spot+Futures snapshots) */
+  fundingWalletUsd: number;
+  earnWalletUsd: number;
+  walletBreakdown: WalletBalanceBreakdownItem[];
+  fundingAssets: FundingAssetHoldingItem[];
+  totalInflowUsd: number;
+  totalOutflowUsd: number;
+  /** Net external principal injected into Binance (= totalInflowUsd - totalOutflowUsd) */
+  netDepositUsd: number;
+  /** Exact C2C CNY totals when user funded via CNY P2P */
+  c2cBuyCny: number;
+  c2cSellCny: number;
+  netC2cCny: number;
+  /** Implied average CNY/USD rate from user's C2C orders (or null if no CNY C2C) */
+  avgC2cCnyRate: number | null;
+  /** True All-Wallet PnL = allWalletsEquityUsd - netDepositUsd (immune to internal transfers & Funding/Web3 blind spots) */
+  trueAllWalletPnlUsd: number | null;
+  /** Difference between True All-Wallet PnL and Closed-Loop Spot+Futures Trade Ledger PnL */
+  crossWalletGapUsd: number | null;
+  /** True when netDepositUsd > 0 so ROI % is meaningful */
+  trueAllWalletRoiPct: number | null;
+  earliestFlowTime: number | null;
+  records: ExternalCapitalFlowRecord[];
+  channelStatuses: ExternalFlowChannelStatus[];
+  notes: string[];
+}
+
 export interface UnifiedPnlLedgerPayload {
   ok: boolean;
   venueId: ExchangeId;
@@ -871,6 +954,8 @@ export interface UnifiedPnlLedgerPayload {
   recentTrades: UnifiedPnlTradeRow[];
   dailyPnlCurve: UnifiedPnlDailyPoint[];
   futuresCapitalFlow?: UnifiedPnlCapitalFlowSummary;
+  /** All-wallet Net-Deposit reconciliation (Current All-Wallet Equity - External Net Deposits) */
+  allWalletReconciliation?: AllWalletNetDepositSummary;
   diagnostics: string[];
   message: string;
 }

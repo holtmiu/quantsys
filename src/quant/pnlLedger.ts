@@ -101,6 +101,7 @@ export interface SpotAssetLedgerInput {
   costSource?: 'EXCHANGE_TRADES' | 'PAPER_SIM' | 'UNAVAILABLE';
   unmatchedSellQty?: number;
   untrackedOutflowQty?: number;
+  transferredOutQty?: number;
   hasReconciliationGap?: boolean;
   reconciliationNote?: string;
 }
@@ -318,6 +319,7 @@ export function aggregateUnifiedPnlLedger(input: AggregateUnifiedPnlInput): Unif
       costSource: item.costSource ?? (fills.length > 0 ? 'EXCHANGE_TRADES' : 'UNAVAILABLE'),
       unmatchedSellQty: item.unmatchedSellQty,
       untrackedOutflowQty: item.untrackedOutflowQty,
+      transferredOutQty: item.transferredOutQty,
       hasReconciliationGap: item.hasReconciliationGap,
       reconciliationNote: item.reconciliationNote,
     });
@@ -434,11 +436,20 @@ export function aggregateUnifiedPnlLedger(input: AggregateUnifiedPnlInput): Unif
     }
   }
 
-  // Merge Futures income ledger (especially FUNDING_FEE, or REALIZED_PNL/COMMISSION if userTrades wasn't returned for a symbol)
+  // Merge Futures income ledger:
+  // - Always include FUNDING_FEE and INSURANCE_CLEAR.
+  // - Include REALIZED_PNL and COMMISSION when a symbol has no userTrades, OR when the income row
+  //   predates the earliest fetched userTrade for that symbol (preventing silent drops when userTrades
+  //   hits Binance's per-call limit or returns only a more recent subset of the lookback window).
   if (hasExactFuturesIncomes) {
-    const symbolsWithUserTrades = new Set(
-      (input.futuresTrades ?? []).map((t) => normalizeFuturesCanonicalSymbol(t.symbol))
-    );
+    const earliestTradeTsBySym = new Map<string, number>();
+    for (const t of input.futuresTrades ?? []) {
+      const sym = normalizeFuturesCanonicalSymbol(t.symbol);
+      const prev = earliestTradeTsBySym.get(sym);
+      if (prev === undefined || t.timestamp < prev) {
+        earliestTradeTsBySym.set(sym, t.timestamp);
+      }
+    }
     for (const inc of input.futuresIncomes ?? []) {
       const sym = normalizeFuturesCanonicalSymbol(inc.symbol || 'UM_ACCOUNT');
       const rec = ensureFut(sym);
@@ -446,10 +457,14 @@ export function aggregateUnifiedPnlLedger(input: AggregateUnifiedPnlInput): Unif
         rec.lastTradeTime = inc.timestamp;
       }
 
+      const earliestTradeTs = earliestTradeTsBySym.get(sym);
+      const uncoveredByUserTrades =
+        earliestTradeTs === undefined || inc.timestamp < earliestTradeTs - 5;
+
       if (inc.incomeType === 'FUNDING_FEE') {
         rec.fundingFeeUsd += inc.incomeUsd;
         addDaily(inc.timestamp, 'FUTURES', inc.incomeUsd);
-      } else if (inc.incomeType === 'REALIZED_PNL' && !symbolsWithUserTrades.has(sym)) {
+      } else if (inc.incomeType === 'REALIZED_PNL' && uncoveredByUserTrades) {
         rec.realizedPnlUsd += inc.incomeUsd;
         rec.tradeCount += 1;
         if (inc.incomeUsd > 0.005) {
@@ -476,7 +491,7 @@ export function aggregateUnifiedPnlLedger(input: AggregateUnifiedPnlInput): Unif
           source: 'LIVE_EXCHANGE',
           channelNote: inc.channelNote ?? '合约已实现盈亏',
         });
-      } else if (inc.incomeType === 'COMMISSION' && !symbolsWithUserTrades.has(sym)) {
+      } else if (inc.incomeType === 'COMMISSION' && uncoveredByUserTrades) {
         const absFee = Math.abs(inc.incomeUsd);
         rec.commissionUsd += absFee;
         addDaily(inc.timestamp, 'FUTURES', -absFee);

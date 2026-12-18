@@ -5413,19 +5413,25 @@ export function MarketTerminalView({
                             <div>
                               <div className="text-neutral-500 font-sans">失效止损位</div>
                               <div className="text-[#F6465D] mt-0.5">
-                                {fmtPrice(alert.studySetup.invalidationStop, alertMeta.precision)}
+                                {alert.studySetup.invalidationStop > 0
+                                  ? fmtPrice(alert.studySetup.invalidationStop, alertMeta.precision)
+                                  : '—'}
                               </div>
                             </div>
                             <div>
                               <div className="text-neutral-500 font-sans">参考目标位</div>
                               <div className="text-[#0ECB81] mt-0.5">
-                                {fmtPrice(alert.studySetup.targetLevel, alertMeta.precision)}
+                                {alert.studySetup.targetLevel > 0
+                                  ? fmtPrice(alert.studySetup.targetLevel, alertMeta.precision)
+                                  : '—'}
                               </div>
                             </div>
                             <div>
                               <div className="text-neutral-500 font-sans">理论盈亏比</div>
                               <div className="text-sky-300 mt-0.5">
-                                1 : {alert.studySetup.riskRewardRatio}
+                                {alert.studySetup.riskRewardRatio > 0
+                                  ? `1 : ${alert.studySetup.riskRewardRatio}`
+                                  : '观望'}
                               </div>
                             </div>
                           </div>
@@ -5652,7 +5658,11 @@ export function MarketTerminalView({
                       <div className="border-b border-[#1D2029] bg-[#0B0E16]">
                         <div className="px-5 py-2 text-[11px] font-semibold text-amber-300 flex items-center justify-between">
                           <span>Binance U本位合约实盘持仓（支持做多/做空）</span>
-                          <span className="text-neutral-500 font-normal">来自 /fapi/v2/positionRisk</span>
+                          <span className="text-neutral-500 font-normal">
+                            {liveAccountSnapshot.futuresAccountMode === 'PORTFOLIO_MARGIN'
+                              ? '来自 /papi/v1/um/positionRisk (统一账户)'
+                              : '来自 /fapi/v2/positionRisk'}
+                          </span>
                         </div>
                         <div className="overflow-x-auto">
                           <table className="w-full min-w-[780px] text-xs text-left">
@@ -5802,12 +5812,22 @@ export function MarketTerminalView({
                                         )}
                                       </td>
                                       <td className="py-2.5 px-2.5 text-right text-neutral-200 align-top whitespace-nowrap">
-                                        <div>
-                                          {fp.quantity} @ ${fp.avgEntryPrice.toFixed(2)}
-                                        </div>
-                                        <div className="text-[10px] text-amber-300/90">
-                                          强平 {fp.liquidationPrice ? `$${fp.liquidationPrice.toFixed(2)}` : '—'}
-                                        </div>
+                                        {(() => {
+                                          const fpPrec = getSymbolMeta(fp.symbol).precision;
+                                          return (
+                                            <>
+                                              <div>
+                                                {fp.quantity} @ ${fmtPrice(fp.avgEntryPrice, fpPrec)}
+                                              </div>
+                                              <div className="text-[10px] text-amber-300/90">
+                                                强平{' '}
+                                                {fp.liquidationPrice
+                                                  ? `$${fmtPrice(fp.liquidationPrice, fpPrec)}`
+                                                  : '—'}
+                                              </div>
+                                            </>
+                                          );
+                                        })()}
                                       </td>
                                       <td className="py-2.5 px-2.5 text-right align-top whitespace-nowrap">
                                         <div className="text-[11px]">
@@ -6302,6 +6322,16 @@ export function MarketTerminalView({
                       </div>
                     )}
                   </>
+                ) : isLiveWorkspace && syncingLiveAccount ? (
+                  <div className="py-12 px-6 text-center space-y-2.5">
+                    <div className="inline-flex items-center gap-2 text-sm font-medium text-[var(--qd-text)]">
+                      <RefreshCw className="h-4 w-4 animate-spin text-sky-400" />
+                      <span>正在同步实盘账户与持仓…</span>
+                    </div>
+                    <p className="text-xs text-[var(--qd-text-muted)] max-w-md mx-auto leading-relaxed">
+                      正在拉取交易所实时现货余额、统一账户/合约持仓与活跃保护单，请稍候。
+                    </p>
+                  </div>
                 ) : isLiveWorkspace ? (
                   <div className="py-12 px-6 text-center space-y-3">
                     <div className="text-sm font-medium text-[var(--qd-text)]">
@@ -8749,7 +8779,11 @@ export function MarketTerminalView({
                           </span>
                           {activePositionSummary.liquidationPrice ? (
                             <span className="text-[10px] text-amber-300 font-mono">
-                              强平 ${activePositionSummary.liquidationPrice.toFixed(2)}
+                              强平 $
+                              {fmtPrice(
+                                activePositionSummary.liquidationPrice,
+                                getSymbolMeta(activePositionSummary.futuresSymbol ?? activeSymbol).precision
+                              )}
                             </span>
                           ) : null}
                         </div>

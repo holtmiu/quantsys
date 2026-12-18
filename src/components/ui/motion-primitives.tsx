@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import { cn } from '../../lib/utils';
 
 /** Apple / Linear signature non-linear exponential ease-out curve */
@@ -128,18 +128,15 @@ export function WorkbenchViewTransition({
   className,
 }: WorkbenchViewTransitionProps) {
   return (
-    <AnimatePresence mode="wait" initial={false}>
-      <motion.div
-        key={viewKey}
-        initial={{ opacity: 0, y: 10, scale: 0.994 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: -6, scale: 0.996 }}
-        transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
-        className={cn('flex-1 flex flex-col min-h-0', className)}
-      >
-        {children}
-      </motion.div>
-    </AnimatePresence>
+    <motion.div
+      key={viewKey}
+      initial={{ opacity: 0.01, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+      className={cn('flex-1 flex flex-col min-h-0', className)}
+    >
+      {children}
+    </motion.div>
   );
 }
 

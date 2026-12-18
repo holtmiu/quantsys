@@ -176,7 +176,7 @@ async function startServer() {
   });
 
   app.post('/api/venues/:id/test', async (req, res) => {
-    const venueId = String(req.params.id ?? '') as ExchangeId;
+    const venueId = String(req.params.id ?? '').trim().toLowerCase() as ExchangeId;
     if (!VALID_EXCHANGES.has(venueId)) {
       res.status(400).json({ ok: false, message: '不支持的交易通道标识。' });
       return;
@@ -186,7 +186,7 @@ async function startServer() {
   });
 
   app.get('/api/venues/:id/account', async (req, res) => {
-    const venueId = String(req.params.id ?? '') as ExchangeId;
+    const venueId = String(req.params.id ?? '').trim().toLowerCase() as ExchangeId;
     if (!VALID_EXCHANGES.has(venueId)) {
       res.status(400).json({ ok: false, message: '不支持的交易通道标识。' });
       return;
@@ -196,7 +196,7 @@ async function startServer() {
   });
 
   app.get('/api/venues/:id/transfers', async (req, res) => {
-    const venueId = String(req.params.id ?? '') as ExchangeId;
+    const venueId = String(req.params.id ?? '').trim().toLowerCase() as ExchangeId;
     if (!VALID_EXCHANGES.has(venueId)) {
       res.status(400).json({ ok: false, records: [], message: '不支持的交易通道标识。' });
       return;
@@ -206,7 +206,7 @@ async function startServer() {
   });
 
   app.get('/api/venues/:id/pnl-ledger', async (req, res) => {
-    const venueId = String(req.params.id ?? '') as ExchangeId;
+    const venueId = String(req.params.id ?? '').trim().toLowerCase() as ExchangeId;
     if (!VALID_EXCHANGES.has(venueId)) {
       res.status(400).json({ ok: false, message: '不支持的交易通道标识。' });
       return;
@@ -234,7 +234,7 @@ async function startServer() {
   });
 
   app.post('/api/venues/:id/transfer', async (req, res) => {
-    const venueId = String(req.params.id ?? '') as ExchangeId;
+    const venueId = String(req.params.id ?? '').trim().toLowerCase() as ExchangeId;
     if (!VALID_EXCHANGES.has(venueId)) {
       res.status(400).json({ ok: false, message: '不支持的交易通道标识。' });
       return;
@@ -271,7 +271,7 @@ async function startServer() {
   });
 
   app.get('/api/venues/:id/trades', async (req, res) => {
-    const venueId = String(req.params.id ?? '') as ExchangeId;
+    const venueId = String(req.params.id ?? '').trim().toLowerCase() as ExchangeId;
     if (!VALID_EXCHANGES.has(venueId)) {
       res.status(400).json({ ok: false, message: '不支持的交易通道标识。' });
       return;
@@ -1348,6 +1348,9 @@ async function startServer() {
       requested.length > 0 ? requested : SYMBOLS.map((s) => s.symbol);
 
     const payload = await fetchRealMultiAssetTickers(targetSymbols);
+    if (payload.tickers && Object.keys(payload.tickers).length > 0 && payload.source.startsWith('live-')) {
+      globalBackgroundMonitor.recordMarketDataTick();
+    }
     res.json(payload);
   });
 
@@ -1365,6 +1368,9 @@ async function startServer() {
 
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
     const payload = await fetchRealKlines(symbol, timeframe, limit, fetch, { bypassCache });
+    if (Array.isArray(payload.candles) && payload.candles.length > 0 && payload.source.startsWith('live-')) {
+      globalBackgroundMonitor.recordMarketDataTick();
+    }
     res.json(payload);
   });
 
@@ -1373,6 +1379,9 @@ async function startServer() {
     const symbol: SymbolId = isValidCanonicalSymbol(rawSymbol) ? rawSymbol : 'BTC/USDT';
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
     const payload = await fetchBinanceDerivativesSentiment(symbol, fetch, bypassCache);
+    if (payload.supported) {
+      globalBackgroundMonitor.recordMarketDataTick();
+    }
     res.json(payload);
   });
 
@@ -2257,6 +2266,9 @@ async function startServer() {
         watchlist: rawWatchlist,
         forceRefresh,
       });
+      if (snapshot.marketRegime !== 'UNKNOWN') {
+        globalBackgroundMonitor.recordMarketDataTick();
+      }
       res.json({ ok: true, data: snapshot });
     } catch (err) {
       res.status(500).json({
@@ -2281,6 +2293,9 @@ async function startServer() {
         eventSourceNote: typeof body.eventSourceNote === 'string' ? body.eventSourceNote : undefined,
         forceRefresh: Boolean(body.forceRefresh),
       });
+      if (snapshot.marketRegime !== 'UNKNOWN') {
+        globalBackgroundMonitor.recordMarketDataTick();
+      }
       res.json({ ok: true, data: snapshot });
     } catch (err) {
       res.status(500).json({

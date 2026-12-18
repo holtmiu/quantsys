@@ -361,7 +361,12 @@ export function evaluateStrategyStudyAlert(params: {
   const atrNow = atrSeries[candles.length - 1] ?? null;
 
   let direction: StrategyStudyAlert['direction'] = 'WAIT';
-  if (unifiedSignal) {
+  if (
+    unifiedSignal &&
+    unifiedSignal.kind !== 'ANOMALY_MOVE' &&
+    unifiedSignal.actionability !== 'WATCH_ONLY' &&
+    unifiedSignal.actionability !== 'NO_TRADE'
+  ) {
     if (
       unifiedSignal.kind === 'LONG_OPPORTUNITY' ||
       unifiedSignal.kind === 'ADD_ZONE_READY' ||

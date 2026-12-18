@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react';
 import { AlertOctagon, RotateCcw, Save, ShieldCheck } from 'lucide-react';
 import { RISK_CONFIG_PRESETS } from '../quant/risk';
-import type { PositionRecord, RiskAuditEvent, RiskConfig, SymbolId } from '../quant/types';
+import { partitionLiveAccountHoldings } from '../quant/livePositionFilter';
+import type {
+  LiveAccountSnapshot,
+  PositionRecord,
+  RiskAuditEvent,
+  RiskConfig,
+  SymbolId,
+} from '../quant/types';
 
 interface RiskControlViewProps {
   riskConfig: RiskConfig;
@@ -11,6 +18,7 @@ interface RiskControlViewProps {
   dailyPnlPct: number;
   circuitBreakerTripped: boolean;
   prices: Record<SymbolId, number>;
+  liveAccountSnapshot?: LiveAccountSnapshot | null;
   onSaveRiskConfig: (cfg: RiskConfig) => void;
   onTriggerKillSwitch: () => void;
   onResetCircuitBreaker: () => void;
@@ -24,6 +32,7 @@ export function RiskControlView({
   dailyPnlPct,
   circuitBreakerTripped,
   prices,
+  liveAccountSnapshot,
   onSaveRiskConfig,
   onTriggerKillSwitch,
   onResetCircuitBreaker,
@@ -37,12 +46,64 @@ export function RiskControlView({
     setDraft({ ...riskConfig });
   }, [riskConfig]);
 
-  const totalNotional = positions.reduce(
-    (sum, p) => sum + p.quantity * (prices[p.symbol] ?? p.avgEntryPrice),
-    0
-  );
+  const useLiveMetrics = Boolean(liveAccountSnapshot?.ok);
+  const livePartition = useLiveMetrics
+    ? partitionLiveAccountHoldings(liveAccountSnapshot ?? null, 1)
+    : null;
+
+  const liveTotalNotional = livePartition
+    ? livePartition.spotAndStockPositions.reduce(
+        (sum, b) => sum + (Number.isFinite(b.usdValue) ? Math.max(0, b.usdValue ?? 0) : 0),
+        0
+      ) +
+      livePartition.futuresPositions.reduce(
+        (sum, p) => sum + Math.abs(p.quantity) * (p.markPrice ?? p.avgEntryPrice ?? 0),
+        0
+      ) +
+      livePartition.brokerEquityPositions.reduce(
+        (sum, p) => sum + Math.abs(p.quantity) * (p.markPrice ?? p.avgEntryPrice ?? 0),
+        0
+      )
+    : 0;
+
+  const liveUnrealizedPnlUsd = livePartition
+    ? livePartition.spotAndStockPositions.reduce(
+        (sum, b) => sum + (Number.isFinite(b.unrealizedPnlUsd) ? (b.unrealizedPnlUsd ?? 0) : 0),
+        0
+      ) +
+      livePartition.futuresPositions.reduce(
+        (sum, p) => sum + (Number.isFinite(p.unrealizedPnl) ? (p.unrealizedPnl ?? 0) : 0),
+        0
+      ) +
+      livePartition.brokerEquityPositions.reduce(
+        (sum, p) => sum + (Number.isFinite(p.unrealizedPnl) ? (p.unrealizedPnl ?? 0) : 0),
+        0
+      )
+    : 0;
+
+  const effectiveEquityUsd = useLiveMetrics
+    ? (liveAccountSnapshot?.totalEquityUsd ?? 0)
+    : totalEquityUsdt;
+
+  const totalNotional = useLiveMetrics
+    ? liveTotalNotional
+    : positions.reduce(
+        (sum, p) => sum + p.quantity * (prices[p.symbol] ?? p.avgEntryPrice),
+        0
+      );
+
   const grossExposurePct =
-    totalEquityUsdt > 0 ? (totalNotional / totalEquityUsdt) * 100 : 0;
+    effectiveEquityUsd > 0 ? (totalNotional / effectiveEquityUsd) * 100 : 0;
+
+  const effectivePnlPct = useLiveMetrics
+    ? effectiveEquityUsd > 0
+      ? (liveUnrealizedPnlUsd / effectiveEquityUsd) * 100
+      : 0
+    : dailyPnlPct;
+
+  const activePositionCount = useLiveMetrics
+    ? (livePartition?.totalTradingPositionCount ?? 0)
+    : positions.length;
 
   const filteredEvents = riskEvents.filter((e) => {
     if (filter === 'ALL') return true;
@@ -87,9 +148,24 @@ export function RiskControlView({
         {/* Header & Kill Switch */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E222C] pb-4">
           <div>
-            <h1 className="text-xl font-semibold text-white tracking-tight">
-              实时风险控制与熔断中心
-            </h1>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-xl font-semibold text-white tracking-tight">
+                实时风险控制与熔断中心
+              </h1>
+              <span
+                className={`text-[11px] font-medium px-2 py-0.5 rounded border ${
+                  useLiveMetrics
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
+                    : 'border-amber-500/35 bg-amber-500/10 text-amber-400'
+                }`}
+              >
+                {useLiveMetrics
+                  ? `实盘口径 · ${(liveAccountSnapshot?.venueId ?? 'BINANCE').toUpperCase()} ${
+                      liveAccountSnapshot?.environment === 'MAINNET' ? '实盘主网' : '测试网'
+                    }`
+                  : '模拟盘演练口径（未同步实盘）'}
+              </span>
+            </div>
             <p className="text-xs text-neutral-400 mt-1">
               所有手动委托与自动量化策略信号均须通过事前风控网关校验，超限订单强制拦截并写入审计日志。
             </p>
@@ -125,21 +201,27 @@ export function RiskControlView({
               {grossExposurePct.toFixed(1)}%
             </div>
             <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-1">
-              持仓市值 ${totalNotional.toLocaleString('en-US', { maximumFractionDigits: 0 })}
+              持仓市值 ${totalNotional.toLocaleString('en-US', { maximumFractionDigits: 0 })} / 总权益 $
+              {effectiveEquityUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })}
             </div>
           </div>
 
           <div className="p-4">
-            <div className="text-xs text-slate-400">当日盈亏 vs 熔断红线</div>
+            <div className="text-xs text-slate-400">
+              {useLiveMetrics ? '当前持仓浮盈亏 vs 熔断红线' : '当日盈亏 vs 熔断红线'}
+            </div>
             <div
               className={`text-xl font-bold font-mono tabular-nums mt-1 ${
-                dailyPnlPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                effectivePnlPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
               }`}
             >
-              {dailyPnlPct >= 0 ? '+' : ''}
-              {dailyPnlPct.toFixed(2)}%
+              {effectivePnlPct >= 0 ? '+' : ''}
+              {effectivePnlPct.toFixed(2)}%
             </div>
             <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-1">
+              {useLiveMetrics
+                ? `未实现 ${liveUnrealizedPnlUsd >= 0 ? '+' : '-'}$${Math.abs(liveUnrealizedPnlUsd).toFixed(2)} · `
+                : ''}
               {riskConfig.maxDailyDrawdownPct > 0
                 ? `日内熔断线 -${riskConfig.maxDailyDrawdownPct.toFixed(1)}%`
                 : '日内熔断：已关闭'}
@@ -149,7 +231,7 @@ export function RiskControlView({
           <div className="p-4">
             <div className="text-xs text-slate-400">并发持仓标的</div>
             <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
-              {positions.length} / {riskConfig.maxOpenPositions > 0 ? riskConfig.maxOpenPositions : '不限'}
+              {activePositionCount} / {riskConfig.maxOpenPositions > 0 ? riskConfig.maxOpenPositions : '不限'}
             </div>
             <div className="text-[11px] text-slate-500 mt-1">
               单标的上限 {riskConfig.maxPositionPct > 0 ? `${riskConfig.maxPositionPct}%` : '不限'} · 总杠杆{' '}
@@ -197,7 +279,7 @@ export function RiskControlView({
               <button
                 type="button"
                 onClick={() => handleApplyPreset('STANDARD', '保守稳健 (3x)')}
-                className="px-2 py-1.5 rounded bg-[#0B0F17] border border-[#232E42] hover:border-blue-500/60 text-[11px] text-slate-200 cursor-pointer transition-colors"
+                className="px-2 py-1.5 rounded bg-[#0B0F17] border border-[#232E42] hover:border-blue-500/60 text-[11px] text-neutral-200 cursor-pointer transition-colors"
               >
                 稳健 3x
               </button>
@@ -444,12 +526,12 @@ export function RiskControlView({
                               ? '风险预警'
                               : '校验放行'}
                         </span>
-                        <span className="text-slate-600">·</span>
-                        <span className="font-mono text-slate-200">{ev.symbol}</span>
-                        <span className="text-slate-600">·</span>
-                        <span className="font-mono text-slate-500">{ev.rule}</span>
+                        <span className="text-neutral-500">·</span>
+                        <span className="font-mono text-neutral-200">{ev.symbol}</span>
+                        <span className="text-neutral-500">·</span>
+                        <span className="font-mono text-neutral-400">{ev.rule}</span>
                       </div>
-                      <p className="text-slate-300 leading-relaxed">{ev.detail}</p>
+                      <p className="text-neutral-300 leading-relaxed">{ev.detail}</p>
                     </div>
                     <span className="font-mono text-slate-500 shrink-0 tabular-nums">
                       {new Date(ev.timestamp * 1000).toLocaleTimeString('zh-CN', {

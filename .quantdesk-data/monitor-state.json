@@ -6,10 +6,82 @@
     "autoExecutionEnabled": false
   },
   "startedAt": 1797357677,
-  "lastHeartbeatAt": 1797438597,
+  "lastHeartbeatAt": 1797603212,
   "lastKlineScanByTimeframe": {},
   "wsReconnectCount": 0,
   "alerts": [
+    {
+      "id": "mon_1797602900_5mvyh",
+      "timestamp": 1797602900,
+      "severity": "WARN",
+      "category": "DATA_DISCONNECT",
+      "title": "行情流心跳延迟告警",
+      "detail": "后台监控已连续 482s 未收到新行情刷新，确认突破信号已自动降级保护。",
+      "dedupeKey": "DATA_DISCONNECT:GLOBAL"
+    },
+    {
+      "id": "mon_1797602599_gyg7f",
+      "timestamp": 1797602599,
+      "severity": "WARN",
+      "category": "DATA_DISCONNECT",
+      "title": "行情流心跳延迟告警",
+      "detail": "后台监控已连续 181s 未收到新行情刷新，确认突破信号已自动降级保护。",
+      "dedupeKey": "DATA_DISCONNECT:GLOBAL"
+    },
+    {
+      "id": "mon_1797574993_kqn72",
+      "timestamp": 1797574993,
+      "severity": "WARN",
+      "category": "DATA_DISCONNECT",
+      "title": "行情流心跳延迟告警",
+      "detail": "后台监控已连续 181s 未收到新行情刷新，确认突破信号已自动降级保护。",
+      "dedupeKey": "DATA_DISCONNECT:GLOBAL"
+    },
+    {
+      "id": "mon_1797574615_13cbv",
+      "timestamp": 1797574615,
+      "severity": "WARN",
+      "category": "DATA_DISCONNECT",
+      "title": "行情流心跳延迟告警",
+      "detail": "后台监控已连续 181s 未收到新行情刷新，确认突破信号已自动降级保护。",
+      "dedupeKey": "DATA_DISCONNECT:GLOBAL"
+    },
+    {
+      "id": "mon_1797527318_mryyr",
+      "timestamp": 1797527318,
+      "severity": "WARN",
+      "category": "DATA_DISCONNECT",
+      "title": "行情流心跳延迟告警",
+      "detail": "后台监控已连续 181s 未收到新行情刷新，确认突破信号已自动降级保护。",
+      "dedupeKey": "DATA_DISCONNECT:GLOBAL"
+    },
+    {
+      "id": "mon_1797526419_hn7q9",
+      "timestamp": 1797526419,
+      "severity": "WARN",
+      "category": "DATA_DISCONNECT",
+      "title": "行情流心跳延迟告警",
+      "detail": "后台监控已连续 781s 未收到新行情刷新，确认突破信号已自动降级保护。",
+      "dedupeKey": "DATA_DISCONNECT:GLOBAL"
+    },
+    {
+      "id": "mon_1797526119_xv3ow",
+      "timestamp": 1797526119,
+      "severity": "WARN",
+      "category": "DATA_DISCONNECT",
+      "title": "行情流心跳延迟告警",
+      "detail": "后台监控已连续 481s 未收到新行情刷新，确认突破信号已自动降级保护。",
+      "dedupeKey": "DATA_DISCONNECT:GLOBAL"
+    },
+    {
+      "id": "mon_1797525819_1a065",
+      "timestamp": 1797525819,
+      "severity": "WARN",
+      "category": "DATA_DISCONNECT",
+      "title": "行情流心跳延迟告警",
+      "detail": "后台监控已连续 181s 未收到新行情刷新，确认突破信号已自动降级保护。",
+      "dedupeKey": "DATA_DISCONNECT:GLOBAL"
+    },
     {
       "id": "mon_1797438457_rydj1",
       "timestamp": 1797438457,
@@ -93,6 +165,6 @@
     }
   ],
   "dedupeTimestamps": {
-    "DATA_DISCONNECT:GLOBAL": 1797438457
+    "DATA_DISCONNECT:GLOBAL": 1797602900
   }
 }

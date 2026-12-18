@@ -1374,11 +1374,7 @@ export default function App() {
           }
         };
         ws.onerror = () => {
-          try {
-            ws.close();
-          } catch {
-            // Ignore
-          }
+          // Browser will fire onclose automatically; avoid calling close() mid-handshake
         };
       } catch {
         // Fallback to 2s server polling
@@ -1407,7 +1403,19 @@ export default function App() {
       window.clearInterval(timer);
       for (const ws of sockets) {
         try {
-          ws.close();
+          ws.onmessage = null;
+          ws.onerror = null;
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close();
+          } else if (ws.readyState === WebSocket.CONNECTING) {
+            ws.onopen = () => {
+              try {
+                ws.close();
+              } catch {
+                // Ignore
+              }
+            };
+          }
         } catch {
           // Ignore
         }
@@ -2395,7 +2403,11 @@ export default function App() {
       severity: 'INFO',
       rule: 'STRATEGY_STUDY_ALERT',
       symbol: alert.symbol,
-      detail: `[仅提醒·不实盘] ${alert.title}（共振度 ${alert.confluenceScore}% · 参考 R:R 1:${alert.studySetup.riskRewardRatio}）`,
+      detail: `[仅提醒·不实盘] ${alert.title}（共振度 ${alert.confluenceScore}% · ${
+        alert.studySetup.riskRewardRatio > 0
+          ? `参考 R:R 1:${alert.studySetup.riskRewardRatio}`
+          : '观望不给目标'
+      }）`,
     };
     setState((prev) => ({
       ...prev,
@@ -3365,6 +3377,7 @@ export default function App() {
             dailyPnlPct={dailyPnlPct}
             circuitBreakerTripped={state.circuitBreakerTripped}
             prices={priceMap}
+            liveAccountSnapshot={liveAccountSnapshot}
             onSaveRiskConfig={(cfg: RiskConfig) =>
               setState((prev) => ({ ...prev, riskConfig: cfg }))
             }

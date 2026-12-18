@@ -317,3 +317,339 @@ test('anchorTradeFillsToCandles anchors in-window fills to exact bar timestamps 
   assert.equal(anchored[2].anchoredCandleTime, 17200);
   assert.equal(anchored[2].anchoredCandleIndex, 2);
 });
+
+test('computePositionCostBasis reconciles confirmed MAIN_FUNDING outflow so SOXSB Dec-04 round-trip is not poisoned by phantom inventory', () => {
+  // Reproduces real SOXSB/USDT bug:
+  // 1) Nov 24 buy 10.14 @ 58.35 (net 10.13323 after base fee) -> transferred out via MAIN_FUNDING
+  // 2) Nov 25 buy/sell round trip at ~72 (must NOT blend phantom 58.35 cost)
+  // 3) Dec 04 buy 62.91 @ 44.22 -> sell 62.84 @ 44.35 (must be slight profit/breakeven, NOT -$245 fake loss!)
+  const res = computePositionCostBasis(
+    [
+      {
+        id: 'nov24-buy',
+        symbol: 'SOXSB/USDT',
+        nativeSymbol: 'SOXSBUSDT',
+        venueId: 'binance',
+        side: 'BUY',
+        price: 58.35,
+        quantity: 10.14,
+        quoteQty: 591.669,
+        fee: 0.00677,
+        feeAsset: 'SOXSB',
+        timestamp: 1000,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'nov25-buy',
+        symbol: 'SOXSB/USDT',
+        nativeSymbol: 'SOXSBUSDT',
+        venueId: 'binance',
+        side: 'BUY',
+        price: 72.0,
+        quantity: 50,
+        quoteQty: 3600,
+        fee: 0.05,
+        feeAsset: 'SOXSB',
+        timestamp: 2000,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'nov25-sell',
+        symbol: 'SOXSB/USDT',
+        nativeSymbol: 'SOXSBUSDT',
+        venueId: 'binance',
+        side: 'SELL',
+        price: 72.5,
+        quantity: 49.95,
+        quoteQty: 3621.375,
+        fee: 3.62,
+        feeAsset: 'USDT',
+        timestamp: 2100,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'dec04-buy',
+        symbol: 'SOXSB/USDT',
+        nativeSymbol: 'SOXSBUSDT',
+        venueId: 'binance',
+        side: 'BUY',
+        price: 44.22,
+        quantity: 62.91,
+        quoteQty: 2781.8802,
+        fee: 0.06291,
+        feeAsset: 'SOXSB',
+        timestamp: 3000,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'dec04-sell',
+        symbol: 'SOXSB/USDT',
+        nativeSymbol: 'SOXSBUSDT',
+        venueId: 'binance',
+        side: 'SELL',
+        price: 44.35,
+        quantity: 62.84,
+        quoteQty: 2786.954,
+        fee: 2.79,
+        feeAsset: 'USDT',
+        timestamp: 3100,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'dec09-dust',
+        symbol: 'SOXSB/USDT',
+        nativeSymbol: 'CONVERT(SOXSB->USDT)',
+        venueId: 'binance',
+        side: 'SELL',
+        price: 54.07,
+        quantity: 0.00709,
+        quoteQty: 0.3833,
+        fee: 0,
+        feeAsset: 'USDT',
+        timestamp: 4000,
+        source: 'LIVE_EXCHANGE',
+      },
+    ],
+    {
+      currentQty: 0,
+      transfers: [
+        { id: 'tr-1', timestamp: 1100, direction: 'OUT', amount: 10.13323 },
+      ],
+    }
+  );
+
+  assert.ok(Math.abs(res.transferredOutQty - 10.13323) < 1e-4);
+  assert.equal(res.untrackedOutflowQty, 0);
+  assert.equal(res.unmatchedSellQty, 0);
+  assert.equal(res.netPositionQty, 0);
+
+  const dec04Sell = res.fills.find((f) => f.id === 'dec04-sell');
+  assert.ok(dec04Sell && dec04Sell.realizedPnlUsd !== undefined);
+  // True Dec-04 realized PnL ≈ (44.35 - 44.264) * 62.84 - 2.79 ≈ +$2.60 (NEVER -$245!)
+  assert.ok(dec04Sell.realizedPnlUsd > 0 && dec04Sell.realizedPnlUsd < 10);
+});
+
+test('computePositionCostBasis reconciles SOXLB MAIN_FUNDING outflow so Dec-11 trade records +$2 profit instead of -$36 fake loss', () => {
+  const res = computePositionCostBasis(
+    [
+      {
+        id: 'dec01-buy',
+        symbol: 'SOXLB/USDT',
+        nativeSymbol: 'SOXLBUSDT',
+        venueId: 'binance',
+        side: 'BUY',
+        price: 41.19,
+        quantity: 28.251697,
+        quoteQty: 1163.6874,
+        fee: 0.028251,
+        feeAsset: 'SOXLB',
+        timestamp: 1000,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'dec04-buy',
+        symbol: 'SOXLB/USDT',
+        nativeSymbol: 'SOXLBUSDT',
+        venueId: 'binance',
+        side: 'BUY',
+        price: 46.32,
+        quantity: 14.857,
+        quoteQty: 688.1762,
+        fee: 0.014857,
+        feeAsset: 'SOXLB',
+        timestamp: 2000,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'dec04-sell',
+        symbol: 'SOXLB/USDT',
+        nativeSymbol: 'SOXLBUSDT',
+        venueId: 'binance',
+        side: 'SELL',
+        price: 42.0,
+        quantity: 14.842,
+        quoteQty: 623.364,
+        fee: 0.62,
+        feeAsset: 'USDT',
+        timestamp: 2100,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'dec11-buy',
+        symbol: 'SOXLB/USDT',
+        nativeSymbol: 'SOXLBUSDT',
+        venueId: 'binance',
+        side: 'BUY',
+        price: 33.93,
+        quantity: 5.0,
+        quoteQty: 169.65,
+        fee: 0.005,
+        feeAsset: 'SOXLB',
+        timestamp: 3000,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'dec11-sell',
+        symbol: 'SOXLB/USDT',
+        nativeSymbol: 'SOXLBUSDT',
+        venueId: 'binance',
+        side: 'SELL',
+        price: 34.39,
+        quantity: 4.995,
+        quoteQty: 171.778,
+        fee: 0.17,
+        feeAsset: 'USDT',
+        timestamp: 3100,
+        source: 'LIVE_EXCHANGE',
+      },
+    ],
+    {
+      currentQty: 0.000143,
+      transfers: [
+        { id: 'tr-soxl', timestamp: 1200, direction: 'OUT', amount: 28.223446 },
+      ],
+    }
+  );
+
+  const dec11Sell = res.fills.find((f) => f.id === 'dec11-sell');
+  assert.ok(dec11Sell && dec11Sell.realizedPnlUsd !== undefined);
+  // Bought 5 @ 33.93 ($169.65, net 4.995), sold 4.995 @ 34.39 ($171.78 - $0.17 fee) => ≈ +$1.96 profit!
+  assert.ok(dec11Sell.realizedPnlUsd > 1.5 && dec11Sell.realizedPnlUsd < 2.5);
+  assert.ok(Math.abs(res.transferredOutQty - 28.223446) < 1e-4);
+  assert.ok(res.untrackedOutflowQty < 1e-4);
+});
+
+test('computePositionCostBasis rejects transient MAIN_FUNDING transfer when those shares are later sold on Spot (NVDAB preservation)', () => {
+  // Nov 23 buy 19.571 -> MAIN_FUNDING 19.5514 -> Nov 25 sold 19.551 on Spot (MUST NOT erase real -$225 loss!)
+  // Nov 27 buy 14.6467 -> MAIN_FUNDING 14.63209 -> never sold on Spot (MUST accept!)
+  const res = computePositionCostBasis(
+    [
+      {
+        id: 'nv-b1',
+        symbol: 'NVDAB/USDT',
+        nativeSymbol: 'NVDABUSDT',
+        venueId: 'binance',
+        side: 'BUY',
+        price: 163.23,
+        quantity: 19.571,
+        quoteQty: 3194.5743,
+        fee: 0.019571,
+        feeAsset: 'NVDAB',
+        timestamp: 1000,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'nv-s1',
+        symbol: 'NVDAB/USDT',
+        nativeSymbol: 'NVDABUSDT',
+        venueId: 'binance',
+        side: 'SELL',
+        price: 151.93,
+        quantity: 19.551429,
+        quoteQty: 2970.4486,
+        fee: 2.97,
+        feeAsset: 'USDT',
+        timestamp: 2000,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'nv-b2',
+        symbol: 'NVDAB/USDT',
+        nativeSymbol: 'NVDABUSDT',
+        venueId: 'binance',
+        side: 'BUY',
+        price: 150.0,
+        quantity: 14.646737,
+        quoteQty: 2197.01,
+        fee: 0.014647,
+        feeAsset: 'NVDAB',
+        timestamp: 3000,
+        source: 'LIVE_EXCHANGE',
+      },
+    ],
+    {
+      currentQty: 0,
+      transfers: [
+        { id: 'tr-nv-1', timestamp: 1200, direction: 'OUT', amount: 19.551429 },
+        { id: 'tr-nv-2', timestamp: 3200, direction: 'OUT', amount: 14.63209 },
+      ],
+    }
+  );
+
+  assert.equal(res.unmatchedSellQty, 0);
+  // Real Nov 25 loss must be preserved (≈ -$227)
+  assert.ok(res.realizedPnlUsd < -220 && res.realizedPnlUsd > -235);
+  // Only the unreturned Nov 30 transfer (14.63209) is accepted
+  assert.ok(Math.abs(res.transferredOutQty - 14.63209) < 1e-4);
+  assert.equal(res.netPositionQty, 0);
+});
+
+test('computePositionCostBasis uses dust-sweep zero-out fallback when transfer logs are missing', () => {
+  const res = computePositionCostBasis(
+    [
+      {
+        id: 'old-buy',
+        symbol: 'SOXSB/USDT',
+        nativeSymbol: 'SOXSBUSDT',
+        venueId: 'binance',
+        side: 'BUY',
+        price: 72.0,
+        quantity: 10,
+        quoteQty: 720,
+        fee: 0,
+        feeAsset: 'USDT',
+        timestamp: 1000,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'dust-sweep',
+        symbol: 'SOXSB/USDT',
+        nativeSymbol: 'CONVERT(SOXSB->USDT)',
+        venueId: 'binance',
+        side: 'SELL',
+        price: 72.0,
+        quantity: 0.005,
+        quoteQty: 0.36,
+        fee: 0,
+        feeAsset: 'USDT',
+        timestamp: 1500,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'fresh-buy',
+        symbol: 'SOXSB/USDT',
+        nativeSymbol: 'SOXSBUSDT',
+        venueId: 'binance',
+        side: 'BUY',
+        price: 44.0,
+        quantity: 50,
+        quoteQty: 2200,
+        fee: 0,
+        feeAsset: 'USDT',
+        timestamp: 2000,
+        source: 'LIVE_EXCHANGE',
+      },
+      {
+        id: 'fresh-sell',
+        symbol: 'SOXSB/USDT',
+        nativeSymbol: 'SOXSBUSDT',
+        venueId: 'binance',
+        side: 'SELL',
+        price: 45.0,
+        quantity: 50,
+        quoteQty: 2250,
+        fee: 0,
+        feeAsset: 'USDT',
+        timestamp: 2500,
+        source: 'LIVE_EXCHANGE',
+      },
+    ],
+    { currentQty: 0 }
+  );
+
+  const freshSell = res.fills.find((f) => f.id === 'fresh-sell');
+  assert.ok(freshSell && freshSell.realizedPnlUsd !== undefined);
+  assert.equal(freshSell.realizedPnlUsd, 50);
+  assert.equal(res.netPositionQty, 0);
+});
+

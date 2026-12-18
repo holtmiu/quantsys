@@ -1,12 +1,16 @@
 import { useMemo, useState } from 'react';
 import {
   ArrowUpRight,
+  ChevronDown,
+  ChevronUp,
   Info,
   RefreshCw,
+  ShieldCheck,
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
 import type {
+  ExternalCapitalFlowChannel,
   SymbolId,
   UnifiedPnlAssetSummary,
   UnifiedPnlDailyPoint,
@@ -54,6 +58,27 @@ const ACTION_LABELS: Record<UnifiedPnlTradeRow['action'], string> = {
   CLOSE: '清仓卖出',
   FUNDING: '资金费率',
   INCOME: '合约结算',
+};
+
+const EXTERNAL_CHANNEL_LABELS: Record<ExternalCapitalFlowChannel, string> = {
+  C2C_BUY: 'C2C 买币',
+  C2C_SELL: 'C2C 卖币',
+  DEPOSIT: '链上充币',
+  WITHDRAW: '链上提币',
+  FIAT_DEPOSIT: '法币入金',
+  FIAT_WITHDRAW: '法币提现',
+  PAY_IN: 'Pay 收款',
+  PAY_OUT: 'Pay 付款',
+};
+
+const fmtCny = (v: number) =>
+  Math.abs(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const fmtShortDateTime = (tsSec: number) => {
+  if (!Number.isFinite(tsSec) || tsSec <= 0) return '—';
+  const d = new Date(tsSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
 
 function CumulativePnlCurve({ points }: { points: UnifiedPnlDailyPoint[] }) {
@@ -151,16 +176,18 @@ function CumulativePnlCurve({ points }: { points: UnifiedPnlDailyPoint[] }) {
         >
           {fmtSignedUsd(maxVal)}
         </text>
-        <text
-          x={padL - 8}
-          y={zeroY + 3}
-          textAnchor="end"
-          fill="#787B86"
-          fontSize="10"
-          fontFamily="JetBrains Mono, monospace"
-        >
-          $0
-        </text>
+        {Math.abs(zeroY - padT) > 13 && Math.abs(padT + plotH - zeroY) > 13 && (
+          <text
+            x={padL - 8}
+            y={zeroY + 3}
+            textAnchor="end"
+            fill="#787B86"
+            fontSize="10"
+            fontFamily="JetBrains Mono, monospace"
+          >
+            $0
+          </text>
+        )}
         <text
           x={padL - 8}
           y={padT + plotH + 3}
@@ -236,6 +263,7 @@ export function UnifiedPnlLedgerPanel({
 }: UnifiedPnlLedgerPanelProps) {
   const [bucketFilter, setBucketFilter] = useState<'ALL' | UnifiedPnlMarketBucket>('ALL');
   const [tradeLimit, setTradeLimit] = useState(30);
+  const [showFlowAudit, setShowFlowAudit] = useState(false);
 
   const filteredAssets = useMemo<UnifiedPnlAssetSummary[]>(() => {
     if (!ledger) return [];
@@ -254,6 +282,13 @@ export function UnifiedPnlLedgerPanel({
   const cryptoBucket = ledger?.buckets.cryptoSpot ?? null;
   const futuresBucket = ledger?.buckets.futures ?? null;
   const capitalFlow = ledger?.futuresCapitalFlow ?? null;
+  const allWalletRecon = ledger?.allWalletReconciliation ?? null;
+  const hasTrueAllWalletPnl =
+    allWalletRecon?.trueAllWalletPnlUsd !== null &&
+    allWalletRecon?.trueAllWalletPnlUsd !== undefined;
+  const primaryNetPnlUsd = hasTrueAllWalletPnl
+    ? allWalletRecon!.trueAllWalletPnlUsd!
+    : (gt?.totalNetPnlUsd ?? 0);
 
   return (
     <div data-testid="unified-pnl-ledger" className="space-y-5">
@@ -325,8 +360,8 @@ export function UnifiedPnlLedgerPanel({
           <div data-testid="pnl-grand-kpis" className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             <div className="rounded border border-[#1E222D] bg-[#131722] p-3.5 space-y-1">
               <div className="text-[11px] text-[#787B86] flex items-center justify-between">
-                <span>全账户总净盈亏</span>
-                {gt.totalNetPnlUsd >= 0 ? (
+                <span>{hasTrueAllWalletPnl ? '全账户真实净盈亏' : '全账户总净盈亏'}</span>
+                {primaryNetPnlUsd >= 0 ? (
                   <TrendingUp className="h-3.5 w-3.5 text-[#26A69A]" />
                 ) : (
                   <TrendingDown className="h-3.5 w-3.5 text-[#EF5350]" />
@@ -335,27 +370,40 @@ export function UnifiedPnlLedgerPanel({
               <div
                 data-testid="pnl-grand-total"
                 className={`text-xl font-bold font-mono tabular-nums ${
-                  gt.totalNetPnlUsd >= 0 ? 'text-[#26A69A]' : 'text-[#EF5350]'
+                  primaryNetPnlUsd >= 0 ? 'text-[#26A69A]' : 'text-[#EF5350]'
                 }`}
               >
-                {fmtSignedUsd(gt.totalNetPnlUsd)}
+                {fmtSignedUsd(primaryNetPnlUsd)}
               </div>
               <div className="text-[10.5px] font-mono tabular-nums text-[#787B86]">
-                仅计逐笔可核验成交 · 不含充提/划转
+                {hasTrueAllWalletPnl
+                  ? `净入金口径${
+                      allWalletRecon?.trueAllWalletRoiPct !== null &&
+                      allWalletRecon?.trueAllWalletRoiPct !== undefined
+                        ? ` · ${allWalletRecon.trueAllWalletRoiPct >= 0 ? '+' : ''}${allWalletRecon.trueAllWalletRoiPct.toFixed(2)}%`
+                        : ''
+                    } · 含跨钱包`
+                  : '仅计逐笔可核验成交 · 不含充提/划转'}
               </div>
             </div>
 
             <div className="rounded border border-[#1E222D] bg-[#131722] p-3.5 space-y-1">
-              <div className="text-[11px] text-[#787B86]">历史已实现盈亏</div>
+              <div className="text-[11px] text-[#787B86]">
+                {hasTrueAllWalletPnl ? '逐笔可核验成交盈亏' : '历史已实现盈亏'}
+              </div>
               <div
                 className={`text-xl font-bold font-mono tabular-nums ${
-                  gt.realizedPnlUsd >= 0 ? 'text-[#26A69A]' : 'text-[#EF5350]'
+                  (hasTrueAllWalletPnl ? gt.totalNetPnlUsd : gt.realizedPnlUsd) >= 0
+                    ? 'text-[#26A69A]'
+                    : 'text-[#EF5350]'
                 }`}
               >
-                {fmtSignedUsd(gt.realizedPnlUsd)}
+                {fmtSignedUsd(hasTrueAllWalletPnl ? gt.totalNetPnlUsd : gt.realizedPnlUsd)}
               </div>
               <div className="text-[10.5px] font-mono tabular-nums text-[#787B86]">
-                已匹配买入成本的已卖出/平仓成交
+                {hasTrueAllWalletPnl
+                  ? `近${ledger.lookbackDays}天现货+合约闭环成交`
+                  : '已匹配买入成本的已卖出/平仓成交'}
               </div>
             </div>
 
@@ -396,6 +444,206 @@ export function UnifiedPnlLedgerPanel({
               </div>
             </div>
           </div>
+
+          {/* All-Wallet Net-Deposit Reconciliation Panel */}
+          {allWalletRecon && allWalletRecon.available && (
+            <div
+              data-testid="all-wallet-reconciliation"
+              className="rounded border border-[#1E222D] bg-[#0E121B] p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-4 w-4 text-[#2962FF] shrink-0" />
+                  <span className="text-xs font-semibold text-[#D1D4DC]">
+                    全钱包净入金总对账（近 {allWalletRecon.coverageDays} 天 C2C + 链上充提 + 法币/Pay · 自动排除内部划转）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="toggle-external-flow-audit"
+                  aria-expanded={showFlowAudit}
+                  onClick={() => setShowFlowAudit((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2962FF] hover:opacity-80 cursor-pointer"
+                >
+                  <span>
+                    {showFlowAudit
+                      ? '收起充提与 C2C 流水'
+                      : `核对充提与 C2C 明细（${allWalletRecon.records.length} 笔）`}
+                  </span>
+                  {showFlowAudit ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs font-mono tabular-nums">
+                <div className="rounded border border-[#1E222D] bg-[#131722] p-3 space-y-0.5">
+                  <div className="text-[11px] font-sans text-[#787B86]">当前全钱包总资产</div>
+                  <div className="text-base font-bold text-white">
+                    ${fmtUsd(allWalletRecon.allWalletsEquityUsd)}
+                  </div>
+                  <div className="text-[10.5px] font-sans text-[#787B86]">
+                    {allWalletRecon.avgC2cCnyRate
+                      ? `约 ¥${fmtCny(allWalletRecon.allWalletsEquityUsd * allWalletRecon.avgC2cCnyRate)} · `
+                      : ''}
+                    资金钱包 ${fmtUsd(allWalletRecon.fundingWalletUsd)}
+                  </div>
+                </div>
+
+                <div className="rounded border border-[#1E222D] bg-[#131722] p-3 space-y-0.5">
+                  <div className="text-[11px] font-sans text-[#787B86]">
+                    累计净入金（实际投入本金）
+                  </div>
+                  <div className="text-base font-bold text-[#D1D4DC]">
+                    ${fmtUsd(allWalletRecon.netDepositUsd)}
+                  </div>
+                  <div className="text-[10.5px] font-sans text-[#787B86]">
+                    {allWalletRecon.avgC2cCnyRate
+                      ? `约 ¥${fmtCny(allWalletRecon.netDepositUsd * allWalletRecon.avgC2cCnyRate)}（C2C 净买 ¥${fmtCny(allWalletRecon.netC2cCny)}）`
+                      : `流入 $${fmtUsd(allWalletRecon.totalInflowUsd)} − 流出 $${fmtUsd(allWalletRecon.totalOutflowUsd)}`}
+                  </div>
+                </div>
+
+                <div className="rounded border border-[#1E222D] bg-[#131722] p-3 space-y-0.5">
+                  <div className="text-[11px] font-sans text-[#787B86]">
+                    全账户真实净盈亏（净入金口径）
+                  </div>
+                  <div
+                    data-testid="all-wallet-true-pnl"
+                    className={`text-base font-bold ${
+                      allWalletRecon.trueAllWalletPnlUsd === null
+                        ? 'text-[#787B86]'
+                        : allWalletRecon.trueAllWalletPnlUsd >= 0
+                          ? 'text-[#26A69A]'
+                          : 'text-[#EF5350]'
+                    }`}
+                  >
+                    {allWalletRecon.trueAllWalletPnlUsd !== null
+                      ? fmtSignedUsd(allWalletRecon.trueAllWalletPnlUsd)
+                      : '—'}
+                  </div>
+                  <div className="text-[10.5px] font-sans text-[#787B86]">
+                    {allWalletRecon.trueAllWalletPnlUsd !== null && allWalletRecon.avgC2cCnyRate
+                      ? `约 ${allWalletRecon.trueAllWalletPnlUsd >= 0 ? '+' : '-'}¥${fmtCny(
+                          Math.abs(allWalletRecon.trueAllWalletPnlUsd) * allWalletRecon.avgC2cCnyRate
+                        )}`
+                      : '总资产 − 历史净入金'}
+                  </div>
+                </div>
+
+                <div className="rounded border border-[#1E222D] bg-[#131722] p-3 space-y-0.5">
+                  <div className="text-[11px] font-sans text-[#787B86]">
+                    跨钱包 / 未闭环盈亏差额
+                  </div>
+                  <div
+                    className={`text-base font-bold ${
+                      allWalletRecon.crossWalletGapUsd === null
+                        ? 'text-[#787B86]'
+                        : allWalletRecon.crossWalletGapUsd >= 0
+                          ? 'text-[#26A69A]'
+                          : 'text-[#EF5350]'
+                    }`}
+                  >
+                    {allWalletRecon.crossWalletGapUsd !== null
+                      ? fmtSignedUsd(allWalletRecon.crossWalletGapUsd)
+                      : '—'}
+                  </div>
+                  <div className="text-[10.5px] font-sans text-[#787B86]">
+                    资金钱包/链上/未匹配卖出贡献
+                  </div>
+                </div>
+              </div>
+
+              {allWalletRecon.notes.length > 0 && (
+                <div className="text-[11px] text-[#9CA3AF] leading-relaxed">
+                  {allWalletRecon.notes.join(' ')}
+                </div>
+              )}
+
+              {showFlowAudit && (
+                <div className="pt-2 border-t border-[#1E222D] space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-[#9CA3AF]">
+                    <span>总流入 +${fmtUsd(allWalletRecon.totalInflowUsd)}</span>
+                    <span>总流出 -${fmtUsd(allWalletRecon.totalOutflowUsd)}</span>
+                    {allWalletRecon.c2cBuyCny > 0 && (
+                      <span>
+                        C2C 买入 ¥{fmtCny(allWalletRecon.c2cBuyCny)} / 卖出 ¥
+                        {fmtCny(allWalletRecon.c2cSellCny)}
+                        {allWalletRecon.avgC2cCnyRate
+                          ? `（均价 ${allWalletRecon.avgC2cCnyRate.toFixed(2)}）`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  {allWalletRecon.records.length === 0 ? (
+                    <div className="text-xs text-[#787B86] py-3">
+                      近 {allWalletRecon.coverageDays} 天内未读取到外部充提或 C2C 记录。
+                    </div>
+                  ) : (
+                    <div className="max-h-72 overflow-y-auto rounded border border-[#1E222D] bg-[#131722]">
+                      <table className="w-full text-left border-collapse text-[11px]">
+                        <thead className="sticky top-0 bg-[#181D2A] text-[#787B86] border-b border-[#1E222D]">
+                          <tr>
+                            <th className="py-2 px-3 font-medium">时间</th>
+                            <th className="py-2 px-3 font-medium">通道</th>
+                            <th className="py-2 px-3 font-medium text-right">币种与数量</th>
+                            <th className="py-2 px-3 font-medium text-right">折合 USD</th>
+                            <th className="py-2 px-3 font-medium text-right">法币金额</th>
+                            <th className="py-2 px-3 font-medium">说明</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#1E222D] font-mono tabular-nums">
+                          {allWalletRecon.records.map((rec) => {
+                            const isIn = rec.direction === 'INFLOW';
+                            return (
+                              <tr key={rec.id} className="hover:bg-[#192030]">
+                                <td className="py-1.5 px-3 text-[#9CA3AF] whitespace-nowrap">
+                                  {fmtShortDateTime(rec.timestamp)}
+                                </td>
+                                <td className="py-1.5 px-3 font-sans whitespace-nowrap">
+                                  <span
+                                    className={isIn ? 'text-[#26A69A]' : 'text-[#EF5350]'}
+                                  >
+                                    {EXTERNAL_CHANNEL_LABELS[rec.channel]}
+                                  </span>
+                                </td>
+                                <td className="py-1.5 px-3 text-right text-[#D1D4DC] whitespace-nowrap">
+                                  {isIn ? '+' : '-'}
+                                  {fmtQty(rec.amount)} {rec.asset}
+                                </td>
+                                <td
+                                  className={`py-1.5 px-3 text-right whitespace-nowrap ${
+                                    isIn ? 'text-[#26A69A]' : 'text-[#EF5350]'
+                                  }`}
+                                >
+                                  {isIn ? '+' : '-'}${fmtUsd(rec.usdValue)}
+                                </td>
+                                <td className="py-1.5 px-3 text-right text-[#B2B5BE] whitespace-nowrap">
+                                  {rec.fiatAmount
+                                    ? `${rec.fiatCurrency === 'CNY' ? '¥' : ''}${fmtCny(rec.fiatAmount)}${
+                                        rec.fiatCurrency && rec.fiatCurrency !== 'CNY'
+                                          ? ` ${rec.fiatCurrency}`
+                                          : ''
+                                      }`
+                                    : '—'}
+                                </td>
+                                <td className="py-1.5 px-3 font-sans text-[#787B86] whitespace-nowrap">
+                                  {rec.note ?? '—'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* 3-Bucket Breakdown Cards */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
@@ -584,14 +832,24 @@ export function UnifiedPnlLedgerPanel({
                               {row.hasReconciliationGap && (
                                 <span
                                   title={row.reconciliationNote}
-                                  className="text-[10px] text-amber-400 font-medium"
+                                  className={`text-[10px] font-medium ${
+                                    (row.transferredOutQty ?? 0) > 1e-4 &&
+                                    (row.unmatchedSellQty ?? 0) <= 1e-4 &&
+                                    (row.untrackedOutflowQty ?? 0) <= 1e-4
+                                      ? 'text-sky-400'
+                                      : 'text-amber-400'
+                                  }`}
                                 >
-                                  · 含划转/缺口
+                                  {(row.transferredOutQty ?? 0) > 1e-4 &&
+                                  (row.unmatchedSellQty ?? 0) <= 1e-4 &&
+                                  (row.untrackedOutflowQty ?? 0) <= 1e-4
+                                    ? '· 已校准划转'
+                                    : '· 含划转/缺口'}
                                 </span>
                               )}
                             </div>
                             {row.hasReconciliationGap && row.reconciliationNote && (
-                              <div className="text-[10px] text-[#787B86] mt-0.5 max-w-[300px] truncate" title={row.reconciliationNote}>
+                              <div className="text-[10px] text-[#787B86] mt-0.5 max-w-[340px] truncate" title={row.reconciliationNote}>
                                 {row.reconciliationNote}
                               </div>
                             )}

@@ -263,3 +263,81 @@ test('buildPaperUnifiedPnlLedger aggregates local paper spot + futures holdings 
   assert.equal(paper.buckets.futures.unrealizedPnlUsd, 200);
   assert.equal(paper.grandTotal.totalNetPnlUsd, 300);
 });
+
+test('aggregateUnifiedPnlLedger preserves older futures income rows before userTrades window without double-counting overlapping trades', () => {
+  const ledger = aggregateUnifiedPnlLedger({
+    venueId: 'binance',
+    environment: 'MAINNET',
+    lookbackDays: 90,
+    totalEquityUsd: 4000,
+    futuresSyncMode: 'PAPI_EXACT',
+    nowSec: 1_797_100_000,
+    spotAssets: [],
+    futuresTrades: [
+      // Recent window only (ts >= 1_796_500_000)
+      {
+        id: 'ft-recent-1',
+        symbol: 'BTCUSDT',
+        side: 'SELL',
+        price: 50000,
+        quantity: 0.1,
+        quoteQty: 5000,
+        realizedPnlUsd: -50,
+        commissionUsd: 2.5,
+        timestamp: 1_796_500_000,
+      },
+    ],
+    futuresIncomes: [
+      // Older trade BEFORE userTrades window -> MUST be included!
+      {
+        id: 'inc-old-pnl',
+        symbol: 'BTCUSDT',
+        incomeType: 'REALIZED_PNL',
+        incomeUsd: 220,
+        timestamp: 1_795_000_000,
+      },
+      {
+        id: 'inc-old-comm',
+        symbol: 'BTCUSDT',
+        incomeType: 'COMMISSION',
+        incomeUsd: -3.5,
+        timestamp: 1_795_000_000,
+      },
+      // Overlapping recent income (same ts as ft-recent-1) -> MUST NOT double-count!
+      {
+        id: 'inc-recent-pnl',
+        symbol: 'BTCUSDT',
+        incomeType: 'REALIZED_PNL',
+        incomeUsd: -50,
+        timestamp: 1_796_500_000,
+      },
+      {
+        id: 'inc-recent-comm',
+        symbol: 'BTCUSDT',
+        incomeType: 'COMMISSION',
+        incomeUsd: -2.5,
+        timestamp: 1_796_500_000,
+      },
+      // Funding fee -> ALWAYS included
+      {
+        id: 'inc-fund',
+        symbol: 'BTCUSDT',
+        incomeType: 'FUNDING_FEE',
+        incomeUsd: 1.5,
+        timestamp: 1_796_500_000,
+      },
+    ],
+  });
+
+  const btc = ledger.byAsset.find((a) => a.symbol === 'BTC/USDT:PERP');
+  assert.ok(btc);
+  // Realized = +220 (older income) - 50 (recent userTrade) = +170
+  assert.equal(btc.realizedPnlUsd, 170);
+  // Commission = 3.5 (older income) + 2.5 (recent userTrade) = 6.0
+  assert.equal(btc.commissionUsd, 6);
+  assert.equal(btc.fundingFeeUsd, 1.5);
+  // Net = 170 + 1.5 - 6 = 165.5
+  assert.equal(btc.totalPnlUsd, 165.5);
+  assert.equal(ledger.grandTotal.totalNetPnlUsd, 165.5);
+});
+

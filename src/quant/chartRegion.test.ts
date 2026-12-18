@@ -113,12 +113,83 @@ test('evaluateStrategyStudyAlert generates advisory study-only alert with valid 
   assert.ok(alert.confluenceScore >= 30 && alert.confluenceScore <= 95);
   assert.ok(alert.reasons.length >= 2);
   assert.ok(alert.studySetup.referenceEntry > 0);
-  assert.ok(alert.studySetup.invalidationStop > 0);
-  assert.ok(alert.studySetup.targetLevel > 0);
-  assert.ok(alert.studySetup.riskRewardRatio > 0);
+  if (alert.direction === 'WAIT') {
+    assert.equal(alert.studySetup.invalidationStop, 0);
+    assert.equal(alert.studySetup.targetLevel, 0);
+    assert.equal(alert.studySetup.riskRewardRatio, 0);
+  } else {
+    assert.ok(alert.studySetup.invalidationStop > 0);
+    assert.ok(alert.studySetup.targetLevel > 0);
+    assert.ok(alert.studySetup.riskRewardRatio > 0);
+  }
   assert.ok(alert.lessonTip.includes('学习要点'));
   assert.ok(CHART_INDICATOR_CATALOG.length >= 10);
   assert.equal(CHART_AI_MODEL_OPTIONS.length, 3);
+});
+
+test('evaluateStrategyStudyAlert preserves valid stop, target, and R:R for explicit directional radar setup', () => {
+  const candles = generateDeterministicCandles('NVDA.US', '1h', 80, 1730000000);
+  const lastPrice = candles[candles.length - 1].close;
+  const alert = evaluateStrategyStudyAlert({
+    symbol: 'NVDA.US',
+    timeframe: '1h',
+    candles,
+    config: {
+      strategyMode: 'MA_ICT_CONFLUENCE',
+      maType: 'EMA',
+      fastPeriod: 9,
+      slowPeriod: 26,
+      positionSizePct: 20,
+      stopLossPct: 2.5,
+      takeProfitPct: 6,
+      atrFilterEnabled: false,
+      atrPeriod: 14,
+      commissionBps: 5,
+      slippageBps: 3,
+      initialCapital: 100000,
+      allowShort: false,
+      ictSwingLookback: 3,
+    },
+    stopLossPct: 2.5,
+    takeProfitPct: 6,
+    radarSignal: {
+      id: 'SIG-TEST-DIR',
+      symbol: 'NVDA.US',
+      symbolName: '英伟达 NVIDIA',
+      timeframe: '1h',
+      kind: 'LONG_OPPORTUNITY',
+      actionability: 'ACTIONABLE',
+      severity: 'HIGH',
+      score: 78,
+      timestamp: 1730100000,
+      currentPrice: lastPrice,
+      precision: 2,
+      currency: 'USD',
+      change24hPct: 2.1,
+      recentMovePct: 1.4,
+      volumeSpikeRatio: 1.3,
+      rsi14: 58,
+      headline: '测试顺势回踩确认做多信号',
+      summary: '站稳均线与多头 OB 支撑有效',
+      reasons: ['EMA 多头排列', '回踩多头 OB 支撑有效'],
+      actionLabel: '回踩低吸',
+      tradeSetup: {
+        direction: 'BUY',
+        entryMode: 'PULLBACK_LIMIT',
+        entryPrice: lastPrice,
+        stopLossPrice: Number((lastPrice * 0.97).toFixed(2)),
+        targetPrice: Number((lastPrice * 1.075).toFixed(2)),
+        tp1Price: Number((lastPrice * 1.045).toFixed(2)),
+        riskRewardRatio: 2.5,
+      },
+    },
+  });
+
+  assert.equal(alert.direction, 'LONG_BIAS');
+  assert.ok(alert.studySetup.referenceEntry > 0);
+  assert.ok(alert.studySetup.invalidationStop > 0);
+  assert.ok(alert.studySetup.targetLevel > 0);
+  assert.equal(alert.studySetup.riskRewardRatio, 2.5);
 });
 
 test('evaluateStrategyStudyAlert never emits SHORT_BIAS during an active bullish MA uptrend', () => {

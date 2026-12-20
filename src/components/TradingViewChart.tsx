@@ -8,6 +8,7 @@ import {
   LineStyle,
   createChart,
   createSeriesMarkers,
+  type AutoscaleInfo,
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
@@ -52,7 +53,26 @@ import { POSITION_ACTION_META } from '../quant/positionCost';
 import { useTheme } from '../theme/ThemeProvider';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import { clampChartContextMenuPosition } from '../quant/tpSl';
+import {
+  buildChartDatasetIdentity,
+  computePreservedLogicalRange,
+  shouldScrollToInspectedCandle,
+} from '../quant/chartViewportGuard';
 import { computeVisibleVolumeProfile, type VisibleVolumeProfile } from '../quant/volumeProfile';
+import {
+  buildVolumeSeriesPayload,
+  computeSmartVolumeAxisMax,
+  computeVerticalZoomRange,
+  findLogicalIndexForTime,
+  isPointOnRightPriceAxis,
+  loadPersistedChartDrawings,
+  savePersistedChartDrawings,
+  summarizeOffscreenLevels,
+  type ChartAnchorPoint,
+  type ChartDrawing,
+  type OffscreenLevelsSummary,
+  type TrackedPriceMarker,
+} from '../quant/chartScale';
 import type {
   AnchoredSentimentEvent,
   AnchoredTradeFill,
@@ -72,17 +92,6 @@ import type {
 } from '../quant/types';
 
 type DrawingToolId = 'cursor' | 'trendline' | 'hline' | 'fib' | 'measure';
-
-interface ChartAnchorPoint {
-  time: number;
-  price: number;
-}
-
-type ChartDrawing =
-  | { id: string; type: 'trendline'; p1: ChartAnchorPoint; p2: ChartAnchorPoint; color: string }
-  | { id: string; type: 'hline'; price: number; color: string }
-  | { id: string; type: 'fib'; p1: ChartAnchorPoint; p2: ChartAnchorPoint }
-  | { id: string; type: 'measure'; p1: ChartAnchorPoint; p2: ChartAnchorPoint };
 
 interface TradingViewChartProps {
   candles: Candle[];
@@ -141,6 +150,11 @@ interface TradingViewChartProps {
   fillContainer?: boolean;
   isImmersive?: boolean;
   onToggleImmersive?: () => void;
+  /** Optional lifted drawing store so drawings stay synced across normal & fullscreen views */
+  drawingsBySymbol?: Record<string, ChartDrawing[]>;
+  onChangeDrawingsBySymbol?: (
+    updater: (prev: Record<string, ChartDrawing[]>) => Record<string, ChartDrawing[]>
+  ) => void;
   children?: React.ReactNode;
 }
 
@@ -151,6 +165,7 @@ interface LegendSnapshot {
   low: number;
   close: number;
   volume: number;
+  volumeMa20: number | null;
   fast: number | null;
   slow: number | null;
   ema50: number | null;
@@ -246,6 +261,8 @@ export function TradingViewChart({
   fillContainer = false,
   isImmersive = false,
   onToggleImmersive,
+  drawingsBySymbol: controlledDrawingsBySymbol,
+  onChangeDrawingsBySymbol,
   children,
 }: TradingViewChartProps) {
   const { theme } = useTheme();
@@ -258,6 +275,7 @@ export function TradingViewChart({
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const volumeMaSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const fastSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const slowSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const ema50SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
@@ -269,20 +287,49 @@ export function TradingViewChart({
   const vwapSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const markerPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const dynamicPriceLinesRef = useRef<IPriceLine[]>([]);
+  const mainPaneHeightRef = useRef<number>(0);
 
   const [contextMenu, setContextMenu] = useState<{
     left: number;
     top: number;
     price: number;
   } | null>(null);
+  const [yAxisManualZoom, setYAxisManualZoom] = useState(false);
+  const [isHoveringPriceAxis, setIsHoveringPriceAxis] = useState(false);
+  const [mainPaneHeightPx, setMainPaneHeightPx] = useState<number>(0);
 
-  // Interactive TradingView Left-Rail Drawing State
+  // Interactive TradingView Left-Rail Drawing State (controlled or localStorage-persisted)
   const [activeTool, setActiveTool] = useState<DrawingToolId>('cursor');
-  const [drawingsBySymbol, setDrawingsBySymbol] = useState<Record<string, ChartDrawing[]>>({});
+  const [internalDrawingsBySymbol, setInternalDrawingsBySymbol] = useState<
+    Record<string, ChartDrawing[]>
+  >(() => loadPersistedChartDrawings());
+  const drawingsBySymbol = controlledDrawingsBySymbol ?? internalDrawingsBySymbol;
+  const setDrawingsBySymbol = useCallback(
+    (updater: (prev: Record<string, ChartDrawing[]>) => Record<string, ChartDrawing[]>) => {
+      if (onChangeDrawingsBySymbol) {
+        onChangeDrawingsBySymbol(updater);
+        return;
+      }
+      setInternalDrawingsBySymbol((prev) => {
+        const next = updater(prev);
+        savePersistedChartDrawings(next);
+        return next;
+      });
+    },
+    [onChangeDrawingsBySymbol]
+  );
   const [pendingAnchor, setPendingAnchor] = useState<ChartAnchorPoint | null>(null);
   const [previewCursor, setPreviewCursor] = useState<ChartAnchorPoint | null>(null);
   const [localVpvrOverride, setLocalVpvrOverride] = useState<boolean | null>(null);
   const [visibleVpvr, setVisibleVpvr] = useState<VisibleVolumeProfile | null>(null);
+  const [offscreenLevels, setOffscreenLevels] = useState<OffscreenLevelsSummary>({
+    aboveCount: 0,
+    belowCount: 0,
+    maxAbovePrice: null,
+    minBelowPrice: null,
+    nearestAboveLabel: null,
+    nearestBelowLabel: null,
+  });
 
   const symbolKey = symbol || '__DEFAULT__';
   const drawings = useMemo(
@@ -323,10 +370,17 @@ export function TradingViewChart({
 
   const latestSnapshotRef = useRef<LegendSnapshot | null>(null);
   const datasetSigRef = useRef<string>('');
+  const prevFirstTimeRef = useRef<number | null>(null);
+  const prevCandleCountRef = useRef<number>(0);
+  const lastShowVolumeRef = useRef<boolean | null>(null);
+  const lastScrolledInspectedTimeRef = useRef<number | null>(null);
+  const lastChartClickedTimeRef = useRef<number | null>(null);
   const lastFullRenderSigRef = useRef<string>('');
   const rafOverlayRef = useRef<number | null>(null);
+  const rafOverlaySettleRef = useRef<number | null>(null);
   const lastVpvrSigRef = useRef<string>('');
   const vpvrCacheRef = useRef<VisibleVolumeProfile | null>(null);
+  const offscreenSigRef = useRef<string>('');
 
   const [legend, setLegend] = useState<LegendSnapshot | null>(null);
   const [activeRangeKey, setActiveRangeKey] = useState<'1M' | '3M' | '6M' | '1Y' | '3Y' | 'ALL' | null>(null);
@@ -394,6 +448,8 @@ export function TradingViewChart({
   sentimentEventsRef.current = sentimentEvents;
   const selectedEventIdRef = useRef(selectedEventId);
   selectedEventIdRef.current = selectedEventId;
+  const aiPinnedLevelRef = useRef(aiPinnedLevel);
+  aiPinnedLevelRef.current = cleanChartMode ? null : aiPinnedLevel;
   const newsRailSigRef = useRef('');
 
   useEffect(() => {
@@ -493,9 +549,17 @@ export function TradingViewChart({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, heightPx);
 
-    const priceAxisWidth = Math.max(54, Math.min(84, chart.priceScale('right').width() || 66));
+    const priceAxisWidth = Math.max(54, Math.min(92, chart.priceScale('right').width() || 66));
     const plotRight = Math.max(80, width - priceAxisWidth);
-    const plotBottom = Math.max(60, heightPx - 28);
+    const pane0Height = chart.panes()[0]?.getHeight();
+    const plotBottom = Math.max(
+      60,
+      pane0Height && pane0Height > 60 ? pane0Height : heightPx - 28
+    );
+    if (Math.abs(plotBottom - mainPaneHeightRef.current) > 1) {
+      mainPaneHeightRef.current = plotBottom;
+      setMainPaneHeightPx(plotBottom);
+    }
     const prec = precisionRef.current;
     const fmtPx = (v: number) =>
       v.toLocaleString('en-US', {
@@ -648,14 +712,13 @@ export function TradingViewChart({
       setVisibleVpvr(null);
     }
 
-    // Helper: map anchored (time, price) -> canvas (x, y)
+    // Helper: map anchored (time, price) -> canvas (x, y) cleanly across weekend/overnight gaps
     const timeToX = (ts: number): number | null => {
       const direct = chart.timeScale().timeToCoordinate(ts as UTCTimestamp);
       if (direct !== null) return direct;
-      if (list.length < 2) return null;
-      const step = Math.max(1, list[1].time - list[0].time);
-      const approxIdx = (ts - list[0].time) / step;
-      return chart.timeScale().logicalToCoordinate(approxIdx as never);
+      const logicalIdx = findLogicalIndexForTime(list, ts);
+      if (logicalIdx === null) return null;
+      return chart.timeScale().logicalToCoordinate(logicalIdx as never);
     };
 
     const drawSingleShape = (shape: ChartDrawing, isPreview = false) => {
@@ -759,7 +822,8 @@ export function TradingViewChart({
 
           ctx.fillStyle = lvl.color;
           ctx.textAlign = 'left';
-          ctx.fillText(`${lvl.label} (${fmtPx(price)})`, leftX + 4, y - 3);
+          const fibLabelX = Math.max(6, Math.min(rightX - 60, leftX + 4));
+          ctx.fillText(`${lvl.label} (${fmtPx(price)})`, fibLabelX, y - 3);
         }
       } else if (shape.type === 'measure') {
         const x1 = timeToX(shape.p1.time);
@@ -1101,16 +1165,85 @@ export function TradingViewChart({
       }
     }
 
+    // 7. Detect whether user-drawn horizontal resistance/support lines, active alerts,
+    // AI pinned level, or active plan TP/SL fell outside the zoomed Y-axis window
+    const topVisiblePx = series.coordinateToPrice(0);
+    const botVisiblePx = series.coordinateToPrice(Math.max(1, plotBottom));
+    if (
+      topVisiblePx !== null &&
+      botVisiblePx !== null &&
+      Number.isFinite(topVisiblePx) &&
+      Number.isFinite(botVisiblePx) &&
+      topVisiblePx > botVisiblePx
+    ) {
+      const tracked: TrackedPriceMarker[] = [];
+      for (const d of drawingsRef.current) {
+        if (d.type === 'hline' && Number.isFinite(d.price) && d.price > 0) {
+          tracked.push({ price: d.price, label: `画线 ${fmtPx(d.price)}` });
+        }
+      }
+      for (const a of activeSymbolAlertsRef.current) {
+        if (Number.isFinite(a.targetPrice) && a.targetPrice > 0) {
+          tracked.push({
+            price: a.targetPrice,
+            label: `${a.label ? `${a.label} ` : '提醒 '}${fmtPx(a.targetPrice)}`,
+          });
+        }
+      }
+      const pinned = aiPinnedLevelRef.current;
+      if (pinned && Number.isFinite(pinned.price) && pinned.price > 0) {
+        tracked.push({ price: pinned.price, label: `${pinned.label} ${fmtPx(pinned.price)}` });
+      }
+      const activePlan = activeSymbolPlanRef.current;
+      if (activePlan) {
+        if (Number.isFinite(activePlan.entryPrice) && activePlan.entryPrice > 0) {
+          tracked.push({ price: activePlan.entryPrice, label: `入场 ${fmtPx(activePlan.entryPrice)}` });
+        }
+        if (Number.isFinite(activePlan.stopLossPrice) && activePlan.stopLossPrice > 0) {
+          tracked.push({ price: activePlan.stopLossPrice, label: `SL ${fmtPx(activePlan.stopLossPrice)}` });
+        }
+        const tpPrice = activePlan.tp2Price ?? activePlan.targetPrice;
+        if (Number.isFinite(tpPrice) && tpPrice > 0) {
+          tracked.push({ price: tpPrice, label: `TP ${fmtPx(tpPrice)}` });
+        }
+      }
+      const summary = summarizeOffscreenLevels(tracked, botVisiblePx, topVisiblePx);
+      const nextSig = `${summary.aboveCount}|${summary.belowCount}|${summary.nearestAboveLabel ?? ''}|${summary.nearestBelowLabel ?? ''}`;
+      if (nextSig !== offscreenSigRef.current) {
+        offscreenSigRef.current = nextSig;
+        setOffscreenLevels(summary);
+      }
+    }
+
     ctx.restore();
   }, []);
 
-  const scheduleOverlayRedraw = useCallback(() => {
-    if (rafOverlayRef.current !== null) return;
-    rafOverlayRef.current = window.requestAnimationFrame(() => {
-      rafOverlayRef.current = null;
-      drawOverlayNow();
-    });
-  }, [drawOverlayNow]);
+  const scheduleOverlayRedraw = useCallback(
+    (withSettleFrame = false) => {
+      if (rafOverlayRef.current === null) {
+        rafOverlayRef.current = window.requestAnimationFrame(() => {
+          rafOverlayRef.current = null;
+          drawOverlayNow();
+          if (withSettleFrame) {
+            if (rafOverlaySettleRef.current !== null) {
+              window.cancelAnimationFrame(rafOverlaySettleRef.current);
+            }
+            // Second frame runs AFTER lightweight-charts finishes post-zoom Y-axis auto-scaling
+            rafOverlaySettleRef.current = window.requestAnimationFrame(() => {
+              rafOverlaySettleRef.current = null;
+              drawOverlayNow();
+            });
+          }
+        });
+      } else if (withSettleFrame && rafOverlaySettleRef.current === null) {
+        rafOverlaySettleRef.current = window.requestAnimationFrame(() => {
+          rafOverlaySettleRef.current = null;
+          drawOverlayNow();
+        });
+      }
+    },
+    [drawOverlayNow]
+  );
 
   useEffect(() => {
     scheduleOverlayRedraw();
@@ -1126,6 +1259,7 @@ export function TradingViewChart({
     effectiveShowSentimentLayer,
     sentimentEvents,
     selectedEventId,
+    aiPinnedLevel,
     candles,
     precision,
     scheduleOverlayRedraw,
@@ -1145,6 +1279,11 @@ export function TradingViewChart({
         textColor: p.text,
         fontFamily: '"JetBrains Mono", ui-monospace, monospace',
         fontSize: 11,
+        panes: {
+          enableResize: true,
+          separatorColor: p.border,
+          separatorHoverColor: 'rgba(41, 98, 255, 0.35)',
+        },
       },
       grid: {
         vertLines: { color: p.grid },
@@ -1167,7 +1306,7 @@ export function TradingViewChart({
       },
       rightPriceScale: {
         borderColor: p.border,
-        scaleMargins: { top: 0.12, bottom: 0.2 },
+        scaleMargins: { top: 0.08, bottom: 0.08 },
       },
       timeScale: {
         borderColor: p.border,
@@ -1184,13 +1323,63 @@ export function TradingViewChart({
       wickDownColor: p.down,
     });
 
-    const volumeSeries = chart.addSeries(HistogramSeries, {
-      priceFormat: { type: 'volume' },
-      priceScaleId: '',
+    const volumeSeries = chart.addSeries(
+      HistogramSeries,
+      {
+        priceFormat: { type: 'volume' },
+        priceLineVisible: false,
+        lastValueVisible: true,
+        autoscaleInfoProvider: (original: () => AutoscaleInfo | null) => {
+          const base = original();
+          if (!base || !base.priceRange) return base;
+          const list = candlesRef.current;
+          const logical = chart.timeScale().getVisibleLogicalRange();
+          const fromIdx = logical ? Math.max(0, Math.floor(logical.from)) : 0;
+          const toIdx = logical
+            ? Math.min(list.length - 1, Math.ceil(logical.to))
+            : list.length - 1;
+          if (toIdx >= fromIdx && list.length > 0) {
+            const sliceVols = list.slice(fromIdx, toIdx + 1).map((c) => c.volume);
+            const smartMax = computeSmartVolumeAxisMax(sliceVols);
+            if (smartMax !== null && smartMax > 0) {
+              return {
+                priceRange: { minValue: 0, maxValue: smartMax },
+                margins: { above: 12, below: 0 },
+              };
+            }
+          }
+          return {
+            priceRange: { minValue: 0, maxValue: Math.max(1, base.priceRange.maxValue) },
+            margins: { above: 12, below: 0 },
+          };
+        },
+      },
+      1
+    );
+
+    const volumeMaSeries = chart.addSeries(
+      LineSeries,
+      {
+        color: '#F59E0B',
+        lineWidth: 1,
+        priceFormat: { type: 'volume' },
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      },
+      1
+    );
+
+    chart.priceScale('right', 1).applyOptions({
+      borderColor: p.border,
+      scaleMargins: { top: 0.14, bottom: 0 },
     });
-    volumeSeries.priceScale().applyOptions({
-      scaleMargins: { top: 0.84, bottom: 0 },
-    });
+
+    const initialPanes = chart.panes();
+    if (initialPanes[0] && initialPanes[1]) {
+      initialPanes[0].setStretchFactor(0.76);
+      initialPanes[1].setStretchFactor(0.24);
+    }
 
     const makeOverlayLine = (
       color: string,
@@ -1248,18 +1437,24 @@ export function TradingViewChart({
         onSelectEventRef.current(barEvents[0].id);
       }
       if (onInspectCandleRef.current) {
+        lastChartClickedTimeRef.current = param.time;
         onInspectCandleRef.current(param.time);
       }
     });
 
-    chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (range && containerRef.current) {
+        containerRef.current.dataset.visibleFrom = range.from.toFixed(1);
+        containerRef.current.dataset.visibleTo = range.to.toFixed(1);
+      }
       recomputeAnchoredBox();
-      scheduleOverlayRedraw();
+      scheduleOverlayRedraw(true);
     });
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
     volumeSeriesRef.current = volumeSeries;
+    volumeMaSeriesRef.current = volumeMaSeries;
     fastSeriesRef.current = fastSeries;
     slowSeriesRef.current = slowSeries;
     ema50SeriesRef.current = ema50Series;
@@ -1271,6 +1466,136 @@ export function TradingViewChart({
     vwapSeriesRef.current = vwapSeries;
     markerPluginRef.current = markerPlugin;
 
+    // Right Price Axis Mouse Wheel -> Vertical-Only (Y-Axis) Zoom + Double-Click AutoScale Reset
+    const resolveHoveredAxisPane = (clientX: number, clientY: number) => {
+      const rect = el.getBoundingClientRect();
+      const offsetX = clientX - rect.left;
+      const offsetY = clientY - rect.top;
+      const panesNow = chart.panes();
+      const p0Height = panesNow[0]?.getHeight() ?? Math.max(60, rect.height - 28);
+      const p1Height = panesNow[1]?.getHeight() ?? 0;
+      const inMainPane = offsetY >= 0 && offsetY <= p0Height;
+      const inVolPane = p1Height > 16 && offsetY > p0Height && offsetY <= p0Height + p1Height;
+      if (!inMainPane && !inVolPane) return null;
+
+      const paneIdx = inVolPane ? 1 : 0;
+      const priceScale = chart.priceScale('right', paneIdx);
+      const axisWidth = Math.max(58, priceScale.width() || 68);
+      if (
+        !isPointOnRightPriceAxis({
+          offsetX,
+          containerWidth: rect.width,
+          priceScaleWidth: axisWidth,
+        })
+      ) {
+        return null;
+      }
+      return { paneIdx, priceScale, offsetY, p0Height, p1Height };
+    };
+
+    const handleRightAxisWheel = (ev: WheelEvent) => {
+      const hit = resolveHoveredAxisPane(ev.clientX, ev.clientY);
+      if (!hit) return;
+
+      // Capture & stop propagation BEFORE lightweight-charts zooms the X time axis!
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      const { paneIdx, priceScale, offsetY, p0Height, p1Height } = hit;
+      const currentRange = priceScale.getVisibleRange();
+      let fromVal = currentRange?.from;
+      let toVal = currentRange?.to;
+
+      if (
+        (fromVal === undefined || toVal === undefined || toVal <= fromVal) &&
+        paneIdx === 0
+      ) {
+        const topPx = candleSeries.coordinateToPrice(0);
+        const botPx = candleSeries.coordinateToPrice(Math.max(1, p0Height));
+        if (
+          topPx !== null &&
+          botPx !== null &&
+          Number.isFinite(topPx) &&
+          Number.isFinite(botPx) &&
+          topPx > botPx
+        ) {
+          fromVal = botPx;
+          toVal = topPx;
+        }
+      }
+
+      if (fromVal === undefined || toVal === undefined || toVal <= fromVal) return;
+
+      const localY = paneIdx === 0 ? offsetY : offsetY - p0Height;
+      const localH = Math.max(1, paneIdx === 0 ? p0Height : p1Height);
+      const nextRange = computeVerticalZoomRange({
+        from: fromVal,
+        to: toVal,
+        deltaY: ev.deltaY,
+        anchorRatio: localY / localH,
+        anchorBottomAtZero: paneIdx === 1,
+        clampMinZero: true,
+      });
+      if (!nextRange) return;
+
+      priceScale.setAutoScale(false);
+      priceScale.setVisibleRange(nextRange);
+      if (paneIdx === 0) {
+        setYAxisManualZoom(true);
+      }
+      recomputeAnchoredBox();
+      scheduleOverlayRedraw();
+    };
+
+    let draggingRightAxis = false;
+    const handleAxisPointerDown = (ev: PointerEvent) => {
+      if (resolveHoveredAxisPane(ev.clientX, ev.clientY)) {
+        draggingRightAxis = true;
+      }
+    };
+    const handleAxisPointerMove = (ev: PointerEvent) => {
+      const hit = resolveHoveredAxisPane(ev.clientX, ev.clientY);
+      setIsHoveringPriceAxis(Boolean(hit));
+      if (draggingRightAxis) {
+        if (hit?.paneIdx === 0) setYAxisManualZoom(true);
+        recomputeAnchoredBox();
+        scheduleOverlayRedraw();
+      } else if (ev.buttons === 1) {
+        const curP0H = chart.panes()[0]?.getHeight() ?? 0;
+        if (curP0H > 0 && Math.abs(curP0H - mainPaneHeightRef.current) > 1) {
+          recomputeAnchoredBox();
+          scheduleOverlayRedraw();
+        }
+      }
+    };
+    const handleAxisPointerUp = () => {
+      if (draggingRightAxis) {
+        draggingRightAxis = false;
+        recomputeAnchoredBox();
+        scheduleOverlayRedraw();
+      }
+    };
+    const handleAxisPointerLeave = () => {
+      setIsHoveringPriceAxis(false);
+    };
+    const handleAxisDblClick = (ev: MouseEvent) => {
+      const hit = resolveHoveredAxisPane(ev.clientX, ev.clientY);
+      if (!hit) return;
+      hit.priceScale.setAutoScale(true);
+      if (hit.paneIdx === 0) {
+        setYAxisManualZoom(false);
+      }
+      recomputeAnchoredBox();
+      scheduleOverlayRedraw();
+    };
+
+    el.addEventListener('wheel', handleRightAxisWheel, { passive: false, capture: true });
+    el.addEventListener('pointerdown', handleAxisPointerDown, { capture: true });
+    el.addEventListener('pointermove', handleAxisPointerMove);
+    el.addEventListener('pointerleave', handleAxisPointerLeave);
+    el.addEventListener('dblclick', handleAxisDblClick, { capture: true });
+    window.addEventListener('pointerup', handleAxisPointerUp);
+
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const w = Math.floor(entry.contentRect.width);
@@ -1278,22 +1603,33 @@ export function TradingViewChart({
         if (w > 100 && h > 160) {
           chart.applyOptions({ width: w, height: h });
           recomputeAnchoredBox();
-          scheduleOverlayRedraw();
+          scheduleOverlayRedraw(true);
         }
       }
     });
     resizeObserver.observe(el);
 
     return () => {
+      el.removeEventListener('wheel', handleRightAxisWheel, { capture: true });
+      el.removeEventListener('pointerdown', handleAxisPointerDown, { capture: true });
+      el.removeEventListener('pointermove', handleAxisPointerMove);
+      el.removeEventListener('pointerleave', handleAxisPointerLeave);
+      el.removeEventListener('dblclick', handleAxisDblClick, { capture: true });
+      window.removeEventListener('pointerup', handleAxisPointerUp);
       if (rafOverlayRef.current !== null) {
         window.cancelAnimationFrame(rafOverlayRef.current);
         rafOverlayRef.current = null;
+      }
+      if (rafOverlaySettleRef.current !== null) {
+        window.cancelAnimationFrame(rafOverlaySettleRef.current);
+        rafOverlaySettleRef.current = null;
       }
       resizeObserver.disconnect();
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
+      volumeMaSeriesRef.current = null;
       fastSeriesRef.current = null;
       slowSeriesRef.current = null;
       ema50SeriesRef.current = null;
@@ -1305,6 +1641,11 @@ export function TradingViewChart({
       vwapSeriesRef.current = null;
       markerPluginRef.current = null;
       dynamicPriceLinesRef.current = [];
+      lastFullRenderSigRef.current = '';
+      datasetSigRef.current = '';
+      prevFirstTimeRef.current = null;
+      prevCandleCountRef.current = 0;
+      lastShowVolumeRef.current = null;
     };
   }, [height, fillContainer, recomputeAnchoredBox, scheduleOverlayRedraw]);
 
@@ -1315,6 +1656,7 @@ export function TradingViewChart({
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
     const volumeSeries = volumeSeriesRef.current;
+    const volumeMaSeries = volumeMaSeriesRef.current;
     const fastSeries = fastSeriesRef.current;
     const slowSeries = slowSeriesRef.current;
     const ema50Series = ema50SeriesRef.current;
@@ -1328,6 +1670,7 @@ export function TradingViewChart({
     if (
       !candleSeries ||
       !volumeSeries ||
+      !volumeMaSeries ||
       !fastSeries ||
       !slowSeries ||
       !ema50Series ||
@@ -1341,10 +1684,52 @@ export function TradingViewChart({
     ) {
       return;
     }
-    if (candles.length === 0) return;
+    if (candles.length === 0) {
+      candleSeries.setData([]);
+      volumeSeries.setData([]);
+      volumeMaSeries.setData([]);
+      fastSeries.setData([]);
+      slowSeries.setData([]);
+      ema50Series.setData([]);
+      ema200Series.setData([]);
+      sma20Series.setData([]);
+      bollUpperSeries.setData([]);
+      bollMidSeries.setData([]);
+      bollLowerSeries.setData([]);
+      vwapSeries.setData([]);
+      markerPlugin.setMarkers([]);
+      for (const line of dynamicPriceLinesRef.current) {
+        candleSeries.removePriceLine(line);
+      }
+      dynamicPriceLinesRef.current = [];
+      dataLookupRef.current = new Map();
+      latestSnapshotRef.current = null;
+      lastFullRenderSigRef.current = '';
+      datasetSigRef.current = '';
+      prevFirstTimeRef.current = null;
+      prevCandleCountRef.current = 0;
+      setLegend(null);
+      setVisibleVpvr(null);
+      setOffscreenLevels({
+        aboveCount: 0,
+        belowCount: 0,
+        maxAbovePrice: null,
+        minBelowPrice: null,
+        nearestAboveLabel: null,
+        nearestBelowLabel: null,
+      });
+      const overlay = overlayCanvasRef.current;
+      if (overlay) {
+        const ctx = overlay.getContext('2d');
+        ctx?.clearRect(0, 0, overlay.width, overlay.height);
+      }
+      return;
+    }
 
     const lastCandle = candles[candles.length - 1];
+    const isLightTheme = !theme.isDark;
     const fullRenderSig = [
+      symbol,
       candles.length,
       candles[0].time,
       lastCandle.time,
@@ -1368,14 +1753,21 @@ export function TradingViewChart({
       showRsi ? 1 : 0,
       showMacd ? 1 : 0,
       showPositionLayer ? 1 : 0,
+      effectiveShowOpenOrdersLayer ? 1 : 0,
+      cleanChartMode ? 1 : 0,
       showMaLines ? 1 : 0,
       showMarkers ? 1 : 0,
       showIctLayer ? 1 : 0,
       showSentimentLayer ? 1 : 0,
       selectedEventId ?? '',
-      aiPinnedLevel?.price ?? '',
+      aiPinnedLevel ? `${aiPinnedLevel.kind}:${aiPinnedLevel.price}:${aiPinnedLevel.label}` : '',
+      cmeReferencePrice ?? '',
+      ictAnalysis
+        ? `${ictAnalysis.activeBullishObs.length}:${ictAnalysis.activeBullishObs[0]?.high ?? ''}:${ictAnalysis.activeBearishObs.length}:${ictAnalysis.activeBearishObs[0]?.low ?? ''}:${ictAnalysis.structureEvents.length}:${ictAnalysis.liquiditySweeps.length}`
+        : '',
       inspectedCandleTime ?? '',
       precision,
+      isLightTheme ? 'L' : 'D',
     ].join('|');
 
     if (fullRenderSig === lastFullRenderSigRef.current && latestSnapshotRef.current) {
@@ -1386,6 +1778,15 @@ export function TradingViewChart({
         low: lastCandle.low,
         close: lastCandle.close,
       });
+      if (showVolume) {
+        const upCol = isLightTheme ? 'rgba(14, 159, 110, 0.78)' : 'rgba(14, 203, 129, 0.78)';
+        const downCol = isLightTheme ? 'rgba(224, 36, 36, 0.78)' : 'rgba(246, 70, 93, 0.78)';
+        volumeSeries.update({
+          time: lastCandle.time as UTCTimestamp,
+          value: lastCandle.volume,
+          color: lastCandle.close >= lastCandle.open ? upCol : downCol,
+        });
+      }
       const updatedSnap: LegendSnapshot = {
         ...latestSnapshotRef.current,
         open: lastCandle.open,
@@ -1403,6 +1804,17 @@ export function TradingViewChart({
       return;
     }
     lastFullRenderSigRef.current = fullRenderSig;
+
+    const nextDatasetSig = buildChartDatasetIdentity(symbol, candles);
+    const isSameDataset = nextDatasetSig !== '' && nextDatasetSig === datasetSigRef.current;
+    const prevLogicalRange = isSameDataset
+      ? chartRef.current?.timeScale().getVisibleLogicalRange() ?? null
+      : null;
+    const mainPriceScale = chartRef.current?.priceScale('right', 0);
+    const prevManualPriceRange =
+      isSameDataset && mainPriceScale && !mainPriceScale.options().autoScale
+        ? mainPriceScale.getVisibleRange()
+        : null;
 
     const closes = candles.map((c) => c.close);
     const ema50Arr = showEma50 ? calculateEMA(closes, 50) : [];
@@ -1440,15 +1852,42 @@ export function TradingViewChart({
       }))
     );
 
+    const volPayload = showVolume
+      ? buildVolumeSeriesPayload(candles, { isLightTheme })
+      : { bars: [], ma20: [] };
+    const volMaByTime = new Map<number, number>();
+    for (const pt of volPayload.ma20) {
+      volMaByTime.set(pt.time, pt.value);
+    }
+
+    volumeSeries.applyOptions({ visible: showVolume });
+    volumeMaSeries.applyOptions({ visible: showVolume });
     volumeSeries.setData(
-      showVolume
-        ? candles.map((c) => ({
-            time: c.time as UTCTimestamp,
-            value: c.volume,
-            color: c.close >= c.open ? 'rgba(38, 166, 154, 0.28)' : 'rgba(239, 83, 80, 0.28)',
-          }))
-        : []
+      volPayload.bars.map((b) => ({
+        time: b.time as UTCTimestamp,
+        value: b.value,
+        color: b.color,
+      }))
     );
+    volumeMaSeries.setData(
+      volPayload.ma20.map((pt) => ({
+        time: pt.time as UTCTimestamp,
+        value: pt.value,
+      }))
+    );
+    if (lastShowVolumeRef.current !== showVolume) {
+      lastShowVolumeRef.current = showVolume;
+      const activePanes = chartRef.current?.panes() ?? [];
+      if (activePanes[0] && activePanes[1]) {
+        if (showVolume) {
+          activePanes[0].setStretchFactor(0.76);
+          activePanes[1].setStretchFactor(0.24);
+        } else {
+          activePanes[0].setStretchFactor(1);
+          activePanes[1].setStretchFactor(0.0001);
+        }
+      }
+    }
 
     fastSeries.setData(showMaLines ? toLineData(fastMa) : []);
     slowSeries.setData(showMaLines ? toLineData(slowMa) : []);
@@ -1838,6 +2277,7 @@ export function TradingViewChart({
         low: c.low,
         close: c.close,
         volume: c.volume,
+        volumeMa20: volMaByTime.get(c.time) ?? null,
         fast: fastMa[i] ?? null,
         slow: slowMa[i] ?? null,
         ema50: ema50Arr[i] ?? null,
@@ -1859,13 +2299,12 @@ export function TradingViewChart({
     latestSnapshotRef.current = last;
     setLegend(last);
 
-    const firstTime = candles[0].time;
-    const barStep = candles.length > 1 ? candles[1].time - candles[0].time : 0;
-    const countBucket = Math.floor(candles.length / 40);
-    const sig = `${firstTime}:${barStep}:${countBucket}`;
-    if (sig !== datasetSigRef.current) {
-      datasetSigRef.current = sig;
+    if (!isSameDataset) {
+      datasetSigRef.current = nextDatasetSig;
       setActiveRangeKey(null);
+      setYAxisManualZoom(false);
+      chartRef.current?.priceScale('right', 0).setAutoScale(true);
+      chartRef.current?.priceScale('right', 1).setAutoScale(true);
       if (!inspectedCandleTime) {
         if (candles.length > 220) {
           chartRef.current?.timeScale().setVisibleLogicalRange({
@@ -1876,12 +2315,30 @@ export function TradingViewChart({
           chartRef.current?.timeScale().fitContent();
         }
       }
+    } else {
+      const preserved = computePreservedLogicalRange({
+        prevRange: prevLogicalRange,
+        prevFirstTime: prevFirstTimeRef.current,
+        prevLength: prevCandleCountRef.current,
+        nextCandles: candles,
+      });
+      if (preserved) {
+        chartRef.current?.timeScale().setVisibleLogicalRange(preserved);
+      }
+      if (prevManualPriceRange && mainPriceScale) {
+        mainPriceScale.setAutoScale(false);
+        mainPriceScale.setVisibleRange(prevManualPriceRange);
+      }
     }
+    prevFirstTimeRef.current = candles[0].time;
+    prevCandleCountRef.current = candles.length;
 
     recomputeAnchoredBox();
     scheduleOverlayRedraw();
   }, [
+    symbol,
     candles,
+    theme.isDark,
     fastMa,
     slowMa,
     markers,
@@ -1987,24 +2444,53 @@ export function TradingViewChart({
 
   useEffect(() => {
     const chart = chartRef.current;
-    if (!chart || !inspectedCandleTime || candles.length === 0) return;
-    const idx = candles.findIndex((c) => c.time === inspectedCandleTime);
+    if (!inspectedCandleTime) {
+      lastScrolledInspectedTimeRef.current = null;
+      lastChartClickedTimeRef.current = null;
+      return;
+    }
+    if (
+      !shouldScrollToInspectedCandle({
+        inspectedCandleTime,
+        lastScrolledTime: lastScrolledInspectedTimeRef.current,
+        lastChartClickedTime: lastChartClickedTimeRef.current,
+      })
+    ) {
+      return;
+    }
+    const list = candlesRef.current;
+    if (!chart || list.length === 0) return;
+    const idx = list.findIndex((c) => c.time === inspectedCandleTime);
     if (idx < 0) return;
     const ts = chart.timeScale();
     const visible = ts.getVisibleLogicalRange();
     if (!visible) return;
+    lastScrolledInspectedTimeRef.current = inspectedCandleTime;
     if (idx < visible.from + 2 || idx > visible.to - 2) {
       const span = Math.max(24, Math.min(120, visible.to - visible.from));
       const half = span / 2;
       const from = Math.max(-4, idx - half);
-      const to = Math.min(candles.length + 4, idx + half);
+      const to = Math.min(list.length + 4, idx + half);
       ts.setVisibleLogicalRange({ from, to });
     }
-  }, [inspectedCandleTime, candles]);
+  }, [inspectedCandleTime]);
 
   const handleFitContent = () => {
     setActiveRangeKey('ALL');
+    setYAxisManualZoom(false);
+    chartRef.current?.priceScale('right', 0).setAutoScale(true);
+    chartRef.current?.priceScale('right', 1).setAutoScale(true);
     chartRef.current?.timeScale().fitContent();
+    recomputeAnchoredBox();
+    scheduleOverlayRedraw();
+  };
+
+  const handleResetVerticalScale = () => {
+    setYAxisManualZoom(false);
+    chartRef.current?.priceScale('right', 0).setAutoScale(true);
+    chartRef.current?.priceScale('right', 1).setAutoScale(true);
+    recomputeAnchoredBox();
+    scheduleOverlayRedraw();
   };
 
   const handleZoomRange = (key: '1M' | '3M' | '6M' | '1Y' | '3Y' | 'ALL', days: number | 'ALL') => {
@@ -2266,6 +2752,11 @@ export function TradingViewChart({
         layout: {
           background: { type: ColorType.Solid, color: p.bg },
           textColor: p.text,
+          panes: {
+            enableResize: true,
+            separatorColor: p.border,
+            separatorHoverColor: 'rgba(41, 98, 255, 0.35)',
+          },
         },
         grid: {
           vertLines: { color: p.grid },
@@ -2284,6 +2775,7 @@ export function TradingViewChart({
         rightPriceScale: { borderColor: p.border },
         timeScale: { borderColor: p.border },
       });
+      chart.priceScale('right', 1).applyOptions({ borderColor: p.border });
     }
     if (candleSeries) {
       candleSeries.applyOptions({
@@ -2675,6 +3167,19 @@ export function TradingViewChart({
               );
             })()}
 
+          {/* Clean Syncing Indicator when switching to an uncached symbol */}
+          {candles.length === 0 && (
+            <div
+              data-testid="chart-loading-overlay"
+              className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center"
+            >
+              <div className="qd-glass-popover rounded-lg px-3.5 py-2 text-xs font-mono text-[var(--qd-text-secondary)] flex items-center gap-2">
+                <span className="h-2 w-2 rounded-full bg-[var(--qd-accent)] animate-pulse" />
+                <span>正在同步 {symbol} K 线…</span>
+              </div>
+            </div>
+          )}
+
           {/* Compact Projected Plan Header Tag (with instant dismiss) */}
           {effectiveShowRadarPlan && activeSymbolPlan && !brushMode && (
             <div
@@ -2872,11 +3377,24 @@ export function TradingViewChart({
               <span>{cleanChartMode ? '已纯净' : '纯净'}</span>
             </button>
 
+            {yAxisManualZoom && (
+              <button
+                type="button"
+                data-testid="chart-reset-y-axis"
+                onClick={handleResetVerticalScale}
+                aria-label="恢复纵轴自动缩放"
+                title="已手动缩放纵轴（右侧价格轴滚轮可单调纵轴，双击恢复自动）"
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/15 px-2 py-1 text-[11px] text-amber-400 hover:bg-amber-500/25 transition-colors whitespace-nowrap cursor-pointer font-medium"
+              >
+                <span>纵轴手动 · 自动</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleFitContent}
               aria-label="重置图表缩放视野"
-              title="重置缩放视野"
+              title="重置时间轴与纵轴自动缩放"
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--qd-border)] bg-[var(--qd-surface)]/92 px-2 py-1 text-[11px] text-[var(--qd-text-secondary)] hover:bg-[var(--qd-surface-hover)] hover:text-[var(--qd-text)] transition-colors whitespace-nowrap cursor-pointer"
             >
               <Maximize2 className="h-3 w-3" />
@@ -2912,9 +3430,36 @@ export function TradingViewChart({
           {/* Lightweight-Charts Native Canvas */}
           <div
             ref={containerRef}
-            className={fillContainer ? 'w-full h-full' : 'w-full'}
+            data-testid="tv-native-chart-container"
+            data-y-manual-zoom={yAxisManualZoom ? '1' : '0'}
+            className={`${fillContainer ? 'w-full h-full' : 'w-full'} ${
+              isHoveringPriceAxis ? 'cursor-ns-resize' : ''
+            }`}
             style={fillContainer ? undefined : { height }}
           />
+
+          {/* Dedicated Volume Sub-Pane Inline Readout (VOL + MA20) */}
+          {showVolume && legend && mainPaneHeightPx > 60 && (
+            <div
+              data-testid="chart-volume-pane-legend"
+              style={{ top: `${mainPaneHeightPx + 5}px` }}
+              className="pointer-events-none absolute left-2.5 z-20 flex items-center gap-2.5 font-mono tabular-nums text-[10.5px] leading-none"
+            >
+              <span className="text-[var(--qd-text-muted)] font-sans font-medium">成交量 VOL</span>
+              <span
+                className={
+                  legend.changePct >= 0 ? 'text-[#0ECB81] font-semibold' : 'text-[#F6465D] font-semibold'
+                }
+              >
+                {formatCompactVol(legend.volume)}
+              </span>
+              {legend.volumeMa20 !== null && (
+                <span className="text-amber-400">
+                  MA20 {formatCompactVol(legend.volumeMa20)}
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Synchronized Retina Canvas Overlay: VPVR, Plan Projection, Price Alerts, News Rail & Drawings */}
           <canvas
@@ -2923,11 +3468,87 @@ export function TradingViewChart({
             className="pointer-events-none absolute inset-0 z-10"
           />
 
-          {/* Interactive Hit Targets for Bottom-Rail News Timeline Dots (Zero Candle Overlap) */}
+          {/* Compact Off-Screen Resistance/Support Edge Cues (shown ONLY when zoom pushes user markers outside Y window) */}
+          {offscreenLevels.aboveCount > 0 && (
+            <button
+              type="button"
+              data-testid="chart-offscreen-levels-top"
+              onClick={() => {
+                const chart = chartRef.current;
+                const series = candleSeriesRef.current;
+                if (!chart || !series || offscreenLevels.maxAbovePrice === null) return;
+                const p0H = Math.max(60, chart.panes()[0]?.getHeight() ?? mainPaneHeightRef.current ?? 240);
+                const curBot = series.coordinateToPrice(p0H);
+                const curTop = series.coordinateToPrice(0);
+                if (curBot !== null && curTop !== null && Number.isFinite(curBot) && Number.isFinite(curTop)) {
+                  const targetTop = Math.max(curTop, offscreenLevels.maxAbovePrice);
+                  const pad = Math.max((targetTop - curBot) * 0.06, targetTop * 0.002);
+                  chart.priceScale('right', 0).setAutoScale(false);
+                  chart.priceScale('right', 0).setVisibleRange({
+                    from: Math.max(0, curBot - pad * 0.35),
+                    to: targetTop + pad,
+                  });
+                  setYAxisManualZoom(true);
+                  scheduleOverlayRedraw(true);
+                }
+              }}
+              className="absolute top-1.5 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-1.5 rounded-full border border-rose-500/45 bg-[var(--qd-surface)]/92 backdrop-blur-xs px-2.5 py-0.5 text-[10.5px] font-mono text-rose-500 dark:text-rose-300 shadow-xs hover:bg-rose-500/15 transition-colors cursor-pointer"
+              title="当前纵轴放大视野上方仍有阻力/标记，点击纳入视野"
+            >
+              <span>
+                ↑ 上方 {offscreenLevels.aboveCount} 条标记
+                {offscreenLevels.nearestAboveLabel ? ` (${offscreenLevels.nearestAboveLabel})` : ''}
+              </span>
+              <span className="font-sans text-[10px] underline">显示</span>
+            </button>
+          )}
+          {offscreenLevels.belowCount > 0 && mainPaneHeightPx > 60 && (
+            <button
+              type="button"
+              data-testid="chart-offscreen-levels-bottom"
+              style={{ top: `${Math.max(24, mainPaneHeightPx - 28)}px` }}
+              onClick={() => {
+                const chart = chartRef.current;
+                const series = candleSeriesRef.current;
+                if (!chart || !series || offscreenLevels.minBelowPrice === null) return;
+                const p0H = Math.max(60, chart.panes()[0]?.getHeight() ?? mainPaneHeightRef.current ?? 240);
+                const curBot = series.coordinateToPrice(p0H);
+                const curTop = series.coordinateToPrice(0);
+                if (curBot !== null && curTop !== null && Number.isFinite(curBot) && Number.isFinite(curTop)) {
+                  const targetBot = Math.min(curBot, offscreenLevels.minBelowPrice);
+                  const pad = Math.max((curTop - targetBot) * 0.06, curTop * 0.002);
+                  chart.priceScale('right', 0).setAutoScale(false);
+                  chart.priceScale('right', 0).setVisibleRange({
+                    from: Math.max(0, targetBot - pad),
+                    to: curTop + pad * 0.35,
+                  });
+                  setYAxisManualZoom(true);
+                  scheduleOverlayRedraw(true);
+                }
+              }}
+              className="absolute left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/45 bg-[var(--qd-surface)]/92 backdrop-blur-xs px-2.5 py-0.5 text-[10.5px] font-mono text-emerald-600 dark:text-emerald-300 shadow-xs hover:bg-emerald-500/15 transition-colors cursor-pointer"
+              title="当前纵轴放大视野下方仍有支撑/标记，点击纳入视野"
+            >
+              <span>
+                ↓ 下方 {offscreenLevels.belowCount} 条标记
+                {offscreenLevels.nearestBelowLabel ? ` (${offscreenLevels.nearestBelowLabel})` : ''}
+              </span>
+              <span className="font-sans text-[10px] underline">显示</span>
+            </button>
+          )}
+
+          {/* Interactive Hit Targets for Bottom-Rail News Timeline Dots (Zero Candle/Volume Overlap) */}
           {effectiveShowSentimentLayer && newsRailDots.length > 0 && !brushMode && activeTool === 'cursor' && (
             <div
               data-testid="chart-news-bottom-rail"
-              className="pointer-events-none absolute left-0 right-16 bottom-7 h-[18px] z-20"
+              style={
+                mainPaneHeightPx > 60
+                  ? { top: `${Math.max(0, mainPaneHeightPx - 18)}px` }
+                  : undefined
+              }
+              className={`pointer-events-none absolute left-0 right-16 h-[18px] z-20 ${
+                mainPaneHeightPx > 60 ? '' : 'bottom-7'
+              }`}
             >
               {newsRailDots.map((dot) => (
                 <button

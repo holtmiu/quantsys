@@ -28,6 +28,12 @@ import type {
   VenueOpenOrderItem,
 } from '../quant/types.ts';
 import type { BindStrategyTarget } from './BindStrategyModal.tsx';
+import { RoundTripReviewPanel } from './RoundTripReviewPanel.tsx';
+import type {
+  Batch1ReviewDataset,
+  PostHocAnnotation,
+  UserDecisionIntent,
+} from '../quant/roundTripReview.ts';
 
 export interface ActiveBlotterOrderRow {
   key: string;
@@ -71,6 +77,12 @@ interface OrderBlotterCenterProps {
   onSelectSymbol: (symbol: SymbolId) => void;
   orderPlans?: OrderPlanRecord[];
   onInspectPlan?: (plan: OrderPlanRecord) => void;
+  localReviewDataset?: Batch1ReviewDataset | null;
+  postHocByRoundId?: Record<string, PostHocAnnotation[]>;
+  onSavePostHocAnnotation?: (
+    roundId: string,
+    annotation: { userIntent: UserDecisionIntent; note: string }
+  ) => void;
 }
 
 function fmtPrice(v: number | null | undefined): string {
@@ -107,8 +119,11 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
   onSelectSymbol,
   orderPlans = [],
   onInspectPlan,
+  localReviewDataset = null,
+  postHocByRoundId = {},
+  onSavePostHocAnnotation,
 }) => {
-  const [subView, setSubView] = useState<'open' | 'journal'>('open');
+  const [subView, setSubView] = useState<'open' | 'journal' | 'rounds'>('rounds');
   const [strategyFilter, setStrategyFilter] = useState<StrategyMode | 'ALL' | 'UNTRACKED'>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'FILLED' | 'CANCELED_REJECTED'>('ALL');
 
@@ -229,11 +244,7 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
     });
   }, [journalEntries, strategyFilter, statusFilter]);
 
-  // Auto-default to Journal if no open orders exist on initial render
-  const effectiveSubView: 'open' | 'journal' =
-    subView === 'open' && openOrderRows.length === 0 && journalEntries.length > 0
-      ? 'journal'
-      : subView;
+  const effectiveSubView: 'open' | 'journal' | 'rounds' = subView;
 
   const brokenOpenOrders = useMemo(
     () =>
@@ -301,11 +312,24 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
     <div className="space-y-3">
       {/* Top Clean Apple/Google Segmented Sub-view Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--qd-border)]">
-        <div className="inline-flex items-center rounded-xl bg-[var(--qd-surface-elevated)] p-0.5 border border-[var(--qd-border)]">
+        <div className="inline-flex flex-wrap items-center rounded-xl bg-[var(--qd-surface-elevated)] p-0.5 border border-[var(--qd-border)]">
           <button
             type="button"
+            data-testid="blotter-subtab-rounds"
+            onClick={() => setSubView('rounds')}
+            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
+              effectiveSubView === 'rounds'
+                ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-sm'
+                : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+            }`}
+          >
+            <span>按仓位轮次复盘</span>
+          </button>
+          <button
+            type="button"
+            data-testid="blotter-subtab-open"
             onClick={() => setSubView('open')}
-            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
+            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
               effectiveSubView === 'open'
                 ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-sm'
                 : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
@@ -318,8 +342,9 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
           </button>
           <button
             type="button"
+            data-testid="blotter-subtab-journal"
             onClick={() => setSubView('journal')}
-            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
+            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
               effectiveSubView === 'journal'
                 ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-sm'
                 : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
@@ -394,9 +419,16 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
       </div>
 
       {/* ================================================================== */}
-      {/* VIEW A: ACTIVE OPEN ORDERS                                         */}
+      {/* VIEW 0: BATCH 1 ROUND-TRIP POSITION REVIEW                         */}
       {/* ================================================================== */}
-      {effectiveSubView === 'open' ? (
+      {effectiveSubView === 'rounds' ? (
+        <RoundTripReviewPanel
+          localDataset={localReviewDataset}
+          postHocByRoundId={postHocByRoundId}
+          onSavePostHocAnnotation={(roundId, ann) => onSavePostHocAnnotation?.(roundId, ann)}
+          onSelectSymbol={(sym) => onSelectSymbol(sym as SymbolId)}
+        />
+      ) : effectiveSubView === 'open' ? (
         openOrderRows.length === 0 ? (
           <div className="py-8 text-center space-y-1.5">
             <p className="text-xs font-medium text-[var(--qd-text-secondary)]">

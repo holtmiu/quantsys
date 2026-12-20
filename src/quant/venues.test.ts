@@ -6,6 +6,7 @@ import {
   isBinanceTradFiUsSymbol,
   mapToNativeSymbol,
   normalizeVenueOrder,
+  resolveBinanceTokenizedSpotAlternative,
   resolveEffectiveVenueId,
 } from './venues.ts';
 import { evaluateExecutionStatus, executeUnifiedOrder } from '../server/liveExecution.ts';
@@ -234,4 +235,14 @@ test('Mainstream US stocks including Broadcom (AVGO.US) are present in default S
     assert.ok(catalogSet.has(sym), `${sym} should exist in SYMBOLS catalog`);
     assert.ok(radarSet.has(sym), `${sym} should exist in DEFAULT_RADAR_SYMBOLS`);
   }
+});
+
+test('resolveBinanceTokenizedSpotAlternative maps supported .US equities to *B/USDT Spot pairs and rejects unsupported tickers', () => {
+  assert.equal(resolveBinanceTokenizedSpotAlternative('GOOGL.US'), 'GOOGLB/USDT');
+  assert.equal(resolveBinanceTokenizedSpotAlternative('NVDA.US'), 'NVDAB/USDT');
+  assert.equal(resolveBinanceTokenizedSpotAlternative('MU.US'), 'MUB/USDT');
+  assert.equal(resolveBinanceTokenizedSpotAlternative('ASML.US'), 'ASMLB/USDT');
+  assert.equal(resolveBinanceTokenizedSpotAlternative('BTC/USDT'), null);
+  assert.equal(resolveBinanceTokenizedSpotAlternative('00700.HK'), null);
+  assert.equal(resolveBinanceTokenizedSpotAlternative('UNKNOWNXYZ.US'), null);
 });

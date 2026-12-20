@@ -130,7 +130,7 @@ export function RadarStrategyConfigDrawer({
     <AnimatePresence>
       {open && (
         <div
-          className="fixed inset-0 z-50 flex justify-end"
+          className="fixed inset-0 z-[65] flex justify-end"
           data-testid="radar-strategy-config-drawer"
           role="dialog"
           aria-modal="true"

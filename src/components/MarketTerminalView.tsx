@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -12,6 +13,7 @@ import {
   Crosshair,
   Expand,
   History,
+  LayoutPanelLeft,
   Link2,
   Loader2,
   PanelLeftClose,
@@ -22,6 +24,7 @@ import {
   Plus,
   Radar,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -33,6 +36,7 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
+import { Group, Panel, type PanelImperativeHandle } from 'react-resizable-panels';
 import { TradingViewChart } from './TradingViewChart';
 import { SentimentLayerPanel } from './SentimentLayerPanel';
 import { SymbolQuickSwitcher } from './SymbolQuickSwitcher';
@@ -46,6 +50,28 @@ import { ProtectPositionModal, type ProtectPositionTarget } from './ProtectPosit
 import { OrderBlotterCenter } from './OrderBlotterCenter';
 import { PortfolioRiskBar } from './PortfolioRiskBar';
 import { TradePlanDetailModal } from './TradePlanDetailModal';
+import { OrderDeviationStrip } from './OrderDeviationStrip';
+import { ResizableSplitter } from './ui/resizable-splitter';
+import {
+  BATCH1_SYNTHETIC_DECISION_CASES,
+  evaluateEntryDeviation,
+  evaluateScenarioDecision,
+  makeDemoCandles,
+  validateProductSelectionChange,
+  type ExecutionStyle,
+  type HoldingIntent,
+  type ScenarioDecisionSnapshot,
+} from '../quant/scenarioDecision';
+import {
+  createFourFactLedgerRecord,
+  loadBatch1ReviewState,
+  saveBatch1ReviewState,
+  type Batch1ReviewDataset,
+  type PostHocAnnotation,
+  type RawPositionFillInput,
+  type StoredBatch1ReviewState,
+  type UserDecisionIntent,
+} from '../quant/roundTripReview';
 import {
   computeCanonicalActiveOpenOrders,
   generateOrderPlanId,
@@ -65,11 +91,29 @@ import {
   SlidingTabUnderline,
 } from './ui/motion-primitives';
 import {
-  computeTerminalGridCols,
+  CHART_SPLIT_MAX_PCT,
+  CHART_SPLIT_MIN_PCT,
+  DEFAULT_CHART_SPLIT_PCT,
+  LEFT_SIDEBAR_COLLAPSED_PX,
+  LEFT_SIDEBAR_EXPANDED_PX,
+  LEFT_SIDEBAR_MAX_PX,
+  LEFT_SIDEBAR_MIN_PX,
+  RIGHT_SIDEBAR_COLLAPSED_PX,
+  RIGHT_SIDEBAR_EXPANDED_PX,
+  RIGHT_SIDEBAR_MAX_PX,
+  RIGHT_SIDEBAR_MIN_PX,
+  applyTerminalLayoutPreset,
+  clampNumber,
+  getEffectiveChartSplitPct,
+  getEffectiveImmersiveRightWidthPx,
+  getEffectiveLeftWidthPx,
+  getEffectiveRightWidthPx,
+  isDefaultTerminalLayout,
   loadSidebarLayout,
   saveSidebarLayout,
   toggleSidebarSide,
   type SidebarLayoutState,
+  type TerminalLayoutPresetId,
 } from '../lib/sidebarLayout';
 import { StrategyHorseRacePopover } from './StrategyHorseRacePopover';
 import type {
@@ -169,7 +213,13 @@ import {
   isBinanceTradFiUsSymbol,
   mapToBinanceFuturesSymbol,
   normalizeVenueOrder,
+  resolveBinanceTokenizedSpotAlternative,
 } from '../quant/venues';
+import {
+  loadPersistedChartDrawings,
+  savePersistedChartDrawings,
+  type ChartDrawing,
+} from '../quant/chartScale';
 import {
   SHORT_STRATEGY_LABELS,
   buildProjectionFromProvenance,
@@ -550,6 +600,8 @@ export function MarketTerminalView({
   const [recentSymbols, setRecentSymbols] = useState<SymbolId[]>([activeSymbol]);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const [immersiveMode, setImmersiveMode] = useState(false);
+  const [immersiveRightPanel, setImmersiveRightPanel] = useState<'order' | 'radar' | null>(null);
+  const [immersiveDockHost, setImmersiveDockHost] = useState<HTMLDivElement | null>(null);
   const [indicatorModalOpen, setIndicatorModalOpen] = useState(false);
   const [brushMode, setBrushMode] = useState(false);
   const [selectedRegion, setSelectedRegion] = useState<ChartSelectedRegion | null>(null);
@@ -559,14 +611,43 @@ export function MarketTerminalView({
   );
   const [inspectedCandleTime, setInspectedCandleTime] = useState<number | null>(null);
   const [pinnedPriceLevel, setPinnedPriceLevel] = useState<ChartAiPriceLevel | null>(null);
+  const [chartDrawingsBySymbol, setChartDrawingsBySymbol] = useState<
+    Record<string, ChartDrawing[]>
+  >(() => loadPersistedChartDrawings());
+  const handleChangeChartDrawings = useCallback(
+    (updater: (prev: Record<string, ChartDrawing[]>) => Record<string, ChartDrawing[]>) => {
+      setChartDrawingsBySymbol((prev) => {
+        const next = updater(prev);
+        savePersistedChartDrawings(next);
+        return next;
+      });
+    },
+    []
+  );
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [blotterTab, setBlotterTab] = useState<
     'positions' | 'fills' | 'orders' | 'sentiment' | 'signals' | 'alerts'
   >('positions');
 
+  // Batch 1: Unified Scenario Decision state (single source of truth across Radar, K-Line dock & Order Preview)
+  const [scenarioDemoCaseId, setScenarioDemoCaseId] = useState<string>('CASE_AWAY_102_3R_TO_1R');
+  const [scenarioStyle, setScenarioStyle] = useState<ExecutionStyle>('LEFT_PROBE');
+  const [scenarioHoldingIntent, setScenarioHoldingIntent] = useState<HoldingIntent>('INTRADAY');
+  const [orderDeviationIntent, setOrderDeviationIntent] = useState<UserDecisionIntent>('UNSPECIFIED');
+  const [independentIdeaMode, setIndependentIdeaMode] = useState<boolean>(false);
+  const [batch1ReviewState, setBatch1ReviewState] = useState<StoredBatch1ReviewState>(() =>
+    loadBatch1ReviewState()
+  );
+
   // Unified Right-Side Workspace Dock ('order' = Order Ticket | 'radar' = Radar & Price Alerts 🔔)
   const [rightDockTab, setRightDockTab] = useState<'order' | 'radar'>('order');
   const [sidebarLayout, setSidebarLayout] = useState<SidebarLayoutState>(() => loadSidebarLayout());
+  // Freeze initial layout values for react-resizable-panels defaultSize so live drags never re-register panels
+  const initialSidebarLayoutRef = useRef<SidebarLayoutState>(sidebarLayout);
+  const leftPanelRef = useRef<PanelImperativeHandle | null>(null);
+  const rightPanelRef = useRef<PanelImperativeHandle | null>(null);
+  const chartPanelRef = useRef<PanelImperativeHandle | null>(null);
+  const blotterPanelRef = useRef<PanelImperativeHandle | null>(null);
 
   // Focused mobile/tablet (< xl) workspace tab state (keeps desktop 1440px 3-column grid untouched)
   const [mobileSection, setMobileSection] = useState<
@@ -610,38 +691,141 @@ export function MarketTerminalView({
 
   useEffect(() => {
     saveSidebarLayout(sidebarLayout);
-    // Notify Lightweight Charts & responsive canvases smoothly after CSS grid-template-columns settles
-    const t1 = window.setTimeout(() => window.dispatchEvent(new Event('resize')), 180);
-    const t2 = window.setTimeout(() => window.dispatchEvent(new Event('resize')), 370);
-    return () => {
-      window.clearTimeout(t1);
-      window.clearTimeout(t2);
-    };
   }, [sidebarLayout]);
+
+  const handleToggleSidebar = useCallback(
+    (side: 'left' | 'right') => {
+      setSidebarLayout((prev) => {
+        const next = toggleSidebarSide(prev, side);
+        if (isXlViewport) {
+          if (side === 'left') {
+            if (next.leftCollapsed) {
+              leftPanelRef.current?.collapse();
+            } else {
+              leftPanelRef.current?.expand();
+              leftPanelRef.current?.resize(getEffectiveLeftWidthPx(next));
+            }
+          } else {
+            if (next.rightCollapsed) {
+              rightPanelRef.current?.collapse();
+            } else {
+              rightPanelRef.current?.expand();
+              rightPanelRef.current?.resize(getEffectiveRightWidthPx(next));
+            }
+          }
+        }
+        return next;
+      });
+    },
+    [isXlViewport]
+  );
+
+  const handleApplyLayoutPreset = useCallback(
+    (preset: TerminalLayoutPresetId) => {
+      const next = applyTerminalLayoutPreset(preset);
+      setSidebarLayout(next);
+      if (isXlViewport) {
+        if (next.leftCollapsed) {
+          leftPanelRef.current?.collapse();
+        } else {
+          leftPanelRef.current?.expand();
+          leftPanelRef.current?.resize(getEffectiveLeftWidthPx(next));
+        }
+        if (next.rightCollapsed) {
+          rightPanelRef.current?.collapse();
+        } else {
+          rightPanelRef.current?.expand();
+          rightPanelRef.current?.resize(getEffectiveRightWidthPx(next));
+        }
+        chartPanelRef.current?.resize(`${getEffectiveChartSplitPct(next)}%`);
+      }
+    },
+    [isXlViewport]
+  );
+
+  const handleResetLeftWidth = useCallback(() => {
+    leftPanelRef.current?.expand();
+    leftPanelRef.current?.resize(LEFT_SIDEBAR_EXPANDED_PX);
+    setSidebarLayout((prev) => ({
+      ...prev,
+      leftCollapsed: false,
+      leftWidthPx: LEFT_SIDEBAR_EXPANDED_PX,
+    }));
+  }, []);
+
+  const handleResetRightWidth = useCallback(() => {
+    rightPanelRef.current?.expand();
+    rightPanelRef.current?.resize(RIGHT_SIDEBAR_EXPANDED_PX);
+    setSidebarLayout((prev) => ({
+      ...prev,
+      rightCollapsed: false,
+      rightWidthPx: RIGHT_SIDEBAR_EXPANDED_PX,
+    }));
+  }, []);
+
+  const handleResetChartSplit = useCallback(() => {
+    chartPanelRef.current?.resize(`${DEFAULT_CHART_SPLIT_PCT}%`);
+    setSidebarLayout((prev) => ({
+      ...prev,
+      chartSplitPct: DEFAULT_CHART_SPLIT_PCT,
+    }));
+  }, []);
+
+  const handleChangeImmersiveRightWidthPx = useCallback((px: number) => {
+    setSidebarLayout((prev) =>
+      prev.immersiveRightWidthPx === px ? prev : { ...prev, immersiveRightWidthPx: px }
+    );
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!e.altKey || e.metaKey || e.ctrlKey) return;
       if (e.key === '[') {
         e.preventDefault();
-        setSidebarLayout((prev) => toggleSidebarSide(prev, 'left'));
+        handleToggleSidebar('left');
       } else if (e.key === ']') {
         e.preventDefault();
-        setSidebarLayout((prev) => toggleSidebarSide(prev, 'right'));
+        if (immersiveMode) {
+          setImmersiveRightPanel((prev) => (prev ? null : rightDockTab));
+        } else {
+          handleToggleSidebar('right');
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+  }, [immersiveMode, rightDockTab, handleToggleSidebar]);
+
+  const openRightDockTab = useCallback(
+    (tab: 'order' | 'radar') => {
+      setRightDockTab(tab);
+      setMobileSection(tab === 'radar' ? 'radar' : 'order');
+      setSidebarLayout((prev) => {
+        if (!prev.rightCollapsed) return prev;
+        if (isXlViewport && !immersiveMode) {
+          rightPanelRef.current?.expand();
+          rightPanelRef.current?.resize(getEffectiveRightWidthPx(prev));
+        }
+        return { ...prev, rightCollapsed: false };
+      });
+      if (immersiveMode) {
+        setImmersiveRightPanel(tab);
+      }
+    },
+    [immersiveMode, isXlViewport]
+  );
+
+  const handleToggleImmersivePanel = useCallback((panel: 'order' | 'radar') => {
+    setImmersiveRightPanel((cur) => {
+      if (cur === panel) return null;
+      setRightDockTab(panel);
+      return panel;
+    });
   }, []);
 
-  const handleToggleSidebar = useCallback((side: 'left' | 'right') => {
-    setSidebarLayout((prev) => toggleSidebarSide(prev, side));
-  }, []);
-
-  const openRightDockTab = useCallback((tab: 'order' | 'radar') => {
-    setRightDockTab(tab);
-    setMobileSection(tab === 'radar' ? 'radar' : 'order');
-    setSidebarLayout((prev) => (prev.rightCollapsed ? { ...prev, rightCollapsed: false } : prev));
+  const handleSelectImmersivePanel = useCallback((panel: 'order' | 'radar') => {
+    setRightDockTab(panel);
+    setImmersiveRightPanel(panel);
   }, []);
 
   // Automated Multi-Symbol Strategy Radar + Interactive Price Alerts state
@@ -949,17 +1133,37 @@ export function MarketTerminalView({
     [compatibleAdapters, activeExchange, meta.defaultVenue, executionStatus, workspaceMode]
   );
 
-  // When trading a .US ticker via Binance in LIVE mode, automatically switch to FUTURES (TradFi USDT-M perp)
+  // When entering a .US ticker via Binance in LIVE mode, default once to FUTURES (TradFi USDT-M perp)
+  // without silently snapping back if the user explicitly clicks 现货 (Spot) to inspect Spot options.
+  const lastBinanceTradFiAutoKeyRef = useRef<string>('');
   useEffect(() => {
-    if (
+    const isBinanceTradFiContext =
       effectiveExecutionMode === 'LIVE' &&
       effectiveVenueId === 'binance' &&
-      isBinanceTradFiUsSymbol(activeSymbol) &&
-      orderMarketType !== 'FUTURES'
-    ) {
-      setOrderMarketType('FUTURES');
+      isBinanceTradFiUsSymbol(activeSymbol);
+    const ctxKey = `${effectiveExecutionMode}|${effectiveVenueId}|${activeSymbol}`;
+    if (isBinanceTradFiContext) {
+      if (lastBinanceTradFiAutoKeyRef.current !== ctxKey) {
+        lastBinanceTradFiAutoKeyRef.current = ctxKey;
+        setOrderMarketType('FUTURES');
+      }
+    } else {
+      lastBinanceTradFiAutoKeyRef.current = '';
     }
-  }, [effectiveExecutionMode, effectiveVenueId, activeSymbol, orderMarketType]);
+  }, [effectiveExecutionMode, effectiveVenueId, activeSymbol]);
+
+  const isBinanceLiveUsEquity =
+    effectiveExecutionMode === 'LIVE' &&
+    effectiveVenueId === 'binance' &&
+    isBinanceTradFiUsSymbol(activeSymbol);
+  const binanceTokenizedSpotAlternative = useMemo(
+    () => resolveBinanceTokenizedSpotAlternative(activeSymbol),
+    [activeSymbol]
+  );
+  const usEquitySpotBroker = useMemo(
+    () => compatibleAdapters.find((a) => a.id !== 'binance' && a.id !== 'paper') ?? null,
+    [compatibleAdapters]
+  );
 
   const supportsFuturesTicket =
     isPerpetualSymbol(activeSymbol) ||
@@ -1175,33 +1379,53 @@ export function MarketTerminalView({
     useState<DerivativesSentimentSnapshot | null>(null);
   const [loadingDerivatives, setLoadingDerivatives] = useState(false);
   const [macroBlackoutActive, setMacroBlackoutActive] = useState(false);
+  const derivativesReqSeqRef = useRef<number>(0);
+  const derivativesAbortRef = useRef<AbortController | null>(null);
 
   const fetchDerivativesNow = useCallback(
     async (refresh = false) => {
+      if (derivativesAbortRef.current) {
+        derivativesAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      derivativesAbortRef.current = controller;
+      const reqId = ++derivativesReqSeqRef.current;
+      const targetSym = activeSymbol;
       setLoadingDerivatives(true);
       try {
         const res = await fetch(
-          `/api/market/derivatives?symbol=${encodeURIComponent(activeSymbol)}${refresh ? '&refresh=1' : ''}`
+          `/api/market/derivatives?symbol=${encodeURIComponent(targetSym)}${refresh ? '&refresh=1' : ''}`,
+          { signal: controller.signal }
         );
-        if (res.ok) {
+        if (res.ok && !controller.signal.aborted && reqId === derivativesReqSeqRef.current) {
           const data = (await res.json()) as DerivativesSentimentSnapshot;
-          setDerivativesSnapshot(data);
+          if (!controller.signal.aborted && reqId === derivativesReqSeqRef.current) {
+            setDerivativesSnapshot(data);
+          }
         }
       } catch {
         // Non-blocking public futures telemetry fetch
       } finally {
-        setLoadingDerivatives(false);
+        if (reqId === derivativesReqSeqRef.current) {
+          setLoadingDerivatives(false);
+        }
       }
     },
     [activeSymbol]
   );
 
   useEffect(() => {
+    setDerivativesSnapshot(null);
     void fetchDerivativesNow(false);
     const timer = window.setInterval(() => {
       void fetchDerivativesNow(false);
     }, 30_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      if (derivativesAbortRef.current) {
+        derivativesAbortRef.current.abort();
+      }
+    };
   }, [fetchDerivativesNow]);
 
   // Unified underlying US/HK stock anchor + live underlying equity quote for Binance tokenized stocks & stock perps
@@ -1767,6 +1991,7 @@ export function MarketTerminalView({
       onSelectSymbol(sym);
       setOrderMarketType(isPerpetualSymbol(sym) ? 'FUTURES' : 'SPOT');
       setInspectedCandleTime(null);
+      setSelectedEventId(null);
       setSelectedRegion(null);
       setBrushMode(false);
       setPinnedPriceLevel(null);
@@ -1803,6 +2028,7 @@ export function MarketTerminalView({
         setFuturesAction('OPEN_LONG');
       }
       setInspectedCandleTime(null);
+      setSelectedEventId(null);
       setSelectedRegion(null);
       setBrushMode(false);
       setPinnedPriceLevel(null);
@@ -2294,7 +2520,7 @@ export function MarketTerminalView({
         wallet: walletBalancesContext,
         requestedMarketType: prefill.marketType,
         currentMarketType: effectiveMarketType,
-        allowFuturesAutoRoute: prefill.allowFuturesAutoRoute ?? true,
+        allowFuturesAutoRoute: prefill.allowFuturesAutoRoute ?? false,
         supportsFutures: targetSupportsFutures,
         side: prefill.side,
         requestedFuturesAction: prefill.futuresAction,
@@ -2376,6 +2602,9 @@ export function MarketTerminalView({
       });
       setRightDockTab('order');
       setMobileSection('order');
+      if (immersiveMode) {
+        setImmersiveRightPanel('order');
+      }
       setFeedback(null);
     },
     [
@@ -2387,6 +2616,7 @@ export function MarketTerminalView({
       isLiveWorkspace,
       futuresLeverage,
       handleSelectSymbolWithDefaultQty,
+      immersiveMode,
       liveAccountSnapshot,
       onSelectTimeframe,
       positions,
@@ -3086,7 +3316,7 @@ export function MarketTerminalView({
         actionability: p.actionability ?? 'ACTIONABLE',
         badge: 'Agent 预填（待复核）',
         reason: p.reason,
-        allowFuturesAutoRoute: true,
+        allowFuturesAutoRoute: false,
       });
       openRightDockTab('order');
     } else if (directive.type === 'CREATE_SMART_ALERT') {
@@ -3238,6 +3468,10 @@ export function MarketTerminalView({
       }
 
       if (e.key === 'Escape') {
+        if (strategyDrawerOpen) {
+          setStrategyDrawerOpen(false);
+          return;
+        }
         if (indicatorModalOpen) {
           setIndicatorModalOpen(false);
           return;
@@ -3248,6 +3482,10 @@ export function MarketTerminalView({
         }
         if (quickSwitcherOpen) {
           setQuickSwitcherOpen(false);
+          return;
+        }
+        if (immersiveMode && immersiveRightPanel !== null) {
+          setImmersiveRightPanel(null);
           return;
         }
         if (immersiveMode) {
@@ -3297,8 +3535,10 @@ export function MarketTerminalView({
   }, [
     quickSwitcherOpen,
     indicatorModalOpen,
+    strategyDrawerOpen,
     brushMode,
     immersiveMode,
+    immersiveRightPanel,
     handleCycleSymbol,
     onSelectTimeframe,
   ]);
@@ -3343,6 +3583,393 @@ export function MarketTerminalView({
     setFeedback(null);
   };
 
+  // Batch 1: Live symbol scenario decision (always matches activeSymbol's price scale)
+  const liveSymbolScenarioDecision = useMemo<ScenarioDecisionSnapshot>(() => {
+    const matchingSig = (radarResult?.signals ?? []).find((s) => s.symbol === activeSymbol);
+    const dir: 'LONG' | 'SHORT' =
+      matchingSig?.tradeSetup?.direction === 'SELL' ? 'SHORT' : 'LONG';
+    const baseEntry = matchingSig?.tradeSetup?.entryPrice ?? currentPrice;
+    const zoneLow = Number((baseEntry * (dir === 'LONG' ? 0.995 : 0.998)).toFixed(meta.precision));
+    const zoneHigh = Number((baseEntry * (dir === 'LONG' ? 1.002 : 1.005)).toFixed(meta.precision));
+    const sl =
+      matchingSig?.tradeSetup?.stopLossPrice ??
+      Number((baseEntry * (dir === 'LONG' ? 0.98 : 1.02)).toFixed(meta.precision));
+    const tp1 =
+      matchingSig?.tradeSetup?.tp1Price ??
+      matchingSig?.tradeSetup?.targetPrice ??
+      Number((baseEntry * (dir === 'LONG' ? 1.06 : 0.94)).toFixed(meta.precision));
+    return evaluateScenarioDecision({
+      symbol: activeSymbol,
+      holdingIntent: scenarioHoldingIntent,
+      direction: dir,
+      style: scenarioStyle,
+      decisionTimeframe: scenarioHoldingIntent === 'SWING' ? '4h' : '1h',
+      triggerTimeframe: scenarioHoldingIntent === 'SWING' ? '1h' : '5m',
+      chartTimeframe: activeTimeframe,
+      candles,
+      currentPrice,
+      planZoneLow: zoneLow,
+      planZoneHigh: zoneHigh,
+      stopLossPrice: sl,
+      tp1Price: tp1,
+      hasOpenPosition: activeWalletHoldingQty > 1e-8,
+      nowSec: Math.floor(Date.now() / 1000),
+      quoteUpdatedAtSec: Math.floor(Date.now() / 1000),
+      isSyntheticDemo: false,
+    });
+  }, [
+    scenarioHoldingIntent,
+    scenarioStyle,
+    activeTimeframe,
+    candles,
+    radarResult?.signals,
+    activeSymbol,
+    currentPrice,
+    meta.precision,
+    activeWalletHoldingQty,
+  ]);
+
+  // Batch 1: Single canonical ScenarioDecisionSnapshot shared across Radar, K-Line sidebar & Immersive dock
+  const activeScenarioDecision = useMemo<ScenarioDecisionSnapshot>(() => {
+    if (scenarioDemoCaseId !== 'LIVE_CALC') {
+      const demo = BATCH1_SYNTHETIC_DECISION_CASES.find((c) => c.id === scenarioDemoCaseId);
+      if (demo) {
+        const base = demo.decision;
+        return evaluateScenarioDecision({
+          instrumentKey: base.instrumentKey,
+          symbol: base.symbol,
+          holdingIntent: scenarioHoldingIntent,
+          direction: base.direction,
+          style: scenarioStyle,
+          decisionTimeframe: base.decisionTimeframe,
+          triggerTimeframe: base.triggerTimeframe,
+          chartTimeframe: activeTimeframe,
+          candles: makeDemoCandles(base.currentPrice),
+          currentPrice: base.currentPrice,
+          supportLevel: base.status === 'INVALIDATED' ? 100 : base.plan.zoneLow,
+          planZoneLow: base.plan.zoneLow,
+          planZoneHigh: base.plan.zoneHigh,
+          stopLossPrice: base.plan.stopLossPrice,
+          tp1Price: base.plan.tp1Price,
+          triggerBarClose: base.status === 'INVALIDATED' ? 99.7 : base.currentPrice,
+          hasOpenPosition: base.allowExitAndProtection,
+          planId: base.planId,
+          planVersion: base.version,
+          nowSec: base.marketTimeUtcSec,
+          quoteUpdatedAtSec: base.marketTimeUtcSec,
+          isSyntheticDemo: true,
+        });
+      }
+    }
+    return liveSymbolScenarioDecision;
+  }, [
+    scenarioDemoCaseId,
+    scenarioHoldingIntent,
+    scenarioStyle,
+    activeTimeframe,
+    candles,
+    liveSymbolScenarioDecision,
+  ]);
+
+  // Order Preview binds to activeScenarioDecision when live-calculated OR when user prefilled/edited at the demo plan's scale
+  const orderPreviewDecision = useMemo<ScenarioDecisionSnapshot>(() => {
+    if (!activeScenarioDecision.isSyntheticDemo) return activeScenarioDecision;
+    const isPrefilledFromScenario = Boolean(
+      radarPrefill?.id && radarPrefill.id === activeScenarioDecision.decisionId
+    );
+    const limitNum = Number(limitPriceInput);
+    const refPx = activeScenarioDecision.plan.referenceEntryPrice;
+    const limitNearDemoScale =
+      orderType === 'LIMIT' &&
+      Number.isFinite(limitNum) &&
+      limitNum > 0 &&
+      refPx > 0 &&
+      Math.abs(limitNum - refPx) / refPx < 0.5;
+    if (isPrefilledFromScenario || limitNearDemoScale) {
+      return activeScenarioDecision;
+    }
+    return liveSymbolScenarioDecision;
+  }, [
+    activeScenarioDecision,
+    liveSymbolScenarioDecision,
+    radarPrefill?.id,
+    orderType,
+    limitPriceInput,
+  ]);
+
+  // Live Order Preview deviation evaluation (NEVER moves SL/TP when entry changes!)
+  const orderDeviationEvaluation = useMemo(() => {
+    const proposedPx =
+      orderType === 'LIMIT' && Number.isFinite(Number(limitPriceInput)) && Number(limitPriceInput) > 0
+        ? Number(limitPriceInput)
+        : effectivePrice;
+    const planGeometry = {
+      ...orderPreviewDecision.plan,
+      stopLossPrice:
+        tpSlEnabled && parsedStopLoss && parsedStopLoss > 0
+          ? parsedStopLoss
+          : orderPreviewDecision.plan.stopLossPrice,
+      tp1Price:
+        tpSlEnabled && parsedTakeProfit && parsedTakeProfit > 0
+          ? parsedTakeProfit
+          : orderPreviewDecision.plan.tp1Price,
+    };
+    return evaluateEntryDeviation({
+      plan: planGeometry,
+      proposedEntryPrice: proposedPx,
+      quantity: Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : undefined,
+      contractMultiplier: meta.contractMultiplier,
+      lotSize: meta.lotSize,
+      feeRate: effectiveMarketType === 'FUTURES' ? 0.0005 : 0.001,
+      slippageBps: 5,
+    });
+  }, [
+    orderType,
+    limitPriceInput,
+    effectivePrice,
+    orderPreviewDecision.plan,
+    tpSlEnabled,
+    parsedStopLoss,
+    parsedTakeProfit,
+    parsedQty,
+    meta.contractMultiplier,
+    meta.lotSize,
+    effectiveMarketType,
+  ]);
+
+  const handleSwitchOrderMarketType = useCallback(
+    (nextType: MarketType) => {
+      const check = validateProductSelectionChange({
+        requestedMarketType: nextType,
+        currentMarketType: effectiveMarketType,
+        spotAvailableUsd: getActiveWalletAvailableUsd(walletBalancesContext, 'SPOT'),
+        futuresAvailableUsd: getActiveWalletAvailableUsd(walletBalancesContext, 'FUTURES'),
+        requiredNotionalUsd: Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty * effectivePrice : 0,
+        hasActiveDraft: Boolean(radarPrefill || limitPriceInput || stopLossInput || takeProfitInput),
+      });
+      setOrderMarketType(check.resolvedMarketType);
+      if (check.mustInvalidateStaleDraft) {
+        setRadarPrefill(null);
+        setLimitPriceInput('');
+        setStopLossInput('');
+        setTakeProfitInput('');
+        setTpSlEnabled(false);
+        setOrderDeviationIntent('UNSPECIFIED');
+        setIndependentIdeaMode(false);
+        setFeedback(check.notice ? { ok: true, text: check.notice } : null);
+      } else {
+        setFeedback(null);
+      }
+    },
+    [
+      effectiveMarketType,
+      walletBalancesContext,
+      parsedQty,
+      effectivePrice,
+      radarPrefill,
+      limitPriceInput,
+      stopLossInput,
+      takeProfitInput,
+    ]
+  );
+
+  const handleHighlightScenarioZone = useCallback(
+    (dec: ScenarioDecisionSnapshot) => {
+      handleProjectPlan({
+        id: dec.decisionId,
+        symbol: activeSymbol,
+        timeframe: dec.chartTimeframe,
+        direction: dec.direction,
+        title: `${dec.scenarioLabel} · ${dec.actionHeadline}`,
+        convictionScore: dec.status === 'IN_PLAN_ZONE' ? 82 : 64,
+        entryPrice: dec.plan.referenceEntryPrice,
+        stopLossPrice: dec.plan.stopLossPrice,
+        tp1Price: dec.plan.tp1Price,
+        targetPrice: dec.plan.tp1Price,
+        cancelIfPriceExceeds: dec.plan.stopLossPrice,
+        riskRewardRatio: dec.deviationSummary?.originalRr ?? 3,
+        tag: `原计划区 ${dec.plan.zoneLow}–${dec.plan.zoneHigh}`,
+      });
+    },
+    [activeSymbol, handleProjectPlan]
+  );
+
+  const handleCreateScenarioReturnAlert = useCallback(
+    (dec: ScenarioDecisionSnapshot) => {
+      if (!dec.canCreateEntryAlert) return;
+      const targetPrice = dec.direction === 'LONG' ? dec.plan.zoneHigh : dec.plan.zoneLow;
+      handleAddPriceAlert({
+        symbol: activeSymbol,
+        targetPrice,
+        condition: dec.direction === 'LONG' ? 'BELOW' : 'ABOVE',
+        label: `回到计划区 (${dec.plan.zoneLow}–${dec.plan.zoneHigh})`,
+        source: 'RADAR_PLAN',
+      });
+    },
+    [activeSymbol, handleAddPriceAlert]
+  );
+
+  const handlePrefillFromScenarioDecision = useCallback(
+    (dec: ScenarioDecisionSnapshot, asIndependentIdea = false) => {
+      if (dec.status === 'INVALIDATED') {
+        setFeedback({ ok: false, text: '该场景计划已作废，禁止预填新开仓委托。' });
+        return;
+      }
+      setOrderType('LIMIT');
+      setLimitPriceInput(
+        String(asIndependentIdea ? dec.currentPrice : dec.plan.referenceEntryPrice)
+      );
+      setTpSlEnabled(true);
+      setStopLossInput(String(dec.plan.stopLossPrice));
+      setTakeProfitInput(String(dec.plan.tp1Price));
+      setIndependentIdeaMode(asIndependentIdea);
+      setOrderDeviationIntent(asIndependentIdea ? 'INDEPENDENT_IDEA' : 'FOLLOW_PLAN');
+      setRadarPrefill({
+        id: dec.decisionId,
+        symbol: activeSymbol,
+        timeframe: dec.decisionTimeframe,
+        side: dec.direction === 'SHORT' ? 'SELL' : 'BUY',
+        orderType: 'LIMIT',
+        limitPrice: asIndependentIdea ? dec.currentPrice : dec.plan.referenceEntryPrice,
+        stopLossPrice: dec.plan.stopLossPrice,
+        takeProfitPrice: dec.plan.tp1Price,
+        actionability: 'ACTIONABLE',
+        badge: asIndependentIdea
+          ? '独立新想法（分开记账）'
+          : `${dec.scenarioLabel} · 按原计划`,
+        reason: dec.oneLineConclusion,
+        allowFuturesAutoRoute: false,
+      });
+      openRightDockTab('order');
+    },
+    [activeSymbol, openRightDockTab]
+  );
+
+  const handleSavePostHocAnnotation = useCallback(
+    (roundId: string, ann: { userIntent: UserDecisionIntent; note: string }) => {
+      setBatch1ReviewState((prev) => {
+        const list = prev.postHocByRoundId[roundId] ?? [];
+        const nextAnn: PostHocAnnotation = {
+          annotationId: `PHA-${roundId}-${list.length + 1}-${Date.now()}`,
+          annotatedAtSec: Math.floor(Date.now() / 1000),
+          isPostHocAnnotation: true,
+          userIntent: ann.userIntent,
+          note: ann.note,
+        };
+        const next: StoredBatch1ReviewState = {
+          ...prev,
+          postHocByRoundId: {
+            ...prev.postHocByRoundId,
+            [roundId]: [...list, nextAnn],
+          },
+        };
+        saveBatch1ReviewState(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const localReviewDataset = useMemo<Batch1ReviewDataset>(
+    () => ({
+      positionMode: 'ONE_WAY',
+      fills: batch1ReviewState.paperFills,
+      planSimulations: [],
+      feeBasisNote: '本地模拟盘成交归档（含估算手续费，与实盘账户完全隔离）。',
+      windowLabel: '本地模拟账本（quantdesk_decision_review_v1）',
+    }),
+    [batch1ReviewState.paperFills]
+  );
+
+  const recordLocalPaperFillForReview = useCallback(
+    (params: {
+      orderId: string;
+      symbol: SymbolId;
+      side: 'BUY' | 'SELL';
+      direction: 'LONG' | 'SHORT';
+      orderType: 'MARKET' | 'LIMIT';
+      submittedPrice: number;
+      fillPrice: number;
+      quantity: number;
+      stopLossPrice?: number;
+      takeProfitPrice?: number;
+    }) => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const isIndep = independentIdeaMode || orderDeviationIntent === 'INDEPENDENT_IDEA';
+      const attr = createFourFactLedgerRecord({
+        planId: isIndep ? null : activeScenarioDecision.planId,
+        planVersion: isIndep ? null : activeScenarioDecision.version,
+        orderId: params.orderId,
+        tradeIds: [`PAPER-TRD-${params.orderId}`],
+        instrumentKey: `${effectiveVenueId.toUpperCase()}:${params.symbol}`,
+        direction: params.direction,
+        ideaOrigin: isIndep ? 'PERSONAL_PLAN' : 'SYSTEM_SCENARIO',
+        executionMethod: 'PAPER_SIM',
+        userIntent: isIndep ? 'INDEPENDENT_IDEA' : orderDeviationIntent,
+        snapshotA: isIndep
+          ? null
+          : {
+              frozenAtSec: activeScenarioDecision.marketTimeUtcSec,
+              scenarioLabel: activeScenarioDecision.scenarioLabel,
+              zoneLow: activeScenarioDecision.plan.zoneLow,
+              zoneHigh: activeScenarioDecision.plan.zoneHigh,
+              referenceEntryPrice: activeScenarioDecision.plan.referenceEntryPrice,
+              stopLossPrice: activeScenarioDecision.plan.stopLossPrice,
+              tp1Price: activeScenarioDecision.plan.tp1Price,
+              plannedRr: activeScenarioDecision.deviationSummary?.originalRr ?? null,
+              version: activeScenarioDecision.version,
+            },
+        snapshotB: {
+          confirmedAtSec: nowSec,
+          submittedPrice: params.submittedPrice,
+          orderType: params.orderType,
+          quantity: params.quantity,
+          stopLossPrice: params.stopLossPrice ?? null,
+          tp1Price: params.takeProfitPrice ?? null,
+          priceAtDecision: currentPrice,
+          explicitIntent: isIndep ? 'INDEPENDENT_IDEA' : orderDeviationIntent,
+          independentIdeaOfPlanId: isIndep ? activeScenarioDecision.planId : undefined,
+        },
+        snapshotC: {
+          reportedAtSec: nowSec,
+          avgFillPrice: params.fillPrice,
+          filledQuantity: params.quantity,
+          feeUsd: Number((params.fillPrice * params.quantity * 0.0005).toFixed(4)),
+          protectionStatus: params.stopLossPrice ? 'VERIFIED' : 'UNVERIFIED',
+          protectedQty: params.stopLossPrice ? params.quantity : 0,
+        },
+      });
+      const fill: RawPositionFillInput = {
+        tradeId: `PAPER-TRD-${params.orderId}`,
+        orderId: params.orderId,
+        instrumentKey: `${effectiveVenueId.toUpperCase()}:${params.symbol}`,
+        side: params.side,
+        price: params.fillPrice,
+        quantity: params.quantity,
+        feeUsd: Number((params.fillPrice * params.quantity * 0.0005).toFixed(4)),
+        timestampSec: nowSec,
+        planId: attr.planId,
+        planVersion: attr.planVersion,
+        attribution: attr,
+      };
+      setBatch1ReviewState((prev) => {
+        const next: StoredBatch1ReviewState = {
+          ...prev,
+          paperFills: [...prev.paperFills, fill],
+        };
+        saveBatch1ReviewState(next);
+        return next;
+      });
+    },
+    [
+      independentIdeaMode,
+      orderDeviationIntent,
+      activeScenarioDecision,
+      effectiveVenueId,
+      currentPrice,
+    ]
+  );
+
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     const boundary = validateWorkspaceOrderBoundary({
@@ -3352,6 +3979,18 @@ export function MarketTerminalView({
     });
     if (!boundary.ok) {
       setFeedback({ ok: false, text: boundary.reason ?? '执行模式与当前工作区隔离规则冲突' });
+      return;
+    }
+    if (isBinanceLiveUsEquity && effectiveMarketType === 'SPOT') {
+      const tradFiSym = mapToBinanceFuturesSymbol(activeSymbol);
+      const tokenHint = binanceTokenizedSpotAlternative
+        ? `、切换币安代币化现货 (${binanceTokenizedSpotAlternative})`
+        : '';
+      const brokerHint = usEquitySpotBroker ? `或改用 ${usEquitySpotBroker.name} 买正股` : '或改用美股券商买正股';
+      setFeedback({
+        ok: false,
+        text: `币安通道对 ${activeSymbol} 仅支持 U本位美股永续 (${tradFiSym})，不支持直接下美股正股现货。请点上方「切回永续合约」${tokenHint}${brokerHint}。`,
+      });
       return;
     }
     if (tpSlValidation && !tpSlValidation.valid) {
@@ -3626,6 +4265,20 @@ export function MarketTerminalView({
         provenance: singleProv.provenance,
       });
       const isProtectionFailed = Boolean(res.protectionFailed);
+      if (effectiveExecutionMode === 'PAPER' && res.approved) {
+        recordLocalPaperFillForReview({
+          orderId: res.exchangeOrderId ?? singleProv.clientOrderId,
+          symbol: activeSymbol,
+          side: effectiveTicketSide,
+          direction: positionSideForProvenance,
+          orderType,
+          submittedPrice: effectivePrice,
+          fillPrice: res.orderPlan?.entryLegs?.[0]?.avgFillPrice ?? effectivePrice,
+          quantity: totalQty,
+          stopLossPrice: parsedStopLoss,
+          takeProfitPrice: parsedTakeProfit,
+        });
+      }
       setFeedback({
         ok: res.approved && !isProtectionFailed,
         severity: !res.approved || isProtectionFailed ? 'ERROR' : 'SUCCESS',
@@ -4277,17 +4930,12 @@ export function MarketTerminalView({
         </div>
       </div>
 
-      <div
-        data-testid="terminal-workbench-grid"
-        data-workspace-mode={workspaceMode}
-        data-left-collapsed={sidebarLayout.leftCollapsed ? 'true' : 'false'}
-        data-right-collapsed={sidebarLayout.rightCollapsed ? 'true' : 'false'}
-        style={{ '--qd-grid-cols': computeTerminalGridCols(sidebarLayout) } as CSSProperties}
-        className="qd-workbench-grid flex-1 min-h-0 xl:p-2.5 xl:gap-2.5"
-      >
-      {/* Left Multi-Asset Watchlist Rail (Collapsible with Sleek Icon Rail) */}
+      {(() => {
+      /* Left Multi-Asset Watchlist Rail (Collapsible & Resizable) */
+      const leftWatchlistAside = (
       <aside
-        className={`qd-panel xl:rounded-2xl overflow-hidden flex-col min-w-0 min-h-0 border-x-0 border-t-0 xl:border ${
+        data-testid="left-watchlist-pane"
+        className={`qd-panel xl:rounded-2xl overflow-hidden flex-col min-w-0 min-h-0 xl:h-full xl:w-full border-x-0 border-t-0 xl:border ${
           mobileSection === 'watchlist' ? 'flex' : 'hidden xl:flex'
         }`}
       >
@@ -4816,16 +5464,12 @@ export function MarketTerminalView({
           </motion.div>
         )}
       </aside>
+      );
 
-      {/* Center Main TradingView Chart + Unified Blotter */}
-      <section
-        className={`qd-panel xl:rounded-2xl overflow-hidden flex-col min-w-0 min-h-0 border-x-0 border-t-0 xl:border ${
-          mobileSection === 'chart' || mobileSection === 'blotter' ? 'flex' : 'hidden xl:flex'
-        }`}
-      >
-        {/* Instrument Header Bar with Quick Switcher & Immersive Mode Trigger */}
+      /* Instrument Header Bar with Quick Switcher & Immersive Mode Trigger */
+      const centerHeaderBar = (
         <div
-          className={`px-3 py-2 sm:px-4 sm:py-3 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex-wrap items-center justify-between gap-2 sm:gap-3 ${
+          className={`px-3 py-2 sm:px-4 sm:py-3 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0 ${
             mobileSection === 'chart' ? 'flex' : 'hidden xl:flex'
           }`}
         >
@@ -5083,12 +5727,19 @@ export function MarketTerminalView({
             </motion.button>
           </div>
         </div>
+      );
 
-        {/* TradingView Lightweight Charts Canvas + Dockable AI Chart Interpreter */}
+      /* TradingView Lightweight Charts Canvas + Dockable AI Chart Interpreter */
+      const centerChartBlock = (
         <div
-          className={`border-b border-[var(--qd-border)] ${
-            mobileSection === 'chart' ? 'block' : 'hidden xl:block'
-          }`}
+          data-testid="center-chart-pane"
+          className={
+            isXlViewport
+              ? 'flex-1 min-h-0 h-full flex flex-col overflow-hidden'
+              : `border-b border-[var(--qd-border)] ${
+                  mobileSection === 'chart' ? 'block' : 'hidden xl:block'
+                }`
+          }
         >
           <TradingViewChart
             candles={candles}
@@ -5168,8 +5819,11 @@ export function MarketTerminalView({
             }}
             precision={meta.precision}
             height={isMobileSm ? 320 : 440}
+            fillContainer={isXlViewport}
             isImmersive={immersiveMode}
             onToggleImmersive={() => setImmersiveMode((v) => !v)}
+            drawingsBySymbol={chartDrawingsBySymbol}
+            onChangeDrawingsBySymbol={handleChangeChartDrawings}
           />
 
           {/* Ergonomic Mobile Quick Buy/Sell Action Strip right below the chart */}
@@ -5203,15 +5857,22 @@ export function MarketTerminalView({
             </button>
           </div>
         </div>
+      );
 
-        {/* Bottom Unified Positions, Orders & Seeking Alpha Sentiment Blotter */}
+      /* Bottom Unified Positions, Orders & Seeking Alpha Sentiment Blotter */
+      const centerBlotterBlock = (
         <div
-          className={`flex-1 flex-col bg-[var(--qd-surface-alt)] min-h-[280px] ${
-            mobileSection === 'blotter' ? 'flex' : 'hidden xl:flex'
-          }`}
+          data-testid="center-blotter-pane"
+          className={
+            isXlViewport
+              ? 'flex flex-1 min-h-0 h-full flex-col bg-[var(--qd-surface-alt)] overflow-hidden border-t border-[var(--qd-border)]'
+              : `flex-1 flex-col bg-[var(--qd-surface-alt)] min-h-[280px] ${
+                  mobileSection === 'blotter' ? 'flex' : 'hidden xl:flex'
+                }`
+          }
         >
-          <div className="px-4 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex items-center justify-between gap-4 overflow-x-auto no-scrollbar">
-            <div className="flex items-center gap-5" role="tablist">
+          <div className="px-3 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex items-center justify-between gap-2 shrink-0 min-w-0">
+            <div className="flex items-center gap-3.5 overflow-x-auto no-scrollbar min-w-0 flex-1" role="tablist">
               {(
                 [
                   [
@@ -5298,13 +5959,71 @@ export function MarketTerminalView({
                           : '待同步'}
                 </span>
               )}
+              {isXlViewport && (
+                <div
+                  className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--qd-input-bg)] border border-[var(--qd-border)] shrink-0"
+                  role="group"
+                  aria-label="工作区布局比例预设"
+                  title="一键切换分区比例（也可直接拖拽分隔条微调，双击分隔条复原）"
+                >
+                  <LayoutPanelLeft className="h-3 w-3 text-[var(--qd-text-muted)] mx-1 shrink-0" />
+                  <button
+                    type="button"
+                    data-testid="layout-preset-balanced"
+                    onClick={() => handleApplyLayoutPreset('balanced')}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      isDefaultTerminalLayout(sidebarLayout)
+                        ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-2xs'
+                        : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                    }`}
+                  >
+                    均衡
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="layout-preset-chart-focus"
+                    onClick={() => handleApplyLayoutPreset('chart_focus')}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      sidebarLayout.leftCollapsed && getEffectiveChartSplitPct(sidebarLayout) >= 70
+                        ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-2xs'
+                        : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                    }`}
+                  >
+                    看图
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="layout-preset-order-wide"
+                    onClick={() => handleApplyLayoutPreset('order_wide')}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      !sidebarLayout.rightCollapsed && getEffectiveRightWidthPx(sidebarLayout) >= 420
+                        ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-2xs'
+                        : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                    }`}
+                  >
+                    宽右栏
+                  </button>
+                  {!isDefaultTerminalLayout(sidebarLayout) && (
+                    <button
+                      type="button"
+                      data-testid="layout-reset-btn"
+                      onClick={() => handleApplyLayoutPreset('balanced')}
+                      aria-label="重置所有分区比例为默认"
+                      title="重置所有分区比例为默认"
+                      className="p-0.5 rounded text-[var(--qd-accent-text)] hover:bg-[var(--qd-surface-hover)] transition-colors cursor-pointer"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              )}
               <span className="text-[11px] text-[var(--qd-text-muted)] hidden 2xl:inline whitespace-nowrap">
-                Alt+[ / Alt+] 收起侧栏 · 策略仅提醒不实盘
+                拖拽分隔条调比例 · Alt+[ / ] 收起侧栏
               </span>
             </div>
           </div>
 
-          <div className="overflow-x-auto flex-1">
+          <div className="overflow-auto flex-1 min-h-0">
 
             {blotterTab === 'alerts' && (
               <div className="p-4 space-y-3" data-testid="study-alerts-panel">
@@ -7045,6 +7764,9 @@ export function MarketTerminalView({
                   onSelectSymbol={handleSelectSymbolWithDefaultQty}
                   orderPlans={orderPlans}
                   onInspectPlan={(plan) => setInspectedPlan(plan)}
+                  localReviewDataset={localReviewDataset}
+                  postHocByRoundId={batch1ReviewState.postHocByRoundId}
+                  onSavePostHocAnnotation={handleSavePostHocAnnotation}
                 />
               </div>
             )}
@@ -7091,15 +7813,17 @@ export function MarketTerminalView({
             )}
           </div>
         </div>
-      </section>
+      );
 
-      {/* Unified Right-Side Workspace Dock: 委托下单 | 盯盘 & 🔔 (Collapsible with Sleek Rail) */}
+      /* Unified Right-Side Workspace Dock: 委托下单 | 盯盘 & 🔔 (Collapsible & Resizable) */
+      const rightDockAside = (
       <aside
-        className={`qd-panel xl:rounded-2xl overflow-hidden flex-col min-h-0 min-w-0 border-x-0 border-b-0 xl:border ${
+        data-testid="right-dock-pane"
+        className={`qd-panel xl:rounded-2xl overflow-hidden flex-col min-h-0 min-w-0 xl:h-full xl:w-full border-x-0 border-b-0 xl:border ${
           mobileSection === 'order' || mobileSection === 'radar' ? 'flex' : 'hidden xl:flex'
         }`}
       >
-        {sidebarLayout.rightCollapsed && isXlViewport ? (
+        {sidebarLayout.rightCollapsed && isXlViewport && !(immersiveMode && immersiveRightPanel !== null) ? (
           <motion.div
             key="right-rail-collapsed"
             data-testid="right-sidebar-rail"
@@ -7230,7 +7954,9 @@ export function MarketTerminalView({
               </motion.button>
             </div>
 
-            <AnimatePresence mode="wait" initial={false}>
+            {(() => {
+              const rightDockBody = (
+                <AnimatePresence mode="wait" initial={false}>
               {rightDockTab === 'radar' ? (
                 <motion.div
                   key="dock-pane-radar"
@@ -7292,6 +8018,20 @@ export function MarketTerminalView({
                     cancelingOrderId={cancelingId}
                     onJumpToSymbol={handleSelectSymbolWithDefaultQty}
                     onTriggerStudyReminder={handleTriggerStudyReminder}
+                    scenarioDecision={activeScenarioDecision}
+                    selectedDemoCaseId={scenarioDemoCaseId}
+                    onSelectDemoCaseId={setScenarioDemoCaseId}
+                    selectedScenarioStyle={scenarioStyle}
+                    onSelectScenarioStyle={setScenarioStyle}
+                    scenarioHoldingIntent={scenarioHoldingIntent}
+                    onSelectScenarioHoldingIntent={setScenarioHoldingIntent}
+                    onHighlightScenarioZone={handleHighlightScenarioZone}
+                    onCreateScenarioReturnAlert={handleCreateScenarioReturnAlert}
+                    onPrefillFromScenarioDecision={handlePrefillFromScenarioDecision}
+                    onOpenScenarioExitProtection={() => {
+                      setBlotterTab('positions');
+                      openRightDockTab('order');
+                    }}
                   />
                 </motion.div>
               ) : (
@@ -7486,22 +8226,6 @@ export function MarketTerminalView({
                         ? ' · 统一账户 (PAPI)'
                         : ''}
                     </div>
-                    {effectiveVenueId === 'binance' &&
-                      isBinanceTradFiUsSymbol(activeSymbol) &&
-                      effectiveMarketType === 'SPOT' && (
-                        <div className="pt-1 flex items-center justify-between gap-2 text-[var(--qd-warn)]">
-                          <span>
-                            Binance 美股需走 U本位永续 ({mapToBinanceFuturesSymbol(activeSymbol)})
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setOrderMarketType('FUTURES')}
-                            className="px-2 py-0.5 rounded-md border border-[var(--qd-accent)]/45 bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)] font-medium shrink-0 cursor-pointer"
-                          >
-                            切合约
-                          </button>
-                        </div>
-                      )}
                   </>
                 )}
               </div>
@@ -7514,7 +8238,11 @@ export function MarketTerminalView({
               <div className="flex items-center justify-between text-xs">
                 <span className="text-[var(--qd-text-secondary)] font-medium">交易类型</span>
                 <span className="text-[11px] font-mono text-[var(--qd-text-muted)]">
-                  {effectiveMarketType === 'FUTURES' ? 'U本位永续 · 双向持仓' : '现货全额'}
+                  {effectiveMarketType === 'FUTURES'
+                    ? 'U本位永续 · 双向持仓'
+                    : isBinanceLiveUsEquity
+                      ? '币安不支持 .US 正股现货'
+                      : '现货全额'}
                 </span>
               </div>
               <div
@@ -7525,9 +8253,13 @@ export function MarketTerminalView({
                 <button
                   type="button"
                   data-testid="market-type-spot"
+                  title={
+                    isBinanceLiveUsEquity
+                      ? '币安对 .US 美股仅开放 U本位永续，点击查看现货下单方式'
+                      : undefined
+                  }
                   onClick={() => {
-                    setOrderMarketType('SPOT');
-                    setFeedback(null);
+                    handleSwitchOrderMarketType('SPOT');
                   }}
                   className={`relative py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
                     effectiveMarketType === 'SPOT'
@@ -7544,8 +8276,7 @@ export function MarketTerminalView({
                   type="button"
                   data-testid="market-type-futures"
                   onClick={() => {
-                    setOrderMarketType('FUTURES');
-                    setFeedback(null);
+                    handleSwitchOrderMarketType('FUTURES');
                   }}
                   className={`relative py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
                     effectiveMarketType === 'FUTURES'
@@ -7562,6 +8293,60 @@ export function MarketTerminalView({
                   <span className="relative z-10">永续合约 · 做多/做空</span>
                 </button>
               </div>
+              {isBinanceLiveUsEquity && effectiveMarketType === 'SPOT' && (
+                <div
+                  data-testid="binance-us-spot-notice"
+                  className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed space-y-2"
+                >
+                  <div className="font-medium text-amber-600 dark:text-amber-300">
+                    币安通道不支持直接买 {activeSymbol} 正股现货
+                  </div>
+                  <p className="text-[var(--qd-text-secondary)]">
+                    币安对 <code className="font-mono text-[var(--qd-text)]">.US</code> 美股代码仅提供
+                    U本位美股永续（<code className="font-mono text-[var(--qd-text)]">{mapToBinanceFuturesSymbol(activeSymbol)}</code>
+                    ）。想用现货资金买入，请切换到代币化现货或美股券商通道：
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="binance-us-spot-switch-futures"
+                      onClick={() => {
+                        setOrderMarketType('FUTURES');
+                        setFeedback(null);
+                      }}
+                      className="px-2 py-1 rounded-lg border border-[var(--qd-accent)]/45 bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)] font-medium text-[11px] hover:opacity-90 cursor-pointer"
+                    >
+                      切回永续 ({mapToBinanceFuturesSymbol(activeSymbol)})
+                    </button>
+                    {binanceTokenizedSpotAlternative && (
+                      <button
+                        type="button"
+                        data-testid="binance-us-spot-switch-tokenized"
+                        onClick={() => {
+                          handleSelectSymbolWithDefaultQty(binanceTokenizedSpotAlternative);
+                        }}
+                        className="px-2 py-1 rounded-lg border border-[var(--qd-up)]/45 bg-[var(--qd-up-soft)] text-[var(--qd-up)] font-medium text-[11px] hover:opacity-90 cursor-pointer"
+                      >
+                        改买 {binanceTokenizedSpotAlternative} 币安现货
+                      </button>
+                    )}
+                    {usEquitySpotBroker && (
+                      <button
+                        type="button"
+                        data-testid="binance-us-spot-switch-broker"
+                        onClick={() => {
+                          onSelectExchange(usEquitySpotBroker.id);
+                          setOrderMarketType('SPOT');
+                          setFeedback(null);
+                        }}
+                        className="px-2 py-1 rounded-lg border border-[var(--qd-border)] bg-[var(--qd-surface)] text-[var(--qd-text)] font-medium text-[11px] hover:border-[var(--qd-accent)]/50 cursor-pointer"
+                      >
+                        切至 {usEquitySpotBroker.name} 买正股
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
               {/* Clickable Spot vs Futures Wallet Available Strip */}
               <div
                 data-testid="ticket-wallet-strip"
@@ -7570,8 +8355,7 @@ export function MarketTerminalView({
                 <button
                   type="button"
                   onClick={() => {
-                    setOrderMarketType('SPOT');
-                    setFeedback(null);
+                    handleSwitchOrderMarketType('SPOT');
                   }}
                   className={`px-2.5 py-1.5 rounded-xl border text-left transition-colors cursor-pointer ${
                     effectiveMarketType === 'SPOT'
@@ -7593,8 +8377,7 @@ export function MarketTerminalView({
                 <button
                   type="button"
                   onClick={() => {
-                    setOrderMarketType('FUTURES');
-                    setFeedback(null);
+                    handleSwitchOrderMarketType('FUTURES');
                   }}
                   className={`px-2.5 py-1.5 rounded-xl border text-left transition-colors cursor-pointer ${
                     effectiveMarketType === 'FUTURES'
@@ -7792,6 +8575,16 @@ export function MarketTerminalView({
               className="qd-input-surface w-full px-3 py-2 rounded-xl text-sm font-mono tabular-nums disabled:opacity-65"
             />
           </div>
+
+          {/* Batch 1: Low-distraction Entry Deviation Summary (reads same canonical decision object, NEVER silently moves SL/TP) */}
+          <OrderDeviationStrip
+            decision={orderPreviewDecision}
+            evaluation={orderDeviationEvaluation}
+            selectedIntent={orderDeviationIntent}
+            onSelectIntent={setOrderDeviationIntent}
+            independentIdeaMode={independentIdeaMode}
+            onToggleIndependentIdea={setIndependentIdeaMode}
+          />
 
           {/* Quantity */}
           <div className="space-y-1">
@@ -8960,9 +9753,196 @@ export function MarketTerminalView({
                 </motion.div>
               )}
             </AnimatePresence>
+              );
+              if (immersiveMode && immersiveRightPanel !== null && immersiveDockHost) {
+                return createPortal(rightDockBody, immersiveDockHost);
+              }
+              return sidebarLayout.rightCollapsed && isXlViewport ? null : rightDockBody;
+            })()}
           </motion.div>
         )}
       </aside>
+      );
+
+      if (isXlViewport) {
+        return (
+          <div
+            data-testid="terminal-workbench-grid"
+            data-workspace-mode={workspaceMode}
+            data-left-collapsed={sidebarLayout.leftCollapsed ? 'true' : 'false'}
+            data-right-collapsed={sidebarLayout.rightCollapsed ? 'true' : 'false'}
+            data-chart-split-pct={String(getEffectiveChartSplitPct(sidebarLayout))}
+            className={`w-full shrink-0 p-2.5 overflow-hidden ${
+              workspaceMode === 'PAPER'
+                ? 'h-[calc(100vh-96px)] max-h-[calc(100vh-96px)]'
+                : 'h-[calc(100vh-54px)] max-h-[calc(100vh-54px)]'
+            } min-h-[600px]`}
+          >
+            <Group orientation="horizontal" className="h-full w-full">
+              <Panel
+                id="watchlist"
+                panelRef={leftPanelRef}
+                collapsible
+                collapsedSize={LEFT_SIDEBAR_COLLAPSED_PX}
+                minSize={LEFT_SIDEBAR_MIN_PX}
+                maxSize={LEFT_SIDEBAR_MAX_PX}
+                defaultSize={
+                  initialSidebarLayoutRef.current.leftCollapsed
+                    ? LEFT_SIDEBAR_COLLAPSED_PX
+                    : getEffectiveLeftWidthPx(initialSidebarLayoutRef.current)
+                }
+                groupResizeBehavior="preserve-pixel-size"
+                onResize={(panelSize) => {
+                  const collapsed =
+                    leftPanelRef.current?.isCollapsed() ??
+                    panelSize.inPixels <= LEFT_SIDEBAR_COLLAPSED_PX + 12;
+                  setSidebarLayout((prev) => {
+                    if (collapsed) {
+                      return prev.leftCollapsed ? prev : { ...prev, leftCollapsed: true };
+                    }
+                    const nextPx = clampNumber(
+                      panelSize.inPixels,
+                      LEFT_SIDEBAR_MIN_PX,
+                      LEFT_SIDEBAR_MAX_PX,
+                      LEFT_SIDEBAR_EXPANDED_PX
+                    );
+                    if (!prev.leftCollapsed && prev.leftWidthPx === nextPx) return prev;
+                    return { ...prev, leftCollapsed: false, leftWidthPx: nextPx };
+                  });
+                }}
+                className="min-w-0 min-h-0 flex flex-col"
+              >
+                {leftWatchlistAside}
+              </Panel>
+
+              <ResizableSplitter
+                axis="horizontal"
+                id="splitter-left"
+                testId="splitter-left"
+                ariaLabel="拖拽调整左侧自选栏宽度"
+                title="拖拽调整左侧自选栏宽度 · 双击恢复默认"
+                onDoubleClick={handleResetLeftWidth}
+              />
+
+              <Panel id="center" minSize={460} className="min-w-0 min-h-0 flex flex-col">
+                <section className="qd-panel rounded-2xl overflow-hidden flex flex-col min-w-0 min-h-0 h-full border">
+                  {centerHeaderBar}
+                  <Group orientation="vertical" className="flex-1 min-h-0">
+                    <Panel
+                      id="chart"
+                      panelRef={chartPanelRef}
+                      defaultSize={`${getEffectiveChartSplitPct(initialSidebarLayoutRef.current)}%`}
+                      minSize={`${CHART_SPLIT_MIN_PCT}%`}
+                      maxSize={`${CHART_SPLIT_MAX_PCT}%`}
+                      onResize={(panelSize) => {
+                        const pct = clampNumber(
+                          panelSize.asPercentage,
+                          CHART_SPLIT_MIN_PCT,
+                          CHART_SPLIT_MAX_PCT,
+                          DEFAULT_CHART_SPLIT_PCT
+                        );
+                        setSidebarLayout((prev) =>
+                          prev.chartSplitPct === pct ? prev : { ...prev, chartSplitPct: pct }
+                        );
+                      }}
+                      className="min-h-0 flex flex-col"
+                    >
+                      {centerChartBlock}
+                    </Panel>
+
+                    <ResizableSplitter
+                      axis="vertical"
+                      id="splitter-chart-blotter"
+                      testId="splitter-chart-blotter"
+                      ariaLabel="拖拽调整 K 线图与底部持仓栏高度比例"
+                      title="拖拽调整 K 线图与底部持仓栏高度比例 · 双击恢复默认"
+                      onDoubleClick={handleResetChartSplit}
+                    />
+
+                    <Panel
+                      id="blotter"
+                      panelRef={blotterPanelRef}
+                      defaultSize={`${100 - getEffectiveChartSplitPct(initialSidebarLayoutRef.current)}%`}
+                      minSize={`${100 - CHART_SPLIT_MAX_PCT}%`}
+                      className="min-h-0 flex flex-col"
+                    >
+                      {centerBlotterBlock}
+                    </Panel>
+                  </Group>
+                </section>
+              </Panel>
+
+              <ResizableSplitter
+                axis="horizontal"
+                id="splitter-right"
+                testId="splitter-right"
+                ariaLabel="拖拽调整右侧下单与盯盘栏宽度"
+                title="拖拽调整右侧下单与盯盘栏宽度 · 双击恢复默认"
+                onDoubleClick={handleResetRightWidth}
+              />
+
+              <Panel
+                id="right-dock"
+                panelRef={rightPanelRef}
+                collapsible
+                collapsedSize={RIGHT_SIDEBAR_COLLAPSED_PX}
+                minSize={RIGHT_SIDEBAR_MIN_PX}
+                maxSize={RIGHT_SIDEBAR_MAX_PX}
+                defaultSize={
+                  initialSidebarLayoutRef.current.rightCollapsed
+                    ? RIGHT_SIDEBAR_COLLAPSED_PX
+                    : getEffectiveRightWidthPx(initialSidebarLayoutRef.current)
+                }
+                groupResizeBehavior="preserve-pixel-size"
+                onResize={(panelSize) => {
+                  const collapsed =
+                    rightPanelRef.current?.isCollapsed() ??
+                    panelSize.inPixels <= RIGHT_SIDEBAR_COLLAPSED_PX + 12;
+                  setSidebarLayout((prev) => {
+                    if (collapsed) {
+                      return prev.rightCollapsed ? prev : { ...prev, rightCollapsed: true };
+                    }
+                    const nextPx = clampNumber(
+                      panelSize.inPixels,
+                      RIGHT_SIDEBAR_MIN_PX,
+                      RIGHT_SIDEBAR_MAX_PX,
+                      RIGHT_SIDEBAR_EXPANDED_PX
+                    );
+                    if (!prev.rightCollapsed && prev.rightWidthPx === nextPx) return prev;
+                    return { ...prev, rightCollapsed: false, rightWidthPx: nextPx };
+                  });
+                }}
+                className="min-w-0 min-h-0 flex flex-col"
+              >
+                {rightDockAside}
+              </Panel>
+            </Group>
+          </div>
+        );
+      }
+
+      return (
+        <div
+          data-testid="terminal-workbench-grid"
+          data-workspace-mode={workspaceMode}
+          data-left-collapsed={sidebarLayout.leftCollapsed ? 'true' : 'false'}
+          data-right-collapsed={sidebarLayout.rightCollapsed ? 'true' : 'false'}
+          className="qd-workbench-grid flex-1 min-h-0"
+        >
+          {leftWatchlistAside}
+          <section
+            className={`qd-panel overflow-hidden flex-col min-w-0 min-h-0 border-x-0 border-t-0 ${
+              mobileSection === 'chart' || mobileSection === 'blotter' ? 'flex' : 'hidden'
+            }`}
+          >
+            {centerHeaderBar}
+            {centerChartBlock}
+            {centerBlotterBlock}
+          </section>
+          {rightDockAside}
+        </div>
+      );
+      })()}
 
       <RadarStrategyConfigDrawer
         open={strategyDrawerOpen}
@@ -8989,6 +9969,7 @@ export function MarketTerminalView({
           positionCostSource={activePositionSummary.costSource}
           favorites={favorites}
           activeIndicators={activeIndicators}
+          onToggleIndicator={onToggleIndicator}
           showMaLines={showMaLines}
           showMarkers={showMarkers}
           showIctLayer={showIctLayer}
@@ -9001,6 +9982,25 @@ export function MarketTerminalView({
           selectedEventId={selectedEventId}
           inspectedCandleTime={inspectedCandleTime}
           pinnedPriceLevel={pinnedPriceLevel}
+          radarPlanProjection={
+            effectiveProjectedPlan && effectiveProjectedPlan.symbol === activeSymbol
+              ? effectiveProjectedPlan
+              : null
+          }
+          onClearRadarPlanProjection={() => setProjectedPlan(null)}
+          priceAlerts={priceAlerts}
+          onAddPriceAlert={(price, condition) =>
+            handleAddPriceAlert({
+              symbol: activeSymbol,
+              targetPrice: price,
+              condition,
+              source: 'CHART_CTX',
+            })
+          }
+          onDeletePriceAlert={handleDeletePriceAlert}
+          cmeReferencePrice={overlayVerdict.cmeReferencePrice ?? null}
+          drawingsBySymbol={chartDrawingsBySymbol}
+          onChangeDrawingsBySymbol={handleChangeChartDrawings}
           onSelectSymbol={handleSelectSymbolWithDefaultQty}
           onCycleSymbol={handleCycleSymbol}
           onSelectTimeframe={onSelectTimeframe}
@@ -9033,7 +10033,19 @@ export function MarketTerminalView({
           }
           hasActivePosition={hasActiveChartPosition}
           activePositionSide={activeChartPositionSide}
-          onChartQuickOrder={handleChartQuickOrder}
+          onChartQuickOrder={(intent) => {
+            setRightDockTab('order');
+            setImmersiveRightPanel('order');
+            handleChartQuickOrder(intent);
+          }}
+          activeRightPanel={immersiveRightPanel}
+          radarBadgeCount={denoisedRadarBadgeCount}
+          onToggleRightPanel={handleToggleImmersivePanel}
+          onSelectRightPanel={handleSelectImmersivePanel}
+          onCloseRightPanel={() => setImmersiveRightPanel(null)}
+          onDockHostRef={setImmersiveDockHost}
+          rightDockWidthPx={getEffectiveImmersiveRightWidthPx(sidebarLayout)}
+          onChangeRightDockWidthPx={handleChangeImmersiveRightWidthPx}
           onExit={() => setImmersiveMode(false)}
         />
       )}
@@ -9242,7 +10254,6 @@ export function MarketTerminalView({
           void onRefreshOrderPlans?.();
         }}
       />
-      </div>
     </div>
   );
 }

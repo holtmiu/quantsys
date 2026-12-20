@@ -225,6 +225,51 @@ export function isBinanceTradFiUsSymbol(symbol: SymbolId): boolean {
   return typeof symbol === 'string' && symbol.trim().toUpperCase().endsWith('.US');
 }
 
+const KNOWN_BINANCE_TOKENIZED_SPOT_BASES = new Set([
+  'AAPL',
+  'AMD',
+  'AMZN',
+  'ARM',
+  'ASML',
+  'AVGO',
+  'BABA',
+  'COIN',
+  'COST',
+  'CRCL',
+  'CRWD',
+  'GOOGL',
+  'HOOD',
+  'INTC',
+  'LLY',
+  'META',
+  'MSFT',
+  'MSTR',
+  'MU',
+  'NFLX',
+  'NVDA',
+  'ORCL',
+  'PLTR',
+  'QQQ',
+  'SMCI',
+  'SOXL',
+  'SOXX',
+  'SPY',
+  'TSLA',
+  'TSM',
+]);
+
+/**
+ * If a `.US` stock ticker has a corresponding Binance tokenized-stock Spot pair
+ * (`*B/USDT`, e.g. `GOOGL.US` -> `GOOGLB/USDT`, `NVDA.US` -> `NVDAB/USDT`), returns it;
+ * otherwise returns null so the UI never fabricates non-existent Binance Spot pairs.
+ */
+export function resolveBinanceTokenizedSpotAlternative(symbol: SymbolId): SymbolId | null {
+  if (!isBinanceTradFiUsSymbol(symbol)) return null;
+  const base = symbol.trim().toUpperCase().replace(/\.US$/, '');
+  if (!KNOWN_BINANCE_TOKENIZED_SPOT_BASES.has(base)) return null;
+  return `${base}B/USDT` as SymbolId;
+}
+
 /**
  * Returns all execution venues compatible with the given symbol and asset class.
  * Includes Binance for `.US` symbols because Binance lists USDT-M TradFi stock perpetuals

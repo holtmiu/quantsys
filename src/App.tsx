@@ -36,6 +36,16 @@ import {
   evaluateStrategyStudyAlert,
 } from './quant/chartRegion';
 import {
+  applyLivePriceToOwnedSeries,
+  buildSeriesCacheKey,
+  resolveSeriesTransition,
+  sanitizeCandlesForChart,
+  selectActiveOwnedCandles,
+  shouldCommitAsyncResponse,
+  type CachedSeriesEntry,
+  type OwnedCandleSeries,
+} from './quant/chartSeriesGuard';
+import {
   computePositionCostBasis,
 } from './quant/positionCost';
 import {
@@ -552,8 +562,23 @@ export default function App() {
   const [tickers, setTickers] = useState<Record<SymbolId, MarketTicker>>(() =>
     buildInitialTickers([...SYMBOLS, ...loadCustomSymbols()])
   );
-  const [candles, setCandles] = useState<Candle[]>(() =>
-    generateDeterministicCandles(state.activeSymbol, state.activeTimeframe, 240)
+  const candlesCacheRef = useRef<Map<string, CachedSeriesEntry>>(new Map());
+  const klineReqSeqRef = useRef<number>(0);
+  const sentimentReqSeqRef = useRef<number>(0);
+  const sentimentAbortRef = useRef<AbortController | null>(null);
+  const [ownedSeries, setOwnedSeries] = useState<OwnedCandleSeries>(() => ({
+    symbol: state.activeSymbol,
+    timeframe: state.activeTimeframe,
+    candles: generateDeterministicCandles(state.activeSymbol, state.activeTimeframe, 240),
+    source: 'simulated-feed',
+    loading: false,
+  }));
+  const activeSeriesCacheKey = buildSeriesCacheKey(state.activeSymbol, state.activeTimeframe);
+  const candles = selectActiveOwnedCandles(
+    ownedSeries,
+    state.activeSymbol,
+    state.activeTimeframe,
+    candlesCacheRef.current.get(activeSeriesCacheKey)
   );
   const [dataSource, setDataSource] = useState<MarketDataSource>('simulated-feed');
   const [activeIndicators, setActiveIndicators] = useState<ChartIndicatorId[]>(() =>
@@ -1114,18 +1139,69 @@ export default function App() {
     const sym = state.activeSymbol;
     const tf = state.activeTimeframe;
     const targetLimit = backtestKlineLimit ?? (DEFAULT_KLINE_LIMIT_BY_TIMEFRAME[tf] ?? 1000);
+    const cacheKey = buildSeriesCacheKey(sym, tf);
+    const cached = candlesCacheRef.current.get(cacheKey);
+    const requestId = ++klineReqSeqRef.current;
+    let activeController: AbortController | null = null;
+
+    // Immediately switch owned series to cached data for (sym, tf) or clear to loading state —
+    // NEVER leave the previous symbol's candles displayed or patchable under the new symbol.
+    setOwnedSeries((prev) => resolveSeriesTransition(prev, sym, tf, cached));
+
+    const saveSeriesToCache = (list: Candle[], source: MarketDataSource) => {
+      if (list.length === 0) return;
+      const map = candlesCacheRef.current;
+      map.delete(cacheKey);
+      map.set(cacheKey, { candles: list, source, updatedAt: Date.now() });
+      if (map.size > 40) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey) map.delete(oldestKey);
+      }
+    };
 
     const loadKlines = (forceRefresh: boolean) => {
+      if (activeController) {
+        activeController.abort();
+      }
+      const controller = new AbortController();
+      activeController = controller;
+
       fetch(
-        `/api/market/klines?symbol=${encodeURIComponent(sym)}&timeframe=${encodeURIComponent(tf)}&limit=${targetLimit}${forceRefresh ? '&refresh=1' : ''}`
+        `/api/market/klines?symbol=${encodeURIComponent(sym)}&timeframe=${encodeURIComponent(tf)}&limit=${targetLimit}${forceRefresh ? '&refresh=1' : ''}`,
+        { signal: controller.signal }
       )
         .then((res) => (res.ok ? res.json() : null))
         .then((payload) => {
-          if (cancelled) return;
-          if (payload && Array.isArray(payload.candles) && payload.candles.length > 0) {
-            const loaded: Candle[] = payload.candles;
+          if (
+            !shouldCommitAsyncResponse({
+              requestId,
+              latestRequestId: klineReqSeqRef.current,
+              cancelled,
+              responseSymbol: typeof payload?.symbol === 'string' ? payload.symbol : sym,
+              expectedSymbol: sym,
+              responseTimeframe: typeof payload?.timeframe === 'string' ? payload.timeframe : tf,
+              expectedTimeframe: tf,
+            })
+          ) {
+            return;
+          }
+          const loaded = Array.isArray(payload?.candles)
+            ? sanitizeCandlesForChart(payload.candles as Candle[])
+            : [];
+          if (loaded.length > 0) {
             const meta = getSymbolMeta(sym);
-            setCandles(loaded);
+            const klineSource: MarketDataSource =
+              payload.source === 'live-binance' || payload.source === 'live-yahoo'
+                ? payload.source
+                : 'simulated-feed';
+            saveSeriesToCache(loaded, klineSource);
+            setOwnedSeries({
+              symbol: sym,
+              timeframe: tf,
+              candles: loaded,
+              source: klineSource,
+              loading: false,
+            });
             const last = loaded[loaded.length - 1];
             const isMacroTf = tf === '1d' || tf === '1w' || tf === '1M';
             const prev = loaded[Math.max(0, loaded.length - (isMacroTf ? 2 : 24))];
@@ -1136,10 +1212,6 @@ export default function App() {
             const changePct =
               payload.quote?.change24hPct ??
               (prev.close > 0 ? ((last.close - prev.close) / prev.close) * 100 : 0);
-            const klineSource: MarketDataSource =
-              payload.source === 'live-binance' || payload.source === 'live-yahoo'
-                ? payload.source
-                : 'simulated-feed';
             if (klineSource !== 'simulated-feed') {
               setDataSource((cur) => (cur === 'simulated-feed' ? klineSource : cur));
             }
@@ -1167,11 +1239,40 @@ export default function App() {
                 },
               };
             });
+          } else if (!forceRefresh) {
+            // Never leave an empty/stale chart on non-OK or empty initial fetch: synthesize clean fallback FOR sym
+            const fallback = generateDeterministicCandles(sym, tf, Math.min(targetLimit, 500));
+            setOwnedSeries({
+              symbol: sym,
+              timeframe: tf,
+              candles: fallback,
+              source: 'simulated-feed',
+              loading: false,
+            });
           }
         })
-        .catch(() => {
-          if (!cancelled && !forceRefresh) {
-            setCandles(generateDeterministicCandles(sym, tf, Math.min(targetLimit, 500)));
+        .catch((err: unknown) => {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          if (
+            !shouldCommitAsyncResponse({
+              requestId,
+              latestRequestId: klineReqSeqRef.current,
+              cancelled,
+              expectedSymbol: sym,
+              expectedTimeframe: tf,
+            })
+          ) {
+            return;
+          }
+          if (!forceRefresh) {
+            const fallback = generateDeterministicCandles(sym, tf, Math.min(targetLimit, 500));
+            setOwnedSeries({
+              symbol: sym,
+              timeframe: tf,
+              candles: fallback,
+              source: 'simulated-feed',
+              loading: false,
+            });
           }
         });
     };
@@ -1189,6 +1290,9 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (activeController) {
+        activeController.abort();
+      }
       window.clearInterval(refreshTimer);
     };
   }, [state.activeSymbol, state.activeTimeframe, backtestKlineLimit]);
@@ -1196,16 +1300,37 @@ export default function App() {
   // Fetch unified multi-source sentiment feed when activeSymbol or enabled providers change
   const fetchSentimentForSymbol = useCallback(
     async (sym: SymbolId, providers: SentimentProviderId[], forceRefresh = false) => {
+      if (sentimentAbortRef.current) {
+        sentimentAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      sentimentAbortRef.current = controller;
+      const reqId = ++sentimentReqSeqRef.current;
+
       const fallbackMap = mapSymbolToSeekingAlphaTicker(sym);
       setLoadingSentiment(true);
       setAnalysisError(null);
+      if (!forceRefresh) {
+        setRawSaEvents([]);
+      }
       try {
         const providerParam = encodeURIComponent(providers.join(','));
         const res = await fetch(
-          `/api/sentiment/feed?symbol=${encodeURIComponent(sym)}&providers=${providerParam}${forceRefresh ? '&refresh=1' : ''}`
+          `/api/sentiment/feed?symbol=${encodeURIComponent(sym)}&providers=${providerParam}${forceRefresh ? '&refresh=1' : ''}`,
+          { signal: controller.signal }
         );
         if (!res.ok) throw new Error('feed request failed');
         const payload = (await res.json()) as UnifiedSentimentFeedPayload;
+        if (
+          !shouldCommitAsyncResponse({
+            requestId: reqId,
+            latestRequestId: sentimentReqSeqRef.current,
+            cancelled: controller.signal.aborted,
+            expectedSymbol: sym,
+          })
+        ) {
+          return;
+        }
         setRawSaEvents(Array.isArray(payload.events) ? payload.events : []);
         setSaMeta({
           saTicker: payload.saTicker || fallbackMap.saTicker,
@@ -1215,7 +1340,9 @@ export default function App() {
           activeProviders: Array.isArray(payload.activeProviders) ? payload.activeProviders : [],
           message: payload.message ?? null,
         });
-      } catch {
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (reqId !== sentimentReqSeqRef.current) return;
         setRawSaEvents([]);
         setSaMeta({
           saTicker: fallbackMap.saTicker,
@@ -1226,7 +1353,9 @@ export default function App() {
           message: '舆情与新闻 API 拉取暂时不可用，可点击「同步舆情」重试或前往接入网关检查源状态。',
         });
       } finally {
-        setLoadingSentiment(false);
+        if (reqId === sentimentReqSeqRef.current) {
+          setLoadingSentiment(false);
+        }
       }
     },
     []
@@ -1234,6 +1363,11 @@ export default function App() {
 
   useEffect(() => {
     void fetchSentimentForSymbol(state.activeSymbol, enabledSentimentProviders, false);
+    return () => {
+      if (sentimentAbortRef.current) {
+        sentimentAbortRef.current.abort();
+      }
+    };
   }, [state.activeSymbol, enabledSentimentProviders, fetchSentimentForSymbol]);
 
   const handleToggleSentimentProvider = useCallback((id: SentimentProviderId) => {
@@ -1426,21 +1560,24 @@ export default function App() {
   const activeLivePrice = tickers[state.activeSymbol]?.price;
   useEffect(() => {
     if (!activeLivePrice) return;
-    setCandles((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      if (last.close === activeLivePrice) return prev;
-      return [
-        ...prev.slice(0, -1),
-        {
-          ...last,
-          close: activeLivePrice,
-          high: Math.max(last.high, activeLivePrice),
-          low: Math.min(last.low, activeLivePrice),
-        },
-      ];
+    setOwnedSeries((prev) => {
+      const next = applyLivePriceToOwnedSeries(
+        prev,
+        state.activeSymbol,
+        state.activeTimeframe,
+        activeLivePrice
+      );
+      if (next !== prev && next.candles.length > 0) {
+        const key = buildSeriesCacheKey(next.symbol, next.timeframe);
+        candlesCacheRef.current.set(key, {
+          candles: next.candles,
+          source: next.source,
+          updatedAt: Date.now(),
+        });
+      }
+      return next;
     });
-  }, [activeLivePrice]);
+  }, [state.activeSymbol, state.activeTimeframe, activeLivePrice]);
 
   const priceMap = useMemo(() => {
     const map = {} as Record<SymbolId, number>;
@@ -1478,8 +1615,8 @@ export default function App() {
   const structuralCandlesRef = useRef<{ key: string; list: Candle[] }>({ key: '', list: candles });
   const structuralCandlesKey =
     candles.length > 0
-      ? `${candles.length}:${candles[0].time}:${candles[candles.length - 1].time}:${candles[0].close}`
-      : 'empty';
+      ? `${state.activeSymbol}:${state.activeTimeframe}:${candles.length}:${candles[0].time}:${candles[candles.length - 1].time}:${candles[0].close}`
+      : `${state.activeSymbol}:${state.activeTimeframe}:empty`;
   if (structuralCandlesRef.current.key !== structuralCandlesKey) {
     structuralCandlesRef.current = { key: structuralCandlesKey, list: candles };
   }
@@ -1495,7 +1632,10 @@ export default function App() {
 
   const anchoredSentimentEvents = useMemo(() => {
     const symbolCustom = customSaEvents.filter((e) => e.symbol === state.activeSymbol);
-    const merged: SentimentEvent[] = [...symbolCustom, ...rawSaEvents]
+    const symbolRaw = rawSaEvents.filter(
+      (e) => !e.symbol || e.symbol === state.activeSymbol
+    );
+    const merged: SentimentEvent[] = [...symbolCustom, ...symbolRaw]
       .map((ev) => (analysisCache[ev.id] ? { ...ev, aiAnalysis: analysisCache[ev.id] } : ev))
       .sort((a, b) => b.publishedAt - a.publishedAt);
     return anchorEventsToCandles(merged, candles);

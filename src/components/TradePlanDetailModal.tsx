@@ -143,6 +143,37 @@ export function TradePlanDetailModal({
             </div>
           )}
 
+          {/* A / B / C Chronological Immutable Snapshot Summary (Batch 1) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="rounded border border-[#1E2330] bg-[#131722] p-2.5 space-y-0.5">
+              <div className="text-[10px] font-semibold text-sky-400">A · 事前冻结原计划</div>
+              <div className="font-mono text-[11px] text-neutral-200">
+                入场 {plan.plannedEntryPrice} · SL {plan.plannedStopLoss ?? '—'} · TP {plan.plannedTakeProfit ?? '—'}
+              </div>
+              <div className="text-[10px] text-neutral-500">
+                Plan {plan.planId}（只读冻结）
+              </div>
+            </div>
+            <div className="rounded border border-[#1E2330] bg-[#131722] p-2.5 space-y-0.5">
+              <div className="text-[10px] font-semibold text-amber-400">B · 用户确认委托意图</div>
+              <div className="font-mono text-[11px] text-neutral-200">
+                目标数量 {plan.totalTargetQuantity} · {plan.direction} {plan.leverage}x
+              </div>
+              <div className="text-[10px] text-neutral-500">
+                拆单腿数 {plan.entryLegs.length} 笔
+              </div>
+            </div>
+            <div className="rounded border border-[#1E2330] bg-[#131722] p-2.5 space-y-0.5">
+              <div className="text-[10px] font-semibold text-emerald-400">C · 成交与保护回报</div>
+              <div className="font-mono text-[11px] text-neutral-200">
+                已成交 {plan.filledQuantity} / {plan.totalTargetQuantity} · 保护 {plan.protectionCoveragePct}%
+              </div>
+              <div className="text-[10px] text-neutral-500">
+                状态：{plan.lifecycleState}
+              </div>
+            </div>
+          </div>
+
           {/* Entry Legs */}
           <div className="space-y-1.5">
             <div className="text-[11px] font-semibold text-neutral-300">

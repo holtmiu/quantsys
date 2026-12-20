@@ -474,13 +474,35 @@ export function reconcilePlansAgainstExchange(params: {
           updatedAt: nowSec,
         };
       }
-      // Not in open orders: if position exists, entry was filled; if previously filled and no pos, closed
-      if (leg.status === 'OPEN' || leg.status === 'PENDING' || leg.status === 'TIMEOUT_RECONCILING') {
+      // Not in open orders:
+      // - If position exists, reconcile filled qty against actual position (preserving partial fill + cancel remainder).
+      // - If NO position exists and order vanished without explicit cancel confirmation, mark TIMEOUT_RECONCILING (never silently assume CANCELLED!).
+      if (
+        leg.status === 'OPEN' ||
+        leg.status === 'PENDING' ||
+        leg.status === 'PARTIALLY_FILLED' ||
+        leg.status === 'TIMEOUT_RECONCILING'
+      ) {
         if (actualPosQty > 1e-8) {
+          const reconciledQty = Math.min(leg.quantity, Math.max(leg.executedQty, actualPosQty));
           return {
             ...leg,
-            executedQty: Math.min(leg.quantity, actualPosQty),
-            status: 'FILLED',
+            executedQty: reconciledQty,
+            status: reconciledQty >= leg.quantity * 0.995 ? 'FILLED' : 'PARTIALLY_FILLED',
+            updatedAt: nowSec,
+          };
+        }
+        if (leg.status !== 'TIMEOUT_RECONCILING') {
+          diffs.push({
+            category: 'ORDER',
+            severity: 'WARN',
+            symbol: plan.symbol,
+            detail: `主委托 ${leg.clientOrderId} 已不在交易所活跃挂单中且未见持仓，标记为待核验/对账中（不默认记作已撤单）。`,
+            detectedAt: nowSec,
+          });
+          return {
+            ...leg,
+            status: 'TIMEOUT_RECONCILING',
             updatedAt: nowSec,
           };
         }

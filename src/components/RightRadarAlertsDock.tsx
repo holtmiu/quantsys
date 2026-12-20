@@ -82,6 +82,12 @@ import type {
 } from '../quant/types';
 import { cn } from '../lib/utils';
 import { MarketEnvironmentFilterPanel } from './MarketEnvironmentFilterPanel';
+import { ScenarioDecisionCard } from './ScenarioDecisionCard';
+import type {
+  ExecutionStyle,
+  HoldingIntent,
+  ScenarioDecisionSnapshot,
+} from '../quant/scenarioDecision';
 
 interface RightRadarAlertsDockProps {
   activeSymbol: SymbolId;
@@ -141,6 +147,18 @@ interface RightRadarAlertsDockProps {
   cancelingOrderId?: string | null;
   onJumpToSymbol: (symbol: SymbolId) => void;
   onTriggerStudyReminder: () => void;
+  /** Unified Batch 1 Scenario Decision Card props (shared across Radar, K-Line sidebar & Order Preview) */
+  scenarioDecision?: ScenarioDecisionSnapshot;
+  selectedDemoCaseId?: string;
+  onSelectDemoCaseId?: (caseId: string) => void;
+  selectedScenarioStyle?: ExecutionStyle;
+  onSelectScenarioStyle?: (style: ExecutionStyle) => void;
+  scenarioHoldingIntent?: HoldingIntent;
+  onSelectScenarioHoldingIntent?: (intent: HoldingIntent) => void;
+  onHighlightScenarioZone?: (decision: ScenarioDecisionSnapshot) => void;
+  onCreateScenarioReturnAlert?: (decision: ScenarioDecisionSnapshot) => void;
+  onPrefillFromScenarioDecision?: (decision: ScenarioDecisionSnapshot, asIndependentIdea?: boolean) => void;
+  onOpenScenarioExitProtection?: (decision: ScenarioDecisionSnapshot) => void;
 }
 
 const RADAR_TFS: Timeframe[] = ['15m', '1h', '4h', '1d'];
@@ -226,6 +244,17 @@ export function RightRadarAlertsDock({
   cancelingOrderId = null,
   onJumpToSymbol,
   onTriggerStudyReminder,
+  scenarioDecision,
+  selectedDemoCaseId = 'LIVE_CALC',
+  onSelectDemoCaseId,
+  selectedScenarioStyle = 'LEFT_PROBE',
+  onSelectScenarioStyle,
+  scenarioHoldingIntent = 'INTRADAY',
+  onSelectScenarioHoldingIntent,
+  onHighlightScenarioZone,
+  onCreateScenarioReturnAlert,
+  onPrefillFromScenarioDecision,
+  onOpenScenarioExitProtection,
 }: RightRadarAlertsDockProps) {
   const [subTab, setSubTab] = useState<'symbol' | 'feed' | 'env'>('symbol');
   const [feedFilter, setFeedFilter] = useState<'ALL' | 'RISK' | 'LONG' | 'SHORT'>('ALL');
@@ -928,6 +957,23 @@ export function RightRadarAlertsDock({
           transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
           className="flex-1 overflow-y-auto p-3.5 space-y-3.5"
         >
+          {/* Unified Batch 1 Scenario Decision Card (10-Second Readable, Single Source of Truth) */}
+          {scenarioDecision && onSelectDemoCaseId && onSelectScenarioStyle && (
+            <ScenarioDecisionCard
+              decision={scenarioDecision}
+              selectedDemoCaseId={selectedDemoCaseId}
+              onSelectDemoCaseId={onSelectDemoCaseId}
+              selectedStyle={selectedScenarioStyle}
+              onSelectStyle={onSelectScenarioStyle}
+              holdingIntent={scenarioHoldingIntent}
+              onSelectHoldingIntent={onSelectScenarioHoldingIntent}
+              onHighlightChartZone={onHighlightScenarioZone}
+              onCreateReturnAlert={onCreateScenarioReturnAlert}
+              onPrefillFromDecision={onPrefillFromScenarioDecision}
+              onOpenExitProtection={onOpenScenarioExitProtection}
+            />
+          )}
+
           {/* 3-Second Scannable Active Symbol Signal Card */}
           <div
             data-testid="dock-current-symbol-plan"

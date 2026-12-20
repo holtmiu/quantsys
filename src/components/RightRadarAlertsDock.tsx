@@ -149,8 +149,6 @@ interface RightRadarAlertsDockProps {
   onTriggerStudyReminder: () => void;
   /** Unified Batch 1 Scenario Decision Card props (shared across Radar, K-Line sidebar & Order Preview) */
   scenarioDecision?: ScenarioDecisionSnapshot;
-  selectedDemoCaseId?: string;
-  onSelectDemoCaseId?: (caseId: string) => void;
   selectedScenarioStyle?: ExecutionStyle;
   onSelectScenarioStyle?: (style: ExecutionStyle) => void;
   scenarioHoldingIntent?: HoldingIntent;
@@ -245,8 +243,6 @@ export function RightRadarAlertsDock({
   onJumpToSymbol,
   onTriggerStudyReminder,
   scenarioDecision,
-  selectedDemoCaseId = 'LIVE_CALC',
-  onSelectDemoCaseId,
   selectedScenarioStyle = 'LEFT_PROBE',
   onSelectScenarioStyle,
   scenarioHoldingIntent = 'INTRADAY',
@@ -958,11 +954,9 @@ export function RightRadarAlertsDock({
           className="flex-1 overflow-y-auto p-3.5 space-y-3.5"
         >
           {/* Unified Batch 1 Scenario Decision Card (10-Second Readable, Single Source of Truth) */}
-          {scenarioDecision && onSelectDemoCaseId && onSelectScenarioStyle && (
+          {scenarioDecision && onSelectScenarioStyle && (
             <ScenarioDecisionCard
               decision={scenarioDecision}
-              selectedDemoCaseId={selectedDemoCaseId}
-              onSelectDemoCaseId={onSelectDemoCaseId}
               selectedStyle={selectedScenarioStyle}
               onSelectStyle={onSelectScenarioStyle}
               holdingIntent={scenarioHoldingIntent}

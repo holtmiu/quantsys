@@ -13,7 +13,6 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import {
-  BATCH1_SYNTHETIC_REVIEW_DATASET,
   EXECUTION_METHOD_LABELS,
   IDEA_ORIGIN_LABELS,
   REVIEW_BUCKET_LABELS,
@@ -63,16 +62,20 @@ function fmtUsd(val: number | null | undefined): string {
   return `${val >= 0 ? '+' : '-'}$${Math.abs(val).toFixed(2)}`;
 }
 
+const EMPTY_REVIEW_DATASET: Batch1ReviewDataset = {
+  positionMode: 'ONE_WAY',
+  fills: [],
+  planSimulations: [],
+  feeBasisNote: '仅统计当前账户已同步成交或模拟成交记录，不掺杂任何合成样本。',
+  windowLabel: '当前账户真实/模拟成交账本',
+};
+
 export function RoundTripReviewPanel({
   localDataset,
   postHocByRoundId,
   onSavePostHocAnnotation,
   onSelectSymbol,
 }: RoundTripReviewPanelProps) {
-  const hasLocalFills = Boolean(localDataset && localDataset.fills.length > 0);
-  const [sourceMode, setSourceMode] = useState<'SYNTHETIC' | 'LOCAL'>(
-    hasLocalFills ? 'LOCAL' : 'SYNTHETIC'
-  );
   const [bucketFilter, setBucketFilter] = useState<'ALL' | ReviewPrimaryBucket>('ALL');
   const [onlyChase, setOnlyChase] = useState(false);
   const [onlyOutsideZone, setOnlyOutsideZone] = useState(false);
@@ -81,10 +84,7 @@ export function RoundTripReviewPanel({
   const [draftIntent, setDraftIntent] = useState<UserDecisionIntent>('IMPULSE_CHASE');
   const [draftNote, setDraftNote] = useState('');
 
-  const activeDataset =
-    sourceMode === 'LOCAL' && localDataset
-      ? localDataset
-      : BATCH1_SYNTHETIC_REVIEW_DATASET;
+  const activeDataset = localDataset ?? EMPTY_REVIEW_DATASET;
 
   const summary = useMemo(() => {
     const base = buildBatch1ReviewSummary(activeDataset);
@@ -135,36 +135,11 @@ export function RoundTripReviewPanel({
 
   return (
     <div data-testid="round-trip-review-panel" className="space-y-3 text-xs">
-      {/* Top Dataset Selector & Honesty Banner */}
+      {/* Top Ledger Scope Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="inline-flex items-center gap-1 p-0.5 rounded-xl bg-[var(--qd-surface-elevated)] border border-[var(--qd-border)]">
-          <button
-            type="button"
-            data-testid="review-source-synthetic"
-            onClick={() => setSourceMode('SYNTHETIC')}
-            className={cn(
-              'px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer',
-              sourceMode === 'SYNTHETIC'
-                ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-xs'
-                : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
-            )}
-          >
-            Batch 1 合成验收样本 ({BATCH1_SYNTHETIC_REVIEW_DATASET.fills.length / 2} 轮)
-          </button>
-          <button
-            type="button"
-            data-testid="review-source-local"
-            onClick={() => setSourceMode('LOCAL')}
-            className={cn(
-              'px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer',
-              sourceMode === 'LOCAL'
-                ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-xs'
-                : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
-            )}
-          >
-            本地模拟成交账本 ({localDataset?.fills.length ?? 0} 笔)
-          </button>
-        </div>
+        <span className="text-[11px] font-medium text-[var(--qd-text-secondary)]">
+          按完整仓位轮次归因复盘（共 {activeDataset.fills.length} 笔实际成交 · {summary.rounds.length} 轮）
+        </span>
 
         <span className="text-[11px] text-[var(--qd-text-muted)] font-mono">
           {summary.realAccountSummary.windowLabel}
@@ -337,7 +312,7 @@ export function RoundTripReviewPanel({
             当前筛选条件下暂无匹配仓位轮次
           </p>
           <p className="text-[11px] text-[var(--qd-text-muted)]">
-            可切换顶部「Batch 1 合成验收样本」查看 1C #1–#6 完整演示，或在模拟盘下单后自动归档。
+            同步真实交易所成交记录或在模拟盘下单成交后，系统将自动按完整仓位轮次归因并支持事后补录原因。
           </p>
         </div>
       ) : (

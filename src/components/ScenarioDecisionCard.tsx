@@ -14,7 +14,6 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import {
-  BATCH1_SYNTHETIC_DECISION_CASES,
   EXECUTION_STYLE_LABELS,
   type ExecutionStyle,
   type HoldingIntent,
@@ -24,9 +23,6 @@ import { cn } from '../lib/utils';
 
 interface ScenarioDecisionCardProps {
   decision: ScenarioDecisionSnapshot;
-  /** Optional synthetic demo override selection ('LIVE_CALC' or case id) */
-  selectedDemoCaseId: string;
-  onSelectDemoCaseId: (caseId: string) => void;
   selectedStyle: ExecutionStyle;
   onSelectStyle: (style: ExecutionStyle) => void;
   holdingIntent: HoldingIntent;
@@ -40,8 +36,6 @@ interface ScenarioDecisionCardProps {
 
 export function ScenarioDecisionCard({
   decision,
-  selectedDemoCaseId,
-  onSelectDemoCaseId,
   selectedStyle,
   onSelectStyle,
   holdingIntent,
@@ -104,18 +98,13 @@ export function ScenarioDecisionCard({
         statusTone.border
       )}
     >
-      {/* Top Demo / Mode Switcher Bar */}
+      {/* Top Mode Bar */}
       <div className="px-3 py-2 border-b border-[var(--qd-border)] bg-[var(--qd-surface-alt)] flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex items-center gap-1.5 min-w-0">
           <Compass className="h-3.5 w-3.5 text-[var(--qd-accent-text)] shrink-0" />
           <span className="text-[11px] font-semibold text-[var(--qd-text)] whitespace-nowrap">
             场景决策卡
           </span>
-          {decision.isSyntheticDemo && (
-            <span className="text-[10px] font-mono text-amber-400 whitespace-nowrap">
-              · 本地合成模拟
-            </span>
-          )}
         </div>
 
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -151,21 +140,6 @@ export function ScenarioDecisionCard({
               </button>
             </div>
           )}
-
-          <select
-            aria-label="切换场景决策演示案例"
-            data-testid="scenario-demo-case-select"
-            value={selectedDemoCaseId}
-            onChange={(e) => onSelectDemoCaseId(e.target.value)}
-            className="h-6 px-1.5 rounded-lg bg-[var(--qd-surface)] border border-[var(--qd-border)] text-[10.5px] text-[var(--qd-text-secondary)] max-w-[168px] focus:outline-none cursor-pointer"
-          >
-            <option value="LIVE_CALC">当前标的实时计算</option>
-            {BATCH1_SYNTHETIC_DECISION_CASES.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.shortTag}
-              </option>
-            ))}
-          </select>
         </div>
       </div>
 

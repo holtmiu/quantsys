@@ -572,6 +572,19 @@ export function evaluateScenarioDecision(params: {
   let oneLineConclusion = '';
   let invalidationReason: string | undefined;
 
+  const trendAligned =
+    lastEmaFast !== null && lastEmaSlow !== null
+      ? isLong
+        ? lastEmaFast >= lastEmaSlow
+        : lastEmaFast <= lastEmaSlow
+      : true;
+  const trendLead = trendAligned
+    ? isLong
+      ? '高周期结构仍上行'
+      : '高周期结构仍偏空'
+    : '均线暂未顺排，以结构位为准';
+  const boundaryLabel = isLong ? '原支撑带' : '原阻力带';
+
   if (params.isRiskBlocked) {
     status = 'INVALIDATED';
     actionHeadline = '风控拦截 · 禁止新开仓';
@@ -587,7 +600,7 @@ export function evaluateScenarioDecision(params: {
     scenarioId = 'RECLAIM_AFTER_BREAKDOWN';
     actionHeadline = '计划已失效 · 禁止追单';
     invalidationReason = supportBrokenOnClose
-      ? `${params.triggerTimeframe} 收盘 ${triggerClose} 已跌破关键支撑 ${support}，原回调计划作废；切换风格不可重新激活，需等待重新收复。`
+      ? `${params.triggerTimeframe} 收盘 ${triggerClose} 已${isLong ? '跌破关键支撑' : '突破关键阻力'} ${support}，原回调计划作废；切换风格不可重新激活，需等待重新收复。`
       : `现价 ${params.currentPrice} 已触及或击穿原止损/失效线 ${sl}，原计划作废。`;
     oneLineConclusion = invalidationReason;
   } else {
@@ -604,17 +617,17 @@ export function evaluateScenarioDecision(params: {
           : params.style === 'RECLAIM_CONFIRM'
             ? '位于计划区 · 等收线确认'
             : '位于计划区 · 等突破确认';
-      oneLineConclusion = `高周期结构仍上行，现价 ${params.currentPrice} 处于原计划区 ${plan.zoneLow}–${plan.zoneHigh} 内，可按原计划止损 ${sl} / 目标 ${tp1} 核对执行。`;
+      oneLineConclusion = `${trendLead}，现价 ${params.currentPrice} 处于原计划区 ${plan.zoneLow}–${plan.zoneHigh} 内，可按原计划止损 ${sl} / 目标 ${tp1} 核对执行。`;
     } else if (movedAwayFavorably) {
       status = 'AWAY_WAIT_PULLBACK';
-      actionHeadline = '已离开计划区，等回踩';
-      oneLineConclusion = `高周期结构仍上行。原区间 ${plan.zoneLow}–${plan.zoneHigh}，现价 ${params.currentPrice}，原止损 ${sl}，第一目标 ${tp1}。`;
+      actionHeadline = isLong ? '已离开计划区，等回踩' : '已离开计划区，等反抽';
+      oneLineConclusion = `${trendLead}。原区间 ${plan.zoneLow}–${plan.zoneHigh}，现价 ${params.currentPrice}，原止损 ${sl}，第一目标 ${tp1}。`;
     } else {
       status = 'WAIT_RECLAIM';
       scenarioId = 'RECLAIM_AFTER_BREAKDOWN';
       scenarioLabel = `${HOLDING_INTENT_LABELS[params.holdingIntent]} · 失守后等收复`;
-      actionHeadline = '支撑下方 · 等收复再看';
-      oneLineConclusion = `现价 ${params.currentPrice} 位于原区间下沿 ${plan.zoneLow} 下方但未破硬止损 ${sl}，先观望等待收回区间。`;
+      actionHeadline = isLong ? '支撑下方 · 等收复再看' : '阻力上方 · 等承压再看';
+      oneLineConclusion = `现价 ${params.currentPrice} 位于原区间${isLong ? `下沿 ${plan.zoneLow} 下方` : `上沿 ${plan.zoneHigh} 上方`}但未破硬止损 ${sl}，先观望等待收回区间。`;
     }
   }
 
@@ -634,25 +647,29 @@ export function evaluateScenarioDecision(params: {
 
   const strongestSupport =
     lastEmaFast !== null && lastEmaSlow !== null
-      ? `高周期 ${params.decisionTimeframe} 趋势结构完好（EMA9 ${roundTo(lastEmaFast, 2)} ${lastEmaFast >= lastEmaSlow ? '≥' : '<'} EMA21 ${roundTo(lastEmaSlow, 2)}），原支撑带 ${plan.zoneLow}–${plan.zoneHigh} 清晰。`
-      : `原支撑区间 ${plan.zoneLow}–${plan.zoneHigh} 与第一目标 ${tp1} 构成明确结构边界。`;
+      ? trendAligned
+        ? `高周期 ${params.decisionTimeframe} 趋势结构完好（EMA9 ${roundTo(lastEmaFast, 2)} ${isLong ? '≥' : '≤'} EMA21 ${roundTo(lastEmaSlow, 2)}），${boundaryLabel} ${plan.zoneLow}–${plan.zoneHigh} 清晰。`
+        : `均线暂未顺排（EMA9 ${roundTo(lastEmaFast, 2)} ${lastEmaFast >= lastEmaSlow ? '≥' : '<'} EMA21 ${roundTo(lastEmaSlow, 2)}），当前以${boundaryLabel} ${plan.zoneLow}–${plan.zoneHigh} 作结构参考。`
+      : `${boundaryLabel} ${plan.zoneLow}–${plan.zoneHigh} 与第一目标 ${tp1} 构成明确结构边界。`;
 
   const strongestCounterEvidence =
     status === 'INVALIDATED'
-      ? invalidationReason ?? `结构已失守 ${support}，原多头计划逻辑不成立。`
+      ? invalidationReason ?? `结构已失守 ${support}，原${isLong ? '多头' : '空头'}计划逻辑不成立。`
       : status === 'AWAY_WAIT_PULLBACK'
         ? deviationSummary.applicable && deviationSummary.originalRr !== null && deviationSummary.proposedRr !== null
           ? `现价 ${params.currentPrice} 已偏离计划区，此时追入盈亏比从 ${deviationSummary.originalRr}R 降至 ${deviationSummary.proposedRr}R，同数量价差风险${deviationSummary.perUnitRiskChangePct && deviationSummary.perUnitRiskChangePct > 0 ? `增加 ${deviationSummary.perUnitRiskChangePct}%` : '扩大'}。`
           : deviationSummary.inapplicableReason ?? '现价已显著偏离计划区，追入盈亏比恶化。'
-        : `若 ${params.triggerTimeframe} 收盘跌破 ${support} 或击穿止损 ${sl}，则回调接力假设失效。`;
+        : isLong
+          ? `若 ${params.triggerTimeframe} 收盘跌破 ${support} 或击穿止损 ${sl}，则回调接力假设失效。`
+          : `若 ${params.triggerTimeframe} 收盘站上 ${support} 或突破止损 ${sl}，则反弹承压假设失效。`;
 
   const nextCondition =
     status === 'INVALIDATED'
-      ? `需重新站回 ${support} 上方并出现 ${params.triggerTimeframe} 收盘确认，重新生成新版本计划。`
+      ? `需重新${isLong ? '站回' : '跌回'} ${support} ${isLong ? '上方' : '下方'}并出现 ${params.triggerTimeframe} 收盘确认，重新生成新版本计划。`
       : status === 'AWAY_WAIT_PULLBACK'
-        ? `等待价格回踩至 ${plan.zoneLow}–${plan.zoneHigh} 区间（可设回踩提醒）。`
+        ? `等待价格${isLong ? '回踩' : '反抽'}至 ${plan.zoneLow}–${plan.zoneHigh} 区间（可设提醒）。`
         : status === 'WAIT_RECLAIM'
-          ? `等待 ${params.triggerTimeframe} 收盘重新站回 ${plan.zoneLow} 上方。`
+          ? `等待 ${params.triggerTimeframe} 收盘重新${isLong ? `站回 ${plan.zoneLow} 上方` : `跌回 ${plan.zoneHigh} 下方`}。`
           : `价格已在 ${plan.zoneLow}–${plan.zoneHigh} 内，核对止损 ${sl} 与成本后决定是否手动确认。`;
 
   const invalidationCondition = isLong

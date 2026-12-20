@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import {
   ArrowLeftRight,
+  BookOpen,
   Brush,
   ChevronLeft,
   ChevronRight,
@@ -106,11 +107,11 @@ interface ImmersiveChartOverlayProps {
   onPinPriceLevel: (level: ChartAiPriceLevel | null) => void;
   onOpenQuickSwitcher: () => void;
   onAnalyzeEventAndExit: (ev: AnchoredSentimentEvent) => void;
-  /** Toggleable side panel inside immersive fullscreen: 委托下单 | 盯盘 */
-  activeRightPanel?: 'order' | 'radar' | null;
+  /** Toggleable side panel inside immersive fullscreen: 委托下单 | 订单本 | 盯盘 */
+  activeRightPanel?: 'order' | 'orderbook' | 'radar' | null;
   radarBadgeCount?: number;
-  onToggleRightPanel?: (panel: 'order' | 'radar') => void;
-  onSelectRightPanel?: (panel: 'order' | 'radar') => void;
+  onToggleRightPanel?: (panel: 'order' | 'orderbook' | 'radar') => void;
+  onSelectRightPanel?: (panel: 'order' | 'orderbook' | 'radar') => void;
   onCloseRightPanel?: () => void;
   onDockHostRef?: (node: HTMLDivElement | null) => void;
   rightDockWidthPx?: number;
@@ -379,6 +380,22 @@ export function ImmersiveChartOverlay({
               </button>
               <button
                 type="button"
+                data-testid="immersive-toggle-orderbook"
+                onClick={() => onToggleRightPanel('orderbook')}
+                aria-pressed={activeRightPanel === 'orderbook'}
+                aria-label="沉浸模式切换动态订单本面板"
+                title="在大 K 线右侧调出/收起动态订单本与盘口深度"
+                className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                  activeRightPanel === 'orderbook'
+                    ? 'border-sky-400 bg-sky-500/20 text-sky-200 font-medium'
+                    : 'border-[#2A3142] bg-[#141925] text-neutral-100 hover:bg-[#1E2638]'
+                }`}
+              >
+                <BookOpen className="h-3 w-3" />
+                <span>订单本</span>
+              </button>
+              <button
+                type="button"
                 data-testid="immersive-toggle-radar"
                 onClick={() => onToggleRightPanel('radar')}
                 aria-pressed={activeRightPanel === 'radar'}
@@ -517,7 +534,7 @@ export function ImmersiveChartOverlay({
               >
                 <div className="px-3 py-2 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] flex items-center gap-1.5 shrink-0">
                   <div
-                    className="flex-1 grid grid-cols-2 gap-0.5 p-0.5 rounded-xl bg-[var(--qd-input-bg)] border border-[var(--qd-border)]"
+                    className="flex-1 grid grid-cols-3 gap-0.5 p-0.5 rounded-xl bg-[var(--qd-input-bg)] border border-[var(--qd-border)]"
                     role="tablist"
                     aria-label="沉浸模式右侧工作栏切换"
                   >
@@ -527,13 +544,27 @@ export function ImmersiveChartOverlay({
                       data-testid="immersive-dock-tab-order"
                       aria-selected={activeRightPanel === 'order'}
                       onClick={() => onSelectRightPanel?.('order')}
-                      className={`py-1.5 px-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`py-1.5 px-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                         activeRightPanel === 'order'
                           ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-xs border border-[var(--qd-border)]'
                           : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                       }`}
                     >
-                      委托下单
+                      委托
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      data-testid="immersive-dock-tab-orderbook"
+                      aria-selected={activeRightPanel === 'orderbook'}
+                      onClick={() => onSelectRightPanel?.('orderbook')}
+                      className={`py-1.5 px-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        activeRightPanel === 'orderbook'
+                          ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-xs border border-[var(--qd-border)]'
+                          : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                      }`}
+                    >
+                      订单本
                     </button>
                     <button
                       type="button"
@@ -541,14 +572,14 @@ export function ImmersiveChartOverlay({
                       data-testid="immersive-dock-tab-radar"
                       aria-selected={activeRightPanel === 'radar'}
                       onClick={() => onSelectRightPanel?.('radar')}
-                      className={`py-1.5 px-2 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`py-1.5 px-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
                         activeRightPanel === 'radar'
                           ? 'bg-[var(--qd-surface)] text-[var(--qd-text)] shadow-xs border border-[var(--qd-border)]'
                           : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                       }`}
                     >
-                      <Radar className="h-3.5 w-3.5 text-[var(--qd-up)] shrink-0" />
-                      <span>盯盘 · 🔔 {radarBadgeCount}</span>
+                      <Radar className="h-3 w-3 text-[var(--qd-up)] shrink-0" />
+                      <span>盯盘 {radarBadgeCount}</span>
                     </button>
                   </div>
                   <button

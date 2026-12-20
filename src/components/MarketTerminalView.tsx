@@ -51,12 +51,11 @@ import { OrderBlotterCenter } from './OrderBlotterCenter';
 import { PortfolioRiskBar } from './PortfolioRiskBar';
 import { TradePlanDetailModal } from './TradePlanDetailModal';
 import { OrderDeviationStrip } from './OrderDeviationStrip';
+import { OrderBookPanel } from './OrderBookPanel';
 import { ResizableSplitter } from './ui/resizable-splitter';
 import {
-  BATCH1_SYNTHETIC_DECISION_CASES,
   evaluateEntryDeviation,
   evaluateScenarioDecision,
-  makeDemoCandles,
   validateProductSelectionChange,
   type ExecutionStyle,
   type HoldingIntent,
@@ -600,7 +599,7 @@ export function MarketTerminalView({
   const [recentSymbols, setRecentSymbols] = useState<SymbolId[]>([activeSymbol]);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const [immersiveMode, setImmersiveMode] = useState(false);
-  const [immersiveRightPanel, setImmersiveRightPanel] = useState<'order' | 'radar' | null>(null);
+  const [immersiveRightPanel, setImmersiveRightPanel] = useState<'order' | 'orderbook' | 'radar' | null>(null);
   const [immersiveDockHost, setImmersiveDockHost] = useState<HTMLDivElement | null>(null);
   const [indicatorModalOpen, setIndicatorModalOpen] = useState(false);
   const [brushMode, setBrushMode] = useState(false);
@@ -630,7 +629,6 @@ export function MarketTerminalView({
   >('positions');
 
   // Batch 1: Unified Scenario Decision state (single source of truth across Radar, K-Line dock & Order Preview)
-  const [scenarioDemoCaseId, setScenarioDemoCaseId] = useState<string>('CASE_AWAY_102_3R_TO_1R');
   const [scenarioStyle, setScenarioStyle] = useState<ExecutionStyle>('LEFT_PROBE');
   const [scenarioHoldingIntent, setScenarioHoldingIntent] = useState<HoldingIntent>('INTRADAY');
   const [orderDeviationIntent, setOrderDeviationIntent] = useState<UserDecisionIntent>('UNSPECIFIED');
@@ -639,8 +637,8 @@ export function MarketTerminalView({
     loadBatch1ReviewState()
   );
 
-  // Unified Right-Side Workspace Dock ('order' = Order Ticket | 'radar' = Radar & Price Alerts 🔔)
-  const [rightDockTab, setRightDockTab] = useState<'order' | 'radar'>('order');
+  // Unified Right-Side Workspace Dock ('order' = Order Ticket | 'orderbook' = Live Order Book | 'radar' = Radar & Price Alerts)
+  const [rightDockTab, setRightDockTab] = useState<'order' | 'orderbook' | 'radar'>('order');
   const [sidebarLayout, setSidebarLayout] = useState<SidebarLayoutState>(() => loadSidebarLayout());
   // Freeze initial layout values for react-resizable-panels defaultSize so live drags never re-register panels
   const initialSidebarLayoutRef = useRef<SidebarLayoutState>(sidebarLayout);
@@ -651,7 +649,7 @@ export function MarketTerminalView({
 
   // Focused mobile/tablet (< xl) workspace tab state (keeps desktop 1440px 3-column grid untouched)
   const [mobileSection, setMobileSection] = useState<
-    'chart' | 'radar' | 'order' | 'blotter' | 'watchlist'
+    'chart' | 'orderbook' | 'radar' | 'order' | 'blotter' | 'watchlist'
   >('chart');
   const [isXlViewport, setIsXlViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(min-width: 1280px)').matches : true
@@ -678,9 +676,10 @@ export function MarketTerminalView({
   }, []);
 
   const handleSelectMobileSection = useCallback(
-    (section: 'chart' | 'radar' | 'order' | 'blotter' | 'watchlist') => {
+    (section: 'chart' | 'orderbook' | 'radar' | 'order' | 'blotter' | 'watchlist') => {
       setMobileSection(section);
       if (section === 'order') setRightDockTab('order');
+      if (section === 'orderbook') setRightDockTab('orderbook');
       if (section === 'radar') setRightDockTab('radar');
       if (section === 'chart') {
         window.setTimeout(() => window.dispatchEvent(new Event('resize')), 60);
@@ -797,9 +796,9 @@ export function MarketTerminalView({
   }, [immersiveMode, rightDockTab, handleToggleSidebar]);
 
   const openRightDockTab = useCallback(
-    (tab: 'order' | 'radar') => {
+    (tab: 'order' | 'orderbook' | 'radar') => {
       setRightDockTab(tab);
-      setMobileSection(tab === 'radar' ? 'radar' : 'order');
+      setMobileSection(tab === 'radar' ? 'radar' : tab === 'orderbook' ? 'orderbook' : 'order');
       setSidebarLayout((prev) => {
         if (!prev.rightCollapsed) return prev;
         if (isXlViewport && !immersiveMode) {
@@ -815,7 +814,7 @@ export function MarketTerminalView({
     [immersiveMode, isXlViewport]
   );
 
-  const handleToggleImmersivePanel = useCallback((panel: 'order' | 'radar') => {
+  const handleToggleImmersivePanel = useCallback((panel: 'order' | 'orderbook' | 'radar') => {
     setImmersiveRightPanel((cur) => {
       if (cur === panel) return null;
       setRightDockTab(panel);
@@ -823,7 +822,7 @@ export function MarketTerminalView({
     });
   }, []);
 
-  const handleSelectImmersivePanel = useCallback((panel: 'order' | 'radar') => {
+  const handleSelectImmersivePanel = useCallback((panel: 'order' | 'orderbook' | 'radar') => {
     setRightDockTab(panel);
     setImmersiveRightPanel(panel);
   }, []);
@@ -3583,8 +3582,8 @@ export function MarketTerminalView({
     setFeedback(null);
   };
 
-  // Batch 1: Live symbol scenario decision (always matches activeSymbol's price scale)
-  const liveSymbolScenarioDecision = useMemo<ScenarioDecisionSnapshot>(() => {
+  // Batch 1: Single canonical ScenarioDecisionSnapshot computed purely from the live active symbol (zero synthetic demos)
+  const activeScenarioDecision = useMemo<ScenarioDecisionSnapshot>(() => {
     const matchingSig = (radarResult?.signals ?? []).find((s) => s.symbol === activeSymbol);
     const dir: 'LONG' | 'SHORT' =
       matchingSig?.tradeSetup?.direction === 'SELL' ? 'SHORT' : 'LONG';
@@ -3598,7 +3597,11 @@ export function MarketTerminalView({
       matchingSig?.tradeSetup?.tp1Price ??
       matchingSig?.tradeSetup?.targetPrice ??
       Number((baseEntry * (dir === 'LONG' ? 1.06 : 0.94)).toFixed(meta.precision));
+    const canonicalInstrumentKey = `${effectiveVenueId.toUpperCase()}:${activeSymbol}`;
+    const lastCandleTime =
+      candles.length > 0 ? candles[candles.length - 1].time : Math.floor(Date.now() / 1000);
     return evaluateScenarioDecision({
+      instrumentKey: canonicalInstrumentKey,
       symbol: activeSymbol,
       holdingIntent: scenarioHoldingIntent,
       direction: dir,
@@ -3614,10 +3617,11 @@ export function MarketTerminalView({
       tp1Price: tp1,
       hasOpenPosition: activeWalletHoldingQty > 1e-8,
       nowSec: Math.floor(Date.now() / 1000),
-      quoteUpdatedAtSec: Math.floor(Date.now() / 1000),
+      quoteUpdatedAtSec: Math.max(lastCandleTime, Math.floor(Date.now() / 1000) - 5),
       isSyntheticDemo: false,
     });
   }, [
+    effectiveVenueId,
     scenarioHoldingIntent,
     scenarioStyle,
     activeTimeframe,
@@ -3629,74 +3633,6 @@ export function MarketTerminalView({
     activeWalletHoldingQty,
   ]);
 
-  // Batch 1: Single canonical ScenarioDecisionSnapshot shared across Radar, K-Line sidebar & Immersive dock
-  const activeScenarioDecision = useMemo<ScenarioDecisionSnapshot>(() => {
-    if (scenarioDemoCaseId !== 'LIVE_CALC') {
-      const demo = BATCH1_SYNTHETIC_DECISION_CASES.find((c) => c.id === scenarioDemoCaseId);
-      if (demo) {
-        const base = demo.decision;
-        return evaluateScenarioDecision({
-          instrumentKey: base.instrumentKey,
-          symbol: base.symbol,
-          holdingIntent: scenarioHoldingIntent,
-          direction: base.direction,
-          style: scenarioStyle,
-          decisionTimeframe: base.decisionTimeframe,
-          triggerTimeframe: base.triggerTimeframe,
-          chartTimeframe: activeTimeframe,
-          candles: makeDemoCandles(base.currentPrice),
-          currentPrice: base.currentPrice,
-          supportLevel: base.status === 'INVALIDATED' ? 100 : base.plan.zoneLow,
-          planZoneLow: base.plan.zoneLow,
-          planZoneHigh: base.plan.zoneHigh,
-          stopLossPrice: base.plan.stopLossPrice,
-          tp1Price: base.plan.tp1Price,
-          triggerBarClose: base.status === 'INVALIDATED' ? 99.7 : base.currentPrice,
-          hasOpenPosition: base.allowExitAndProtection,
-          planId: base.planId,
-          planVersion: base.version,
-          nowSec: base.marketTimeUtcSec,
-          quoteUpdatedAtSec: base.marketTimeUtcSec,
-          isSyntheticDemo: true,
-        });
-      }
-    }
-    return liveSymbolScenarioDecision;
-  }, [
-    scenarioDemoCaseId,
-    scenarioHoldingIntent,
-    scenarioStyle,
-    activeTimeframe,
-    candles,
-    liveSymbolScenarioDecision,
-  ]);
-
-  // Order Preview binds to activeScenarioDecision when live-calculated OR when user prefilled/edited at the demo plan's scale
-  const orderPreviewDecision = useMemo<ScenarioDecisionSnapshot>(() => {
-    if (!activeScenarioDecision.isSyntheticDemo) return activeScenarioDecision;
-    const isPrefilledFromScenario = Boolean(
-      radarPrefill?.id && radarPrefill.id === activeScenarioDecision.decisionId
-    );
-    const limitNum = Number(limitPriceInput);
-    const refPx = activeScenarioDecision.plan.referenceEntryPrice;
-    const limitNearDemoScale =
-      orderType === 'LIMIT' &&
-      Number.isFinite(limitNum) &&
-      limitNum > 0 &&
-      refPx > 0 &&
-      Math.abs(limitNum - refPx) / refPx < 0.5;
-    if (isPrefilledFromScenario || limitNearDemoScale) {
-      return activeScenarioDecision;
-    }
-    return liveSymbolScenarioDecision;
-  }, [
-    activeScenarioDecision,
-    liveSymbolScenarioDecision,
-    radarPrefill?.id,
-    orderType,
-    limitPriceInput,
-  ]);
-
   // Live Order Preview deviation evaluation (NEVER moves SL/TP when entry changes!)
   const orderDeviationEvaluation = useMemo(() => {
     const proposedPx =
@@ -3704,15 +3640,15 @@ export function MarketTerminalView({
         ? Number(limitPriceInput)
         : effectivePrice;
     const planGeometry = {
-      ...orderPreviewDecision.plan,
+      ...activeScenarioDecision.plan,
       stopLossPrice:
         tpSlEnabled && parsedStopLoss && parsedStopLoss > 0
           ? parsedStopLoss
-          : orderPreviewDecision.plan.stopLossPrice,
+          : activeScenarioDecision.plan.stopLossPrice,
       tp1Price:
         tpSlEnabled && parsedTakeProfit && parsedTakeProfit > 0
           ? parsedTakeProfit
-          : orderPreviewDecision.plan.tp1Price,
+          : activeScenarioDecision.plan.tp1Price,
     };
     return evaluateEntryDeviation({
       plan: planGeometry,
@@ -3727,7 +3663,7 @@ export function MarketTerminalView({
     orderType,
     limitPriceInput,
     effectivePrice,
-    orderPreviewDecision.plan,
+    activeScenarioDecision.plan,
     tpSlEnabled,
     parsedStopLoss,
     parsedTakeProfit,
@@ -3870,16 +3806,6 @@ export function MarketTerminalView({
     []
   );
 
-  const localReviewDataset = useMemo<Batch1ReviewDataset>(
-    () => ({
-      positionMode: 'ONE_WAY',
-      fills: batch1ReviewState.paperFills,
-      planSimulations: [],
-      feeBasisNote: '本地模拟盘成交归档（含估算手续费，与实盘账户完全隔离）。',
-      windowLabel: '本地模拟账本（quantdesk_decision_review_v1）',
-    }),
-    [batch1ReviewState.paperFills]
-  );
 
   const recordLocalPaperFillForReview = useCallback(
     (params: {
@@ -4564,6 +4490,128 @@ export function MarketTerminalView({
     [activePositionSummary.rawFills, candles]
   );
 
+  // Build real Round-Trip Review dataset purely from actual synced exchange fills (LIVE) or actual paper fills (PAPER) — zero synthetic samples
+  const localReviewDataset = useMemo<Batch1ReviewDataset>(() => {
+    if (showLiveAccount) {
+      const liveFills: RawPositionFillInput[] = activePositionSummary.rawFills.map((f) => {
+        const tsSec = f.timestamp > 1e12 ? Math.floor(f.timestamp / 1000) : Math.floor(f.timestamp);
+        const venueUpper = (f.venueId || effectiveVenueId).toUpperCase();
+        const instrumentKey = `${venueUpper}:${f.symbol}`;
+        const matchedProv = provenanceRecords.find((p) => {
+          const provTsSec = p.createdAt > 1e12 ? p.createdAt / 1000 : p.createdAt;
+          const matchesSide =
+            (f.side === 'BUY' && p.positionSide === 'LONG') ||
+            (f.side === 'SELL' && p.positionSide === 'SHORT');
+          return p.symbol === f.symbol && matchesSide && Math.abs(provTsSec - tsSec) <= 300;
+        });
+        const feeKnown = Number.isFinite(f.fee) && f.fee >= 0;
+        const provCreatedSec = matchedProv
+          ? matchedProv.createdAt > 1e12
+            ? Math.floor(matchedProv.createdAt / 1000)
+            : Math.floor(matchedProv.createdAt)
+          : tsSec;
+        const attr = matchedProv
+          ? createFourFactLedgerRecord({
+              planId: matchedProv.id,
+              planVersion: 1,
+              orderId: matchedProv.exchangeOrderId ?? matchedProv.clientOrderId ?? f.id,
+              tradeIds: [f.id],
+              instrumentKey,
+              direction: matchedProv.positionSide ?? 'LONG',
+              ideaOrigin: 'SYSTEM_SCENARIO',
+              executionMethod: 'SYSTEM_MANUAL_CONFIRM',
+              userIntent: 'FOLLOW_PLAN',
+              snapshotA: matchedProv.plannedEntryPrice > 0
+                ? {
+                    frozenAtSec: provCreatedSec,
+                    scenarioLabel: matchedProv.strategyName || matchedProv.strategyMode,
+                    zoneLow: matchedProv.plannedEntryPrice,
+                    zoneHigh: matchedProv.plannedEntryPrice,
+                    referenceEntryPrice: matchedProv.plannedEntryPrice,
+                    stopLossPrice: matchedProv.plannedStopLoss ?? 0,
+                    tp1Price: matchedProv.plannedTp1 ?? 0,
+                    plannedRr: matchedProv.plannedRr ?? null,
+                    version: 1,
+                  }
+                : null,
+              snapshotB: {
+                confirmedAtSec: provCreatedSec,
+                orderType: 'LIMIT',
+                submittedPrice: matchedProv.plannedEntryPrice || f.price,
+                priceAtDecision: matchedProv.plannedEntryPrice || f.price,
+                quantity: f.quantity,
+                stopLossPrice: matchedProv.plannedStopLoss ?? null,
+                tp1Price: matchedProv.plannedTp1 ?? null,
+                explicitIntent: 'FOLLOW_PLAN',
+              },
+              snapshotC: {
+                reportedAtSec: tsSec,
+                avgFillPrice: f.price,
+                filledQuantity: f.quantity,
+                feeUsd: feeKnown ? f.fee : null,
+                protectionStatus: matchedProv.hasExchangeStopLoss ? 'VERIFIED' : 'UNVERIFIED',
+              },
+            })
+          : createFourFactLedgerRecord({
+              planId: null,
+              planVersion: null,
+              orderId: f.id,
+              tradeIds: [f.id],
+              instrumentKey,
+              direction: 'LONG',
+              ideaOrigin: 'UNKNOWN',
+              executionMethod: 'EXCHANGE_EXTERNAL_FILL',
+              userIntent: 'UNSPECIFIED',
+              snapshotA: null,
+              snapshotB: null,
+              snapshotC: {
+                reportedAtSec: tsSec,
+                avgFillPrice: f.price,
+                filledQuantity: f.quantity,
+                feeUsd: feeKnown ? f.fee : null,
+                protectionStatus: 'UNVERIFIED',
+              },
+            });
+
+        return {
+          tradeId: f.id,
+          orderId: matchedProv?.exchangeOrderId ?? matchedProv?.clientOrderId ?? f.id,
+          instrumentKey,
+          symbol: f.symbol,
+          side: f.side,
+          price: f.price,
+          quantity: f.quantity,
+          feeUsd: feeKnown ? f.fee : null,
+          timestampSec: tsSec,
+          attribution: attr,
+        };
+      });
+
+      return {
+        positionMode: 'ONE_WAY',
+        fills: liveFills,
+        planSimulations: [],
+        feeBasisNote: `仅统计 ${effectiveVenueId.toUpperCase()} 实盘已同步成交（${activeSymbol} 共 ${liveFills.length} 笔），外部交易所成交不自动贴追价标签。`,
+        windowLabel: `${effectiveVenueId.toUpperCase()} 实盘成交账本 (${activeSymbol})`,
+      };
+    }
+
+    return {
+      positionMode: 'ONE_WAY',
+      fills: batch1ReviewState.paperFills,
+      planSimulations: [],
+      feeBasisNote: '仅统计本系统模拟盘真实成交记录（不掺杂合成样本，与实盘账户完全隔离）。',
+      windowLabel: '模拟盘成交账本',
+    };
+  }, [
+    showLiveAccount,
+    activePositionSummary.rawFills,
+    effectiveVenueId,
+    provenanceRecords,
+    activeSymbol,
+    batch1ReviewState.paperFills,
+  ]);
+
   const activePaperPosition = useMemo(
     () => positions.find((p) => p.symbol === activeSymbol) ?? null,
     [positions, activeSymbol]
@@ -4878,13 +4926,14 @@ export function MarketTerminalView({
         className="xl:hidden px-2.5 py-2 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] shrink-0"
       >
         <div
-          className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-[var(--qd-input-bg)] border border-[var(--qd-border)]"
+          className="grid grid-cols-6 gap-1 p-1 rounded-xl bg-[var(--qd-input-bg)] border border-[var(--qd-border)]"
           role="tablist"
           aria-label="移动端盯盘工作区切换"
         >
           {(
             [
               { id: 'chart', label: '行情' },
+              { id: 'orderbook', label: '盘口' },
               {
                 id: 'radar',
                 label: denoisedRadarBadgeCount > 0 ? `盯盘 ${denoisedRadarBadgeCount}` : '盯盘',
@@ -7815,12 +7864,14 @@ export function MarketTerminalView({
         </div>
       );
 
-      /* Unified Right-Side Workspace Dock: 委托下单 | 盯盘 & 🔔 (Collapsible & Resizable) */
+      /* Unified Right-Side Workspace Dock: 委托下单 | 订单本 | 盯盘 & 🔔 (Collapsible & Resizable) */
       const rightDockAside = (
       <aside
         data-testid="right-dock-pane"
         className={`qd-panel xl:rounded-2xl overflow-hidden flex-col min-h-0 min-w-0 xl:h-full xl:w-full border-x-0 border-b-0 xl:border ${
-          mobileSection === 'order' || mobileSection === 'radar' ? 'flex' : 'hidden xl:flex'
+          mobileSection === 'order' || mobileSection === 'orderbook' || mobileSection === 'radar'
+            ? 'flex'
+            : 'hidden xl:flex'
         }`}
       >
         {sidebarLayout.rightCollapsed && isXlViewport && !(immersiveMode && immersiveRightPanel !== null) ? (
@@ -7867,6 +7918,21 @@ export function MarketTerminalView({
                 whileHover={{ scale: 1.05 }}
                 whileTap={{ scale: 0.94 }}
                 transition={SPRING_TACTILE}
+                onClick={() => openRightDockTab('orderbook')}
+                aria-label="展开动态订单本与盘口深度"
+                title="动态订单本 · 盘口深度"
+                className={`qd-rail-btn h-8 w-8 cursor-pointer ${
+                  rightDockTab === 'orderbook' ? 'bg-[var(--qd-accent-soft)] text-[var(--qd-accent-text)]' : ''
+                }`}
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+              </motion.button>
+
+              <motion.button
+                type="button"
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.94 }}
+                transition={SPRING_TACTILE}
                 onClick={() => openRightDockTab('radar')}
                 aria-label="展开盯盘雷达与触价提醒"
                 title="盯盘雷达 · 触价提醒"
@@ -7887,7 +7953,7 @@ export function MarketTerminalView({
               title="点击展开右侧委托与盯盘栏"
               className="hidden xl:block text-[10px] font-medium text-[var(--qd-text-muted)] hover:text-[var(--qd-text)] [writing-mode:vertical-rl] tracking-widest py-2 cursor-pointer"
             >
-              {rightDockTab === 'radar' ? '盯盘提醒' : '委托下单'}
+              {rightDockTab === 'radar' ? '盯盘提醒' : rightDockTab === 'orderbook' ? '订单本' : '委托下单'}
             </button>
           </motion.div>
         ) : (
@@ -7901,7 +7967,7 @@ export function MarketTerminalView({
             {/* TradingView-Style Dock Mode Switcher + Collapse Toggle (desktop xl+; mobile uses top workspace tabs) */}
             <div className="hidden xl:flex px-3 py-2 border-b border-[var(--qd-border)] bg-[var(--qd-surface)] items-center gap-1.5">
               <div
-                className="flex-1 grid grid-cols-2 gap-0.5 p-0.5 rounded-xl bg-[var(--qd-input-bg)] border border-[var(--qd-border)]"
+                className="flex-1 grid grid-cols-3 gap-0.5 p-0.5 rounded-xl bg-[var(--qd-input-bg)] border border-[var(--qd-border)]"
                 role="tablist"
                 aria-label="右侧工作栏切换"
               >
@@ -7911,7 +7977,7 @@ export function MarketTerminalView({
                   data-testid="right-dock-tab-order"
                   aria-selected={rightDockTab === 'order'}
                   onClick={() => setRightDockTab('order')}
-                  className={`relative py-1.5 px-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`relative py-1.5 px-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     rightDockTab === 'order'
                       ? 'text-[var(--qd-text)]'
                       : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
@@ -7923,19 +7989,34 @@ export function MarketTerminalView({
                 <button
                   type="button"
                   role="tab"
+                  data-testid="right-dock-tab-orderbook"
+                  aria-selected={rightDockTab === 'orderbook'}
+                  onClick={() => setRightDockTab('orderbook')}
+                  className={`relative py-1.5 px-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    rightDockTab === 'orderbook'
+                      ? 'text-[var(--qd-text)]'
+                      : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
+                  }`}
+                >
+                  {rightDockTab === 'orderbook' && <SlidingTabPill layoutId="right-dock-mode-pill" />}
+                  <span className="relative z-10">订单本</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   data-testid="right-dock-tab-radar"
                   aria-selected={rightDockTab === 'radar'}
                   onClick={() => setRightDockTab('radar')}
-                  className={`relative py-1.5 px-2 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`relative py-1.5 px-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
                     rightDockTab === 'radar'
                       ? 'text-[var(--qd-text)]'
                       : 'text-[var(--qd-text-muted)] hover:text-[var(--qd-text)]'
                   }`}
                 >
                   {rightDockTab === 'radar' && <SlidingTabPill layoutId="right-dock-mode-pill" />}
-                  <Radar className="relative z-10 h-3.5 w-3.5 text-[var(--qd-up)] shrink-0" />
+                  <Radar className="relative z-10 h-3 w-3 text-[var(--qd-up)] shrink-0" />
                   <span className="relative z-10">
-                    盯盘 · 🔔 {denoisedRadarBadgeCount}
+                    盯盘 {denoisedRadarBadgeCount}
                   </span>
                 </button>
               </div>
@@ -8019,8 +8100,6 @@ export function MarketTerminalView({
                     onJumpToSymbol={handleSelectSymbolWithDefaultQty}
                     onTriggerStudyReminder={handleTriggerStudyReminder}
                     scenarioDecision={activeScenarioDecision}
-                    selectedDemoCaseId={scenarioDemoCaseId}
-                    onSelectDemoCaseId={setScenarioDemoCaseId}
                     selectedScenarioStyle={scenarioStyle}
                     onSelectScenarioStyle={setScenarioStyle}
                     scenarioHoldingIntent={scenarioHoldingIntent}
@@ -8032,6 +8111,50 @@ export function MarketTerminalView({
                       setBlotterTab('positions');
                       openRightDockTab('order');
                     }}
+                  />
+                </motion.div>
+              ) : rightDockTab === 'orderbook' ? (
+                <motion.div
+                  key="dock-pane-orderbook"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                  className="flex-1 flex flex-col min-h-0"
+                >
+                  <OrderBookPanel
+                    symbol={activeSymbol}
+                    currency={meta.currency}
+                    precision={meta.precision}
+                    qtyPrecision={meta.qtyPrecision}
+                    currentPrice={currentPrice}
+                    marketType={effectiveMarketType}
+                    supportsFutures={supportsFuturesTicket}
+                    isPerpetualOnly={isPerpetualSymbol(activeSymbol)}
+                    onSelectPrice={(price, pickedSide) => {
+                      setOrderType('LIMIT');
+                      setLimitPriceInput(price.toFixed(meta.precision));
+                      if (effectiveMarketType === 'FUTURES') {
+                        setFuturesAction(pickedSide === 'BUY' ? 'OPEN_LONG' : 'OPEN_SHORT');
+                      } else {
+                        setSide(pickedSide);
+                      }
+                      openRightDockTab('order');
+                      setFeedback({
+                        ok: true,
+                        text: `已从订单本带入限价 ${price.toFixed(meta.precision)} ${meta.currency}（${pickedSide === 'BUY' ? '买单' : '卖单'}），请核对数量与风控后手动确认。`,
+                      });
+                    }}
+                    onCreateWallAlert={(price, wallSide) => {
+                      handleAddPriceAlert({
+                        symbol: activeSymbol,
+                        targetPrice: price,
+                        condition: wallSide === 'ASK' ? 'ABOVE' : 'BELOW',
+                        label: wallSide === 'ASK' ? '盘口压单阻力墙' : '盘口托单支撑墙',
+                        source: 'MANUAL',
+                      });
+                    }}
+                    onSwitchSymbol={(nextSym) => handleSelectSymbolWithDefaultQty(nextSym)}
                   />
                 </motion.div>
               ) : (
@@ -8578,8 +8701,19 @@ export function MarketTerminalView({
 
           {/* Batch 1: Low-distraction Entry Deviation Summary (reads same canonical decision object, NEVER silently moves SL/TP) */}
           <OrderDeviationStrip
-            decision={orderPreviewDecision}
+            decision={activeScenarioDecision}
             evaluation={orderDeviationEvaluation}
+            orderDirection={
+              effectiveMarketType === 'SPOT'
+                ? side === 'BUY'
+                  ? 'LONG'
+                  : 'CLOSE'
+                : futuresAction === 'OPEN_LONG'
+                  ? 'LONG'
+                  : futuresAction === 'OPEN_SHORT'
+                    ? 'SHORT'
+                    : 'CLOSE'
+            }
             selectedIntent={orderDeviationIntent}
             onSelectIntent={setOrderDeviationIntent}
             independentIdeaMode={independentIdeaMode}

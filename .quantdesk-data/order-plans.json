@@ -1,7 +1,346 @@
 {
   "version": 1,
-  "updatedAt": 1797703069,
+  "updatedAt": 1797782769,
   "plans": [
+    {
+      "planId": "PLN_AAPL_xw1e2a39eme",
+      "symbol": "AAPL/USDT:PERP",
+      "nativeSymbol": "AAPLUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "SHORT",
+      "leverage": 5,
+      "totalTargetQuantity": 2,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 340,
+      "lifecycleState": "CLOSED",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxw1e2a2_413f61e9",
+          "exchangeOrderId": "88112233",
+          "quantity": 2,
+          "executedQty": 2,
+          "price": 340.5,
+          "status": "FILLED",
+          "updatedAt": 1797782680
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797782680,
+      "updatedAt": 1797782744
+    },
+    {
+      "planId": "PLN_NEWSTK_xw1e1oakqzo",
+      "symbol": "NEWSTKB/USDT",
+      "nativeSymbol": "NEWSTKUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "LONG",
+      "leverage": 3,
+      "totalTargetQuantity": 5,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 100.126,
+      "lifecycleState": "RECONCILING",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxw1e1oa_37e45d43",
+          "exchangeOrderId": "998877",
+          "quantity": 5,
+          "executedQty": 0,
+          "price": 100.126,
+          "status": "TIMEOUT_RECONCILING",
+          "updatedAt": 1797782744
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797782679,
+      "updatedAt": 1797782768
+    },
+    {
+      "planId": "PLN_NEWSTK_xw18tunc9gu",
+      "symbol": "NEWSTKB/USDT",
+      "nativeSymbol": "NEWSTKUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "LONG",
+      "leverage": 3,
+      "totalTargetQuantity": 5,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 100.126,
+      "lifecycleState": "RECONCILING",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxw18tun_cd7e71b2",
+          "exchangeOrderId": "998877",
+          "quantity": 5,
+          "executedQty": 0,
+          "price": 100.126,
+          "status": "TIMEOUT_RECONCILING",
+          "updatedAt": 1797782442
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797782436,
+      "updatedAt": 1797782768
+    },
+    {
+      "planId": "PLN_NEWSTK_xvrkw6c56ma",
+      "symbol": "NEWSTKB/USDT",
+      "nativeSymbol": "NEWSTKUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "LONG",
+      "leverage": 3,
+      "totalTargetQuantity": 5,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 100.126,
+      "lifecycleState": "RECONCILING",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxvrkw6c_15820cd4",
+          "exchangeOrderId": "998877",
+          "quantity": 5,
+          "executedQty": 0,
+          "price": 100.126,
+          "status": "TIMEOUT_RECONCILING",
+          "updatedAt": 1797766204
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797766203,
+      "updatedAt": 1797782768
+    },
+    {
+      "planId": "PLN_NEWSTK_xvrjxluuqu7",
+      "symbol": "NEWSTKB/USDT",
+      "nativeSymbol": "NEWSTKUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "LONG",
+      "leverage": 3,
+      "totalTargetQuantity": 5,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 100.126,
+      "lifecycleState": "RECONCILING",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxvrjxlu_e7147182",
+          "exchangeOrderId": "998877",
+          "quantity": 5,
+          "executedQty": 0,
+          "price": 100.126,
+          "status": "TIMEOUT_RECONCILING",
+          "updatedAt": 1797766158
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797766158,
+      "updatedAt": 1797782768
+    },
+    {
+      "planId": "PLN_SOL_xvre4a1d32v",
+      "symbol": "SOL/USDT",
+      "nativeSymbol": "SOLUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "LONG",
+      "leverage": 3,
+      "totalTargetQuantity": 197.68,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 197.68,
+      "protectedTpQuantity": 197.68,
+      "protectionCoveragePct": 100,
+      "plannedEntryPrice": 59.53,
+      "plannedStopLoss": 59.3,
+      "plannedTakeProfit": 60.29,
+      "plannedRiskUsd": 45.47,
+      "splitReason": "分批止盈计划：Leg1 (98.84 @ TP1 59.97) + Leg2 (98.84 @ TP2 60.29)，共用同一计划总风控预算",
+      "lifecycleState": "RECONCILING",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qdp_snp_15m_SOL_tqcd1batvu",
+          "exchangeOrderId": "267072194479",
+          "splitIndex": 1,
+          "splitTotal": 2,
+          "quantity": 98.84,
+          "executedQty": 0,
+          "price": 59.53,
+          "status": "TIMEOUT_RECONCILING",
+          "updatedAt": 1797781582
+        },
+        {
+          "legIndex": 1,
+          "clientOrderId": "qdp_snp_15m_SOL_tqcd1dgdcr",
+          "exchangeOrderId": "267072197379",
+          "splitIndex": 2,
+          "splitTotal": 2,
+          "quantity": 98.84,
+          "executedQty": 0,
+          "price": 59.53,
+          "status": "TIMEOUT_RECONCILING",
+          "updatedAt": 1797781582
+        }
+      ],
+      "protectiveLegs": [
+        {
+          "kind": "TAKE_PROFIT",
+          "orderType": "TAKE_PROFIT_MARKET",
+          "algoId": "2000001915944764",
+          "clientAlgoId": "qda_TP_SOLUS_e4a1d32v_L1_nqcb",
+          "triggerPrice": 59.97,
+          "quantity": 98.84,
+          "closePosition": false,
+          "workingType": "MARK_PRICE",
+          "reduceOnly": true,
+          "status": "VERIFIED_ACTIVE",
+          "exchangeStatus": "NEW",
+          "verifiedOnExchange": true,
+          "verifiedAt": 1797766279,
+          "updatedAt": 1797766279
+        },
+        {
+          "kind": "STOP_LOSS",
+          "orderType": "STOP_MARKET",
+          "algoId": "2000001915944784",
+          "clientAlgoId": "qda_SL_SOLUS_e4a1d32v_L1_7o67",
+          "triggerPrice": 59.3,
+          "quantity": 98.84,
+          "closePosition": false,
+          "workingType": "MARK_PRICE",
+          "reduceOnly": true,
+          "status": "VERIFIED_ACTIVE",
+          "exchangeStatus": "NEW",
+          "verifiedOnExchange": true,
+          "verifiedAt": 1797766279,
+          "updatedAt": 1797766279
+        },
+        {
+          "kind": "TAKE_PROFIT",
+          "orderType": "TAKE_PROFIT_MARKET",
+          "algoId": "2000001915944832",
+          "clientAlgoId": "qda_TP_SOLUS_e4a1d32v_L2_lrrc",
+          "triggerPrice": 60.29,
+          "quantity": 98.84,
+          "closePosition": false,
+          "workingType": "MARK_PRICE",
+          "reduceOnly": true,
+          "status": "VERIFIED_ACTIVE",
+          "exchangeStatus": "NEW",
+          "verifiedOnExchange": true,
+          "verifiedAt": 1797766279,
+          "updatedAt": 1797766279
+        },
+        {
+          "kind": "STOP_LOSS",
+          "orderType": "STOP_MARKET",
+          "algoId": "2000001915944859",
+          "clientAlgoId": "qda_SL_SOLUS_e4a1d32v_L2_bmie",
+          "triggerPrice": 59.3,
+          "quantity": 98.84,
+          "closePosition": false,
+          "workingType": "MARK_PRICE",
+          "reduceOnly": true,
+          "status": "VERIFIED_ACTIVE",
+          "exchangeStatus": "NEW",
+          "verifiedOnExchange": true,
+          "verifiedAt": 1797766279,
+          "updatedAt": 1797766279
+        }
+      ],
+      "createdAt": 1797765886,
+      "updatedAt": 1797782768
+    },
+    {
+      "planId": "PLN_NEWSTK_xvrctze88y8",
+      "symbol": "NEWSTKB/USDT",
+      "nativeSymbol": "NEWSTKUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "LONG",
+      "leverage": 3,
+      "totalTargetQuantity": 5,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 100.126,
+      "lifecycleState": "RECONCILING",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxvrctze_79ea4c97",
+          "exchangeOrderId": "998877",
+          "quantity": 5,
+          "executedQty": 0,
+          "price": 100.126,
+          "status": "TIMEOUT_RECONCILING",
+          "updatedAt": 1797765844
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797765827,
+      "updatedAt": 1797782768
+    },
+    {
+      "planId": "PLN_NEWSTK_xvraeyul0sz",
+      "symbol": "NEWSTKB/USDT",
+      "nativeSymbol": "NEWSTKUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "LONG",
+      "leverage": 3,
+      "totalTargetQuantity": 5,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 100.126,
+      "lifecycleState": "RECONCILING",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxvraeyu_409448a5",
+          "exchangeOrderId": "998877",
+          "quantity": 5,
+          "executedQty": 0,
+          "price": 100.126,
+          "status": "TIMEOUT_RECONCILING",
+          "updatedAt": 1797765724
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797765714,
+      "updatedAt": 1797782768
+    },
     {
       "planId": "PLN_NEWSTK_xupyaq0kmmo",
       "symbol": "NEWSTKB/USDT",
@@ -32,7 +371,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797703003,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xupt4ccfxcb",
@@ -64,7 +403,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797702761,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xuphbbwbesn",
@@ -96,7 +435,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797702210,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xupfr1waqeh",
@@ -128,7 +467,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797702137,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_ETH_xup6m5a84q1",
@@ -149,7 +488,7 @@
       "plannedTakeProfit": 1524.64,
       "plannedRiskUsd": 46.4,
       "splitReason": "分批止盈计划：Leg1 (1.919 @ TP1 1531.4) + Leg2 (1.919 @ TP2 1524.64)，共用同一计划总风控预算",
-      "lifecycleState": "PROTECTED",
+      "lifecycleState": "RECONCILING",
       "entryLegs": [
         {
           "legIndex": 0,
@@ -160,8 +499,8 @@
           "quantity": 1.919,
           "executedQty": 0,
           "price": 1559.13,
-          "status": "OPEN",
-          "updatedAt": 1797703067
+          "status": "TIMEOUT_RECONCILING",
+          "updatedAt": 1797765258
         },
         {
           "legIndex": 1,
@@ -172,8 +511,8 @@
           "quantity": 1.919,
           "executedQty": 0,
           "price": 1559.13,
-          "status": "OPEN",
-          "updatedAt": 1797703067
+          "status": "TIMEOUT_RECONCILING",
+          "updatedAt": 1797765258
         }
       ],
       "protectiveLegs": [
@@ -243,7 +582,7 @@
         }
       ],
       "createdAt": 1797701710,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_XAU_xup0tprpfoj",
@@ -358,7 +697,7 @@
         }
       ],
       "createdAt": 1797701441,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xuofvhkbus3",
@@ -390,7 +729,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797700463,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xunvo97ivz4",
@@ -422,7 +761,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797699521,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xunka0liib6",
@@ -454,7 +793,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797698989,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xtbxk8tvlh5",
@@ -486,7 +825,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797618987,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xtbvrbojbxz",
@@ -518,7 +857,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797618903,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xtbhcgyzkgy",
@@ -550,7 +889,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797618231,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xtbbtylpk8x",
@@ -582,7 +921,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797617974,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xtaaa09eytu",
@@ -614,7 +953,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797616222,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xt3acilpdnf",
@@ -646,7 +985,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797604467,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xt2jiz8v3nw",
@@ -678,7 +1017,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797603216,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xt2h79b065q",
@@ -710,7 +1049,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797603108,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xt2geo7oa1r",
@@ -742,7 +1081,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797603071,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xt2euz8u6pr",
@@ -774,7 +1113,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797602998,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xt23cn2lf9n",
@@ -806,7 +1145,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797602461,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xt22wmm59bx",
@@ -838,7 +1177,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797602441,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_BTC_xrt10x7e1cd",
@@ -850,16 +1189,16 @@
       "direction": "LONG",
       "leverage": 3,
       "totalTargetQuantity": 0.18,
-      "filledQuantity": 0,
-      "protectedSlQuantity": 0.18,
-      "protectedTpQuantity": 0.18,
+      "filledQuantity": 0.05,
+      "protectedSlQuantity": 0.05,
+      "protectedTpQuantity": 0.302,
       "protectionCoveragePct": 100,
       "plannedEntryPrice": 45300,
       "plannedStopLoss": 45050,
       "plannedTakeProfit": 47000,
       "plannedRiskUsd": 45,
       "splitReason": "分批止盈计划：Leg1 (0.09 @ TP1 46185) + Leg2 (0.09 @ TP2 47000)，共用同一计划总风控预算",
-      "lifecycleState": "RECONCILING",
+      "lifecycleState": "PROTECTED",
       "entryLegs": [
         {
           "legIndex": 0,
@@ -868,10 +1207,10 @@
           "splitIndex": 1,
           "splitTotal": 2,
           "quantity": 0.09,
-          "executedQty": 0,
+          "executedQty": 0.05,
           "price": 45300,
-          "status": "TIMEOUT_RECONCILING",
-          "updatedAt": 1797702248
+          "status": "PARTIALLY_FILLED",
+          "updatedAt": 1797782768
         },
         {
           "legIndex": 1,
@@ -880,10 +1219,10 @@
           "splitIndex": 2,
           "splitTotal": 2,
           "quantity": 0.09,
-          "executedQty": 0,
+          "executedQty": 0.05,
           "price": 45300,
-          "status": "TIMEOUT_RECONCILING",
-          "updatedAt": 1797702248
+          "status": "PARTIALLY_FILLED",
+          "updatedAt": 1797782768
         }
       ],
       "protectiveLegs": [
@@ -897,11 +1236,11 @@
           "closePosition": false,
           "workingType": "MARK_PRICE",
           "reduceOnly": true,
-          "status": "VERIFIED_ACTIVE",
+          "status": "CANCELLED",
           "exchangeStatus": "NEW",
-          "verifiedOnExchange": true,
+          "verifiedOnExchange": false,
           "verifiedAt": 1797527153,
-          "updatedAt": 1797527153
+          "updatedAt": 1797781582
         },
         {
           "kind": "STOP_LOSS",
@@ -913,11 +1252,11 @@
           "closePosition": false,
           "workingType": "MARK_PRICE",
           "reduceOnly": true,
-          "status": "VERIFIED_ACTIVE",
+          "status": "CANCELLED",
           "exchangeStatus": "NEW",
-          "verifiedOnExchange": true,
+          "verifiedOnExchange": false,
           "verifiedAt": 1797527193,
-          "updatedAt": 1797527193
+          "updatedAt": 1797781582
         },
         {
           "kind": "TAKE_PROFIT",
@@ -929,11 +1268,11 @@
           "closePosition": false,
           "workingType": "MARK_PRICE",
           "reduceOnly": true,
-          "status": "VERIFIED_ACTIVE",
+          "status": "CANCELLED",
           "exchangeStatus": "NEW",
-          "verifiedOnExchange": true,
+          "verifiedOnExchange": false,
           "verifiedAt": 1797527193,
-          "updatedAt": 1797527193
+          "updatedAt": 1797781582
         },
         {
           "kind": "STOP_LOSS",
@@ -945,15 +1284,79 @@
           "closePosition": false,
           "workingType": "MARK_PRICE",
           "reduceOnly": true,
+          "status": "CANCELLED",
+          "exchangeStatus": "NEW",
+          "verifiedOnExchange": false,
+          "verifiedAt": 1797527193,
+          "updatedAt": 1797781582
+        },
+        {
+          "kind": "STOP_LOSS",
+          "orderType": "STOP_MARKET",
+          "algoId": "2000001916884783",
+          "clientAlgoId": "qda_SL_BTCUS_dk2zejnd_L0_66ny",
+          "triggerPrice": 45331.5,
+          "quantity": 0.05,
+          "workingType": "MARK_PRICE",
+          "positionSide": "BOTH",
+          "reduceOnly": true,
           "status": "VERIFIED_ACTIVE",
           "exchangeStatus": "NEW",
           "verifiedOnExchange": true,
-          "verifiedAt": 1797527193,
-          "updatedAt": 1797527193
+          "verifiedAt": 1797782768,
+          "updatedAt": 1797782768
+        },
+        {
+          "kind": "TAKE_PROFIT",
+          "orderType": "TAKE_PROFIT_MARKET",
+          "algoId": "2000001916884758",
+          "clientAlgoId": "qda_TP_BTCUS_dk2zejnd_L0_9vra",
+          "triggerPrice": 49032,
+          "quantity": 0.05,
+          "workingType": "MARK_PRICE",
+          "positionSide": "BOTH",
+          "reduceOnly": true,
+          "status": "VERIFIED_ACTIVE",
+          "exchangeStatus": "NEW",
+          "verifiedOnExchange": true,
+          "verifiedAt": 1797782768,
+          "updatedAt": 1797782768
+        },
+        {
+          "kind": "TAKE_PROFIT",
+          "orderType": "TAKE_PROFIT_MARKET",
+          "algoId": "2000001916818991",
+          "clientAlgoId": "qda_TP_BTCUS_yqf59qvi_L2_4xwd",
+          "triggerPrice": 46951.9,
+          "quantity": 0.126,
+          "workingType": "MARK_PRICE",
+          "positionSide": "BOTH",
+          "reduceOnly": true,
+          "status": "VERIFIED_ACTIVE",
+          "exchangeStatus": "NEW",
+          "verifiedOnExchange": true,
+          "verifiedAt": 1797782768,
+          "updatedAt": 1797782768
+        },
+        {
+          "kind": "TAKE_PROFIT",
+          "orderType": "TAKE_PROFIT_MARKET",
+          "algoId": "2000001916818871",
+          "clientAlgoId": "qda_TP_BTCUS_yqf59qvi_L1_22fs",
+          "triggerPrice": 46596.9,
+          "quantity": 0.126,
+          "workingType": "MARK_PRICE",
+          "positionSide": "BOTH",
+          "reduceOnly": true,
+          "status": "VERIFIED_ACTIVE",
+          "exchangeStatus": "NEW",
+          "verifiedOnExchange": true,
+          "verifiedAt": 1797782768,
+          "updatedAt": 1797782768
         }
       ],
       "createdAt": 1797526770,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_ORCL_xq928i2kj7m",
@@ -1021,7 +1424,7 @@
         }
       ],
       "createdAt": 1797432766,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xp0cjf0czk4",
@@ -1053,7 +1456,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797357666,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xp06akk0dox",
@@ -1084,7 +1487,7 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797357375,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
     },
     {
       "planId": "PLN_NEWSTK_xp05riy0rwp",
@@ -1115,7 +1518,167 @@
       ],
       "protectiveLegs": [],
       "createdAt": 1797357350,
-      "updatedAt": 1797703067
+      "updatedAt": 1797782768
+    },
+    {
+      "planId": "PLN_AAPL_xw18ujghfxw",
+      "symbol": "AAPL/USDT:PERP",
+      "nativeSymbol": "AAPLUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "SHORT",
+      "leverage": 5,
+      "totalTargetQuantity": 2,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 340,
+      "lifecycleState": "CLOSED",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxw18ujg_48bbbd9f",
+          "exchangeOrderId": "88112233",
+          "quantity": 2,
+          "executedQty": 2,
+          "price": 340.5,
+          "status": "FILLED",
+          "updatedAt": 1797782437
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797782437,
+      "updatedAt": 1797782442
+    },
+    {
+      "planId": "PLN_AAPL_xvrkwrxo9c9",
+      "symbol": "AAPL/USDT:PERP",
+      "nativeSymbol": "AAPLUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "SHORT",
+      "leverage": 5,
+      "totalTargetQuantity": 2,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 340,
+      "lifecycleState": "CLOSED",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxvrkwrx_779bf06e",
+          "exchangeOrderId": "88112233",
+          "quantity": 2,
+          "executedQty": 2,
+          "price": 340.5,
+          "status": "FILLED",
+          "updatedAt": 1797766203
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797766203,
+      "updatedAt": 1797766204
+    },
+    {
+      "planId": "PLN_AAPL_xvrjy7y6m7q",
+      "symbol": "AAPL/USDT:PERP",
+      "nativeSymbol": "AAPLUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "SHORT",
+      "leverage": 5,
+      "totalTargetQuantity": 2,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 340,
+      "lifecycleState": "CLOSED",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxvrjy7y_1694923a",
+          "exchangeOrderId": "88112233",
+          "quantity": 2,
+          "executedQty": 2,
+          "price": 340.5,
+          "status": "FILLED",
+          "updatedAt": 1797766159
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797766159,
+      "updatedAt": 1797766158
+    },
+    {
+      "planId": "PLN_AAPL_xvrcuoo7ht5",
+      "symbol": "AAPL/USDT:PERP",
+      "nativeSymbol": "AAPLUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "SHORT",
+      "leverage": 5,
+      "totalTargetQuantity": 2,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 340,
+      "lifecycleState": "CLOSED",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxvrcuoo_db2a6e86",
+          "exchangeOrderId": "88112233",
+          "quantity": 2,
+          "executedQty": 2,
+          "price": 340.5,
+          "status": "FILLED",
+          "updatedAt": 1797765827
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797765827,
+      "updatedAt": 1797765844
+    },
+    {
+      "planId": "PLN_AAPL_xvrafz9bdsd",
+      "symbol": "AAPL/USDT:PERP",
+      "nativeSymbol": "AAPLUSDT",
+      "venueId": "binance",
+      "executionMode": "LIVE",
+      "marketType": "FUTURES",
+      "direction": "SHORT",
+      "leverage": 5,
+      "totalTargetQuantity": 2,
+      "filledQuantity": 0,
+      "protectedSlQuantity": 0,
+      "protectedTpQuantity": 0,
+      "protectionCoveragePct": 0,
+      "plannedEntryPrice": 340,
+      "lifecycleState": "CLOSED",
+      "entryLegs": [
+        {
+          "legIndex": 0,
+          "clientOrderId": "qd_mxvrafz9_d071311a",
+          "exchangeOrderId": "88112233",
+          "quantity": 2,
+          "executedQty": 2,
+          "price": 340.5,
+          "status": "FILLED",
+          "updatedAt": 1797765715
+        }
+      ],
+      "protectiveLegs": [],
+      "createdAt": 1797765715,
+      "updatedAt": 1797765724
     },
     {
       "planId": "PLN_AAPL_xupybdsldna",
@@ -2644,6 +3207,316 @@
   ],
   "idempotency": [
     {
+      "key": "PLN_SOL_xvre4a1d32v_L2",
+      "createdAt": 1797765888,
+      "response": {
+        "approved": true,
+        "executed": true,
+        "executionChannel": "LIVE_API",
+        "clientOrderId": "qdp_snp_15m_SOL_tqcd1dgdcr",
+        "exchangeOrderId": "267072197379",
+        "planId": "PLN_SOL_xvre4a1d32v",
+        "lifecycleState": "PROTECTED",
+        "nativeSymbol": "SOLUSDT",
+        "normalizedQty": 98.84,
+        "filledPrice": 59.53,
+        "fee": 1.17678904,
+        "status": "OPEN",
+        "marketType": "FUTURES",
+        "futuresAction": "OPEN_LONG",
+        "leverage": 3,
+        "takeProfitPrice": 60.29,
+        "stopLossPrice": 59.3,
+        "takeProfitOrderId": "2000001915944832",
+        "stopLossOrderId": "2000001915944859",
+        "protectiveLegs": [
+          {
+            "kind": "TAKE_PROFIT",
+            "orderType": "TAKE_PROFIT_MARKET",
+            "algoId": "2000001915944832",
+            "clientAlgoId": "qda_TP_SOLUS_e4a1d32v_L2_lrrc",
+            "triggerPrice": 60.29,
+            "quantity": 98.84,
+            "closePosition": false,
+            "workingType": "MARK_PRICE",
+            "reduceOnly": true,
+            "status": "VERIFIED_ACTIVE",
+            "exchangeStatus": "NEW",
+            "verifiedOnExchange": true,
+            "verifiedAt": 1797765887,
+            "updatedAt": 1797765887
+          },
+          {
+            "kind": "STOP_LOSS",
+            "orderType": "STOP_MARKET",
+            "algoId": "2000001915944859",
+            "clientAlgoId": "qda_SL_SOLUS_e4a1d32v_L2_bmie",
+            "triggerPrice": 59.3,
+            "quantity": 98.84,
+            "closePosition": false,
+            "workingType": "MARK_PRICE",
+            "reduceOnly": true,
+            "status": "VERIFIED_ACTIVE",
+            "exchangeStatus": "NEW",
+            "verifiedOnExchange": true,
+            "verifiedAt": 1797765887,
+            "updatedAt": 1797765887
+          }
+        ],
+        "protectionVerified": true,
+        "protectionFailed": false,
+        "orderPlan": {
+          "planId": "PLN_SOL_xvre4a1d32v",
+          "symbol": "SOL/USDT",
+          "nativeSymbol": "SOLUSDT",
+          "venueId": "binance",
+          "executionMode": "LIVE",
+          "marketType": "FUTURES",
+          "direction": "LONG",
+          "leverage": 3,
+          "totalTargetQuantity": 197.68,
+          "filledQuantity": 0,
+          "protectedSlQuantity": 197.68,
+          "protectedTpQuantity": 197.68,
+          "protectionCoveragePct": 100,
+          "plannedEntryPrice": 59.53,
+          "plannedStopLoss": 59.3,
+          "plannedTakeProfit": 60.29,
+          "plannedRiskUsd": 45.47,
+          "splitReason": "分批止盈计划：Leg1 (98.84 @ TP1 59.97) + Leg2 (98.84 @ TP2 60.29)，共用同一计划总风控预算",
+          "lifecycleState": "PROTECTED",
+          "entryLegs": [
+            {
+              "legIndex": 0,
+              "clientOrderId": "qdp_snp_15m_SOL_tqcd1batvu",
+              "exchangeOrderId": "267072194479",
+              "splitIndex": 1,
+              "splitTotal": 2,
+              "quantity": 98.84,
+              "executedQty": 0,
+              "price": 59.53,
+              "status": "OPEN",
+              "updatedAt": 1797765887
+            },
+            {
+              "legIndex": 1,
+              "clientOrderId": "qdp_snp_15m_SOL_tqcd1dgdcr",
+              "exchangeOrderId": "267072197379",
+              "splitIndex": 2,
+              "splitTotal": 2,
+              "quantity": 98.84,
+              "executedQty": 0,
+              "price": 59.53,
+              "status": "OPEN",
+              "updatedAt": 1797765887
+            }
+          ],
+          "protectiveLegs": [
+            {
+              "kind": "TAKE_PROFIT",
+              "orderType": "TAKE_PROFIT_MARKET",
+              "algoId": "2000001915944764",
+              "clientAlgoId": "qda_TP_SOLUS_e4a1d32v_L1_nqcb",
+              "triggerPrice": 59.97,
+              "quantity": 98.84,
+              "closePosition": false,
+              "workingType": "MARK_PRICE",
+              "reduceOnly": true,
+              "status": "VERIFIED_ACTIVE",
+              "exchangeStatus": "NEW",
+              "verifiedOnExchange": true,
+              "verifiedAt": 1797765887,
+              "updatedAt": 1797765887
+            },
+            {
+              "kind": "STOP_LOSS",
+              "orderType": "STOP_MARKET",
+              "algoId": "2000001915944784",
+              "clientAlgoId": "qda_SL_SOLUS_e4a1d32v_L1_7o67",
+              "triggerPrice": 59.3,
+              "quantity": 98.84,
+              "closePosition": false,
+              "workingType": "MARK_PRICE",
+              "reduceOnly": true,
+              "status": "VERIFIED_ACTIVE",
+              "exchangeStatus": "NEW",
+              "verifiedOnExchange": true,
+              "verifiedAt": 1797765887,
+              "updatedAt": 1797765887
+            },
+            {
+              "kind": "TAKE_PROFIT",
+              "orderType": "TAKE_PROFIT_MARKET",
+              "algoId": "2000001915944832",
+              "clientAlgoId": "qda_TP_SOLUS_e4a1d32v_L2_lrrc",
+              "triggerPrice": 60.29,
+              "quantity": 98.84,
+              "closePosition": false,
+              "workingType": "MARK_PRICE",
+              "reduceOnly": true,
+              "status": "VERIFIED_ACTIVE",
+              "exchangeStatus": "NEW",
+              "verifiedOnExchange": true,
+              "verifiedAt": 1797765887,
+              "updatedAt": 1797765887
+            },
+            {
+              "kind": "STOP_LOSS",
+              "orderType": "STOP_MARKET",
+              "algoId": "2000001915944859",
+              "clientAlgoId": "qda_SL_SOLUS_e4a1d32v_L2_bmie",
+              "triggerPrice": 59.3,
+              "quantity": 98.84,
+              "closePosition": false,
+              "workingType": "MARK_PRICE",
+              "reduceOnly": true,
+              "status": "VERIFIED_ACTIVE",
+              "exchangeStatus": "NEW",
+              "verifiedOnExchange": true,
+              "verifiedAt": 1797765887,
+              "updatedAt": 1797765887
+            }
+          ],
+          "createdAt": 1797765886,
+          "updatedAt": 1797765888
+        },
+        "message": "[Binance 统一账户合约 3x · 开多] 委托成功 · 单号 #267072197379 (NEW) · 已确认保护单(SL #2000001915944859 / TP #2000001915944832)"
+      }
+    },
+    {
+      "key": "PLN_SOL_xvre4a1d32v_L1",
+      "createdAt": 1797765886,
+      "response": {
+        "approved": true,
+        "executed": true,
+        "executionChannel": "LIVE_API",
+        "clientOrderId": "qdp_snp_15m_SOL_tqcd1batvu",
+        "exchangeOrderId": "267072194479",
+        "planId": "PLN_SOL_xvre4a1d32v",
+        "lifecycleState": "PROTECTED",
+        "nativeSymbol": "SOLUSDT",
+        "normalizedQty": 98.84,
+        "filledPrice": 59.53,
+        "fee": 1.17678904,
+        "status": "OPEN",
+        "marketType": "FUTURES",
+        "futuresAction": "OPEN_LONG",
+        "leverage": 3,
+        "takeProfitPrice": 59.97,
+        "stopLossPrice": 59.3,
+        "takeProfitOrderId": "2000001915944764",
+        "stopLossOrderId": "2000001915944784",
+        "protectiveLegs": [
+          {
+            "kind": "TAKE_PROFIT",
+            "orderType": "TAKE_PROFIT_MARKET",
+            "algoId": "2000001915944764",
+            "clientAlgoId": "qda_TP_SOLUS_e4a1d32v_L1_nqcb",
+            "triggerPrice": 59.97,
+            "quantity": 98.84,
+            "closePosition": false,
+            "workingType": "MARK_PRICE",
+            "reduceOnly": true,
+            "status": "VERIFIED_ACTIVE",
+            "exchangeStatus": "NEW",
+            "verifiedOnExchange": true,
+            "verifiedAt": 1797765886,
+            "updatedAt": 1797765886
+          },
+          {
+            "kind": "STOP_LOSS",
+            "orderType": "STOP_MARKET",
+            "algoId": "2000001915944784",
+            "clientAlgoId": "qda_SL_SOLUS_e4a1d32v_L1_7o67",
+            "triggerPrice": 59.3,
+            "quantity": 98.84,
+            "closePosition": false,
+            "workingType": "MARK_PRICE",
+            "reduceOnly": true,
+            "status": "VERIFIED_ACTIVE",
+            "exchangeStatus": "NEW",
+            "verifiedOnExchange": true,
+            "verifiedAt": 1797765886,
+            "updatedAt": 1797765886
+          }
+        ],
+        "protectionVerified": true,
+        "protectionFailed": false,
+        "orderPlan": {
+          "planId": "PLN_SOL_xvre4a1d32v",
+          "symbol": "SOL/USDT",
+          "nativeSymbol": "SOLUSDT",
+          "venueId": "binance",
+          "executionMode": "LIVE",
+          "marketType": "FUTURES",
+          "direction": "LONG",
+          "leverage": 3,
+          "totalTargetQuantity": 197.68,
+          "filledQuantity": 0,
+          "protectedSlQuantity": 98.84,
+          "protectedTpQuantity": 98.84,
+          "protectionCoveragePct": 100,
+          "plannedEntryPrice": 59.53,
+          "plannedStopLoss": 59.3,
+          "plannedTakeProfit": 59.97,
+          "plannedRiskUsd": 45.47,
+          "splitReason": "分批止盈计划：Leg1 (98.84 @ TP1 59.97) + Leg2 (98.84 @ TP2 60.29)，共用同一计划总风控预算",
+          "lifecycleState": "PROTECTED",
+          "entryLegs": [
+            {
+              "legIndex": 0,
+              "clientOrderId": "qdp_snp_15m_SOL_tqcd1batvu",
+              "exchangeOrderId": "267072194479",
+              "splitIndex": 1,
+              "splitTotal": 2,
+              "quantity": 98.84,
+              "executedQty": 0,
+              "price": 59.53,
+              "status": "OPEN",
+              "updatedAt": 1797765886
+            }
+          ],
+          "protectiveLegs": [
+            {
+              "kind": "TAKE_PROFIT",
+              "orderType": "TAKE_PROFIT_MARKET",
+              "algoId": "2000001915944764",
+              "clientAlgoId": "qda_TP_SOLUS_e4a1d32v_L1_nqcb",
+              "triggerPrice": 59.97,
+              "quantity": 98.84,
+              "closePosition": false,
+              "workingType": "MARK_PRICE",
+              "reduceOnly": true,
+              "status": "VERIFIED_ACTIVE",
+              "exchangeStatus": "NEW",
+              "verifiedOnExchange": true,
+              "verifiedAt": 1797765886,
+              "updatedAt": 1797765886
+            },
+            {
+              "kind": "STOP_LOSS",
+              "orderType": "STOP_MARKET",
+              "algoId": "2000001915944784",
+              "clientAlgoId": "qda_SL_SOLUS_e4a1d32v_L1_7o67",
+              "triggerPrice": 59.3,
+              "quantity": 98.84,
+              "closePosition": false,
+              "workingType": "MARK_PRICE",
+              "reduceOnly": true,
+              "status": "VERIFIED_ACTIVE",
+              "exchangeStatus": "NEW",
+              "verifiedOnExchange": true,
+              "verifiedAt": 1797765886,
+              "updatedAt": 1797765886
+            }
+          ],
+          "createdAt": 1797765886,
+          "updatedAt": 1797765886
+        },
+        "message": "[Binance 统一账户合约 3x · 开多] 委托成功 · 单号 #267072194479 (NEW) · 已确认保护单(SL #2000001915944784 / TP #2000001915944764)"
+      }
+    },
+    {
       "key": "PLN_ETH_xup6m5a84q1_L2",
       "createdAt": 1797701712,
       "response": {
@@ -3261,626 +4134,6 @@
         },
         "tpSlWarning": "止盈单失败：通道返回错误 (HTTP 400): Precision is over the maximum defined for this asset.（确定性错误，已停止重试）；止损单失败：通道返回错误 (HTTP 400): Precision is over the maximum defined for this asset.（确定性错误，已停止重试）",
         "message": "[Binance 统一账户合约 3x · 开空] 主单已受理 #28876120044 (NEW)，但保护单挂单失败【当前仓位未受保护】：止盈单失败：通道返回错误 (HTTP 400): Precision is over the maximum defined for this asset.（确定性错误，已停止重试）；止损单失败：通道返回错误 (HTTP 400): Precision is over the maximum defined for this asset.（确定性错误，已停止重试）。请立即人工补挂止损或减仓！"
-      }
-    },
-    {
-      "key": "PLN_ETH_xtbx04ioshf_L2",
-      "createdAt": 1797618964,
-      "response": {
-        "approved": true,
-        "executed": true,
-        "executionChannel": "LIVE_API",
-        "clientOrderId": "qdp_ict_5m_ETH_tq97o3qnn0",
-        "exchangeOrderId": "8389766345696841000",
-        "planId": "PLN_ETH_xtbx04ioshf",
-        "lifecycleState": "PROTECTED",
-        "nativeSymbol": "ETHUSDT",
-        "normalizedQty": 3.887,
-        "filledPrice": 1500.17,
-        "fee": 1.1662321580000001,
-        "status": "OPEN",
-        "marketType": "FUTURES",
-        "futuresAction": "OPEN_LONG",
-        "leverage": 3,
-        "takeProfitPrice": 1516.43,
-        "stopLossPrice": 1494.13,
-        "takeProfitOrderId": "2000001908927482",
-        "stopLossOrderId": "2000001908927495",
-        "protectiveLegs": [
-          {
-            "kind": "TAKE_PROFIT",
-            "orderType": "TAKE_PROFIT_MARKET",
-            "algoId": "2000001908927482",
-            "clientAlgoId": "qda_TP_ETHUS_x04ioshf_L2_kmmz",
-            "triggerPrice": 1516.43,
-            "quantity": 3.887,
-            "closePosition": false,
-            "workingType": "MARK_PRICE",
-            "reduceOnly": true,
-            "status": "VERIFIED_ACTIVE",
-            "exchangeStatus": "NEW",
-            "verifiedOnExchange": true,
-            "verifiedAt": 1797618964,
-            "updatedAt": 1797618964
-          },
-          {
-            "kind": "STOP_LOSS",
-            "orderType": "STOP_MARKET",
-            "algoId": "2000001908927495",
-            "clientAlgoId": "qda_SL_ETHUS_x04ioshf_L2_6wkj",
-            "triggerPrice": 1494.13,
-            "quantity": 3.887,
-            "closePosition": false,
-            "workingType": "MARK_PRICE",
-            "reduceOnly": true,
-            "status": "VERIFIED_ACTIVE",
-            "exchangeStatus": "NEW",
-            "verifiedOnExchange": true,
-            "verifiedAt": 1797618964,
-            "updatedAt": 1797618964
-          }
-        ],
-        "protectionVerified": true,
-        "protectionFailed": false,
-        "orderPlan": {
-          "planId": "PLN_ETH_xtbx04ioshf",
-          "symbol": "ETH/USDT",
-          "nativeSymbol": "ETHUSDT",
-          "venueId": "binance",
-          "executionMode": "LIVE",
-          "marketType": "FUTURES",
-          "direction": "LONG",
-          "leverage": 3,
-          "totalTargetQuantity": 7.773,
-          "filledQuantity": 0,
-          "protectedSlQuantity": 7.773,
-          "protectedTpQuantity": 7.773,
-          "protectionCoveragePct": 100,
-          "plannedEntryPrice": 1500.17,
-          "plannedStopLoss": 1494.13,
-          "plannedTakeProfit": 1516.43,
-          "plannedRiskUsd": 46.95,
-          "splitReason": "分批止盈计划：Leg1 (3.886 @ TP1 1511.08) + Leg2 (3.887 @ TP2 1516.43)，共用同一计划总风控预算",
-          "lifecycleState": "PROTECTED",
-          "entryLegs": [
-            {
-              "legIndex": 0,
-              "clientOrderId": "qdp_ict_5m_ETH_tq97o1k2kz",
-              "exchangeOrderId": "8389766345696831000",
-              "splitIndex": 1,
-              "splitTotal": 2,
-              "quantity": 3.886,
-              "executedQty": 0,
-              "price": 1500.17,
-              "status": "OPEN",
-              "updatedAt": 1797618963
-            },
-            {
-              "legIndex": 1,
-              "clientOrderId": "qdp_ict_5m_ETH_tq97o3qnn0",
-              "exchangeOrderId": "8389766345696841000",
-              "splitIndex": 2,
-              "splitTotal": 2,
-              "quantity": 3.887,
-              "executedQty": 0,
-              "price": 1500.17,
-              "status": "OPEN",
-              "updatedAt": 1797618964
-            }
-          ],
-          "protectiveLegs": [
-            {
-              "kind": "TAKE_PROFIT",
-              "orderType": "TAKE_PROFIT_MARKET",
-              "algoId": "2000001908927391",
-              "clientAlgoId": "qda_TP_ETHUS_x04ioshf_L1_sz0n",
-              "triggerPrice": 1511.08,
-              "quantity": 3.886,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797618963,
-              "updatedAt": 1797618963
-            },
-            {
-              "kind": "STOP_LOSS",
-              "orderType": "STOP_MARKET",
-              "algoId": "2000001908927417",
-              "clientAlgoId": "qda_SL_ETHUS_x04ioshf_L1_cdup",
-              "triggerPrice": 1494.13,
-              "quantity": 3.886,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797618963,
-              "updatedAt": 1797618963
-            },
-            {
-              "kind": "TAKE_PROFIT",
-              "orderType": "TAKE_PROFIT_MARKET",
-              "algoId": "2000001908927482",
-              "clientAlgoId": "qda_TP_ETHUS_x04ioshf_L2_kmmz",
-              "triggerPrice": 1516.43,
-              "quantity": 3.887,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797618964,
-              "updatedAt": 1797618964
-            },
-            {
-              "kind": "STOP_LOSS",
-              "orderType": "STOP_MARKET",
-              "algoId": "2000001908927495",
-              "clientAlgoId": "qda_SL_ETHUS_x04ioshf_L2_6wkj",
-              "triggerPrice": 1494.13,
-              "quantity": 3.887,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797618964,
-              "updatedAt": 1797618964
-            }
-          ],
-          "createdAt": 1797618962,
-          "updatedAt": 1797618964
-        },
-        "message": "[Binance 统一账户合约 3x · 开多] 委托成功 · 单号 #8389766345696841000 (NEW) · 已确认保护单(SL #2000001908927495 / TP #2000001908927482)"
-      }
-    },
-    {
-      "key": "PLN_ETH_xtbx04ioshf_L1",
-      "createdAt": 1797618963,
-      "response": {
-        "approved": true,
-        "executed": true,
-        "executionChannel": "LIVE_API",
-        "clientOrderId": "qdp_ict_5m_ETH_tq97o1k2kz",
-        "exchangeOrderId": "8389766345696831000",
-        "planId": "PLN_ETH_xtbx04ioshf",
-        "lifecycleState": "PROTECTED",
-        "nativeSymbol": "ETHUSDT",
-        "normalizedQty": 3.886,
-        "filledPrice": 1500.17,
-        "fee": 1.1659321240000002,
-        "status": "OPEN",
-        "marketType": "FUTURES",
-        "futuresAction": "OPEN_LONG",
-        "leverage": 3,
-        "takeProfitPrice": 1511.08,
-        "stopLossPrice": 1494.13,
-        "takeProfitOrderId": "2000001908927391",
-        "stopLossOrderId": "2000001908927417",
-        "protectiveLegs": [
-          {
-            "kind": "TAKE_PROFIT",
-            "orderType": "TAKE_PROFIT_MARKET",
-            "algoId": "2000001908927391",
-            "clientAlgoId": "qda_TP_ETHUS_x04ioshf_L1_sz0n",
-            "triggerPrice": 1511.08,
-            "quantity": 3.886,
-            "closePosition": false,
-            "workingType": "MARK_PRICE",
-            "reduceOnly": true,
-            "status": "VERIFIED_ACTIVE",
-            "exchangeStatus": "NEW",
-            "verifiedOnExchange": true,
-            "verifiedAt": 1797618962,
-            "updatedAt": 1797618962
-          },
-          {
-            "kind": "STOP_LOSS",
-            "orderType": "STOP_MARKET",
-            "algoId": "2000001908927417",
-            "clientAlgoId": "qda_SL_ETHUS_x04ioshf_L1_cdup",
-            "triggerPrice": 1494.13,
-            "quantity": 3.886,
-            "closePosition": false,
-            "workingType": "MARK_PRICE",
-            "reduceOnly": true,
-            "status": "VERIFIED_ACTIVE",
-            "exchangeStatus": "NEW",
-            "verifiedOnExchange": true,
-            "verifiedAt": 1797618962,
-            "updatedAt": 1797618962
-          }
-        ],
-        "protectionVerified": true,
-        "protectionFailed": false,
-        "orderPlan": {
-          "planId": "PLN_ETH_xtbx04ioshf",
-          "symbol": "ETH/USDT",
-          "nativeSymbol": "ETHUSDT",
-          "venueId": "binance",
-          "executionMode": "LIVE",
-          "marketType": "FUTURES",
-          "direction": "LONG",
-          "leverage": 3,
-          "totalTargetQuantity": 7.773,
-          "filledQuantity": 0,
-          "protectedSlQuantity": 3.886,
-          "protectedTpQuantity": 3.886,
-          "protectionCoveragePct": 100,
-          "plannedEntryPrice": 1500.17,
-          "plannedStopLoss": 1494.13,
-          "plannedTakeProfit": 1511.08,
-          "plannedRiskUsd": 46.95,
-          "splitReason": "分批止盈计划：Leg1 (3.886 @ TP1 1511.08) + Leg2 (3.887 @ TP2 1516.43)，共用同一计划总风控预算",
-          "lifecycleState": "PROTECTED",
-          "entryLegs": [
-            {
-              "legIndex": 0,
-              "clientOrderId": "qdp_ict_5m_ETH_tq97o1k2kz",
-              "exchangeOrderId": "8389766345696831000",
-              "splitIndex": 1,
-              "splitTotal": 2,
-              "quantity": 3.886,
-              "executedQty": 0,
-              "price": 1500.17,
-              "status": "OPEN",
-              "updatedAt": 1797618962
-            }
-          ],
-          "protectiveLegs": [
-            {
-              "kind": "TAKE_PROFIT",
-              "orderType": "TAKE_PROFIT_MARKET",
-              "algoId": "2000001908927391",
-              "clientAlgoId": "qda_TP_ETHUS_x04ioshf_L1_sz0n",
-              "triggerPrice": 1511.08,
-              "quantity": 3.886,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797618962,
-              "updatedAt": 1797618962
-            },
-            {
-              "kind": "STOP_LOSS",
-              "orderType": "STOP_MARKET",
-              "algoId": "2000001908927417",
-              "clientAlgoId": "qda_SL_ETHUS_x04ioshf_L1_cdup",
-              "triggerPrice": 1494.13,
-              "quantity": 3.886,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797618962,
-              "updatedAt": 1797618962
-            }
-          ],
-          "createdAt": 1797618962,
-          "updatedAt": 1797618963
-        },
-        "message": "[Binance 统一账户合约 3x · 开多] 委托成功 · 单号 #8389766345696831000 (NEW) · 已确认保护单(SL #2000001908927417 / TP #2000001908927391)"
-      }
-    },
-    {
-      "key": "PLN_ETH_xta5pf43a7e_L2",
-      "createdAt": 1797616011,
-      "response": {
-        "approved": true,
-        "executed": true,
-        "executionChannel": "LIVE_API",
-        "clientOrderId": "qdp_ma_15m_ETH_tq95e2jea2",
-        "exchangeOrderId": "8389766345667778000",
-        "planId": "PLN_ETH_xta5pf43a7e",
-        "lifecycleState": "PROTECTED",
-        "nativeSymbol": "ETHUSDT",
-        "normalizedQty": 3.686,
-        "filledPrice": 1493.07,
-        "fee": 1.1006912039999999,
-        "status": "OPEN",
-        "marketType": "FUTURES",
-        "futuresAction": "OPEN_LONG",
-        "leverage": 3,
-        "takeProfitPrice": 1511.53,
-        "stopLossPrice": 1484.5,
-        "takeProfitOrderId": "2000001908745656",
-        "stopLossOrderId": "2000001908745670",
-        "protectiveLegs": [
-          {
-            "kind": "TAKE_PROFIT",
-            "orderType": "TAKE_PROFIT_MARKET",
-            "algoId": "2000001908745656",
-            "clientAlgoId": "qda_TP_ETHUS_5pf43a7e_L2_7knr",
-            "triggerPrice": 1511.53,
-            "quantity": 3.686,
-            "closePosition": false,
-            "workingType": "MARK_PRICE",
-            "reduceOnly": true,
-            "status": "VERIFIED_ACTIVE",
-            "exchangeStatus": "NEW",
-            "verifiedOnExchange": true,
-            "verifiedAt": 1797616010,
-            "updatedAt": 1797616010
-          },
-          {
-            "kind": "STOP_LOSS",
-            "orderType": "STOP_MARKET",
-            "algoId": "2000001908745670",
-            "clientAlgoId": "qda_SL_ETHUS_5pf43a7e_L2_7cof",
-            "triggerPrice": 1484.5,
-            "quantity": 3.686,
-            "closePosition": false,
-            "workingType": "MARK_PRICE",
-            "reduceOnly": true,
-            "status": "VERIFIED_ACTIVE",
-            "exchangeStatus": "NEW",
-            "verifiedOnExchange": true,
-            "verifiedAt": 1797616010,
-            "updatedAt": 1797616010
-          }
-        ],
-        "protectionVerified": true,
-        "protectionFailed": false,
-        "orderPlan": {
-          "planId": "PLN_ETH_xta5pf43a7e",
-          "symbol": "ETH/USDT",
-          "nativeSymbol": "ETHUSDT",
-          "venueId": "binance",
-          "executionMode": "LIVE",
-          "marketType": "FUTURES",
-          "direction": "LONG",
-          "leverage": 3,
-          "totalTargetQuantity": 7.372,
-          "filledQuantity": 0,
-          "protectedSlQuantity": 7.372,
-          "protectedTpQuantity": 7.372,
-          "protectionCoveragePct": 100,
-          "plannedEntryPrice": 1493.07,
-          "plannedStopLoss": 1484.5,
-          "plannedTakeProfit": 1511.53,
-          "plannedRiskUsd": 63.18,
-          "splitReason": "分批止盈计划：Leg1 (3.686 @ TP1 1507) + Leg2 (3.686 @ TP2 1511.53)，共用同一计划总风控预算",
-          "lifecycleState": "PROTECTED",
-          "entryLegs": [
-            {
-              "legIndex": 0,
-              "clientOrderId": "qdp_ma_15m_ETH_tq95e01k8t",
-              "exchangeOrderId": "8389766345667757000",
-              "splitIndex": 1,
-              "splitTotal": 2,
-              "quantity": 3.686,
-              "executedQty": 0,
-              "price": 1493.07,
-              "status": "OPEN",
-              "updatedAt": 1797616010
-            },
-            {
-              "legIndex": 1,
-              "clientOrderId": "qdp_ma_15m_ETH_tq95e2jea2",
-              "exchangeOrderId": "8389766345667778000",
-              "splitIndex": 2,
-              "splitTotal": 2,
-              "quantity": 3.686,
-              "executedQty": 0,
-              "price": 1493.07,
-              "status": "OPEN",
-              "updatedAt": 1797616010
-            }
-          ],
-          "protectiveLegs": [
-            {
-              "kind": "TAKE_PROFIT",
-              "orderType": "TAKE_PROFIT_MARKET",
-              "algoId": "2000001908745568",
-              "clientAlgoId": "qda_TP_ETHUS_5pf43a7e_L1_fv8t",
-              "triggerPrice": 1507,
-              "quantity": 3.686,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797616010,
-              "updatedAt": 1797616010
-            },
-            {
-              "kind": "STOP_LOSS",
-              "orderType": "STOP_MARKET",
-              "algoId": "2000001908745592",
-              "clientAlgoId": "qda_SL_ETHUS_5pf43a7e_L1_yebt",
-              "triggerPrice": 1484.5,
-              "quantity": 3.686,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797616010,
-              "updatedAt": 1797616010
-            },
-            {
-              "kind": "TAKE_PROFIT",
-              "orderType": "TAKE_PROFIT_MARKET",
-              "algoId": "2000001908745656",
-              "clientAlgoId": "qda_TP_ETHUS_5pf43a7e_L2_7knr",
-              "triggerPrice": 1511.53,
-              "quantity": 3.686,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797616010,
-              "updatedAt": 1797616010
-            },
-            {
-              "kind": "STOP_LOSS",
-              "orderType": "STOP_MARKET",
-              "algoId": "2000001908745670",
-              "clientAlgoId": "qda_SL_ETHUS_5pf43a7e_L2_7cof",
-              "triggerPrice": 1484.5,
-              "quantity": 3.686,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797616010,
-              "updatedAt": 1797616010
-            }
-          ],
-          "createdAt": 1797616009,
-          "updatedAt": 1797616011
-        },
-        "message": "[Binance 统一账户合约 3x · 开多] 委托成功 · 单号 #8389766345667778000 (NEW) · 已确认保护单(SL #2000001908745670 / TP #2000001908745656)"
-      }
-    },
-    {
-      "key": "PLN_ETH_xta5pf43a7e_L1",
-      "createdAt": 1797616010,
-      "response": {
-        "approved": true,
-        "executed": true,
-        "executionChannel": "LIVE_API",
-        "clientOrderId": "qdp_ma_15m_ETH_tq95e01k8t",
-        "exchangeOrderId": "8389766345667757000",
-        "planId": "PLN_ETH_xta5pf43a7e",
-        "lifecycleState": "PROTECTED",
-        "nativeSymbol": "ETHUSDT",
-        "normalizedQty": 3.686,
-        "filledPrice": 1493.07,
-        "fee": 1.1006912039999999,
-        "status": "OPEN",
-        "marketType": "FUTURES",
-        "futuresAction": "OPEN_LONG",
-        "leverage": 3,
-        "takeProfitPrice": 1507,
-        "stopLossPrice": 1484.5,
-        "takeProfitOrderId": "2000001908745568",
-        "stopLossOrderId": "2000001908745592",
-        "protectiveLegs": [
-          {
-            "kind": "TAKE_PROFIT",
-            "orderType": "TAKE_PROFIT_MARKET",
-            "algoId": "2000001908745568",
-            "clientAlgoId": "qda_TP_ETHUS_5pf43a7e_L1_fv8t",
-            "triggerPrice": 1507,
-            "quantity": 3.686,
-            "closePosition": false,
-            "workingType": "MARK_PRICE",
-            "reduceOnly": true,
-            "status": "VERIFIED_ACTIVE",
-            "exchangeStatus": "NEW",
-            "verifiedOnExchange": true,
-            "verifiedAt": 1797616009,
-            "updatedAt": 1797616009
-          },
-          {
-            "kind": "STOP_LOSS",
-            "orderType": "STOP_MARKET",
-            "algoId": "2000001908745592",
-            "clientAlgoId": "qda_SL_ETHUS_5pf43a7e_L1_yebt",
-            "triggerPrice": 1484.5,
-            "quantity": 3.686,
-            "closePosition": false,
-            "workingType": "MARK_PRICE",
-            "reduceOnly": true,
-            "status": "VERIFIED_ACTIVE",
-            "exchangeStatus": "NEW",
-            "verifiedOnExchange": true,
-            "verifiedAt": 1797616009,
-            "updatedAt": 1797616009
-          }
-        ],
-        "protectionVerified": true,
-        "protectionFailed": false,
-        "orderPlan": {
-          "planId": "PLN_ETH_xta5pf43a7e",
-          "symbol": "ETH/USDT",
-          "nativeSymbol": "ETHUSDT",
-          "venueId": "binance",
-          "executionMode": "LIVE",
-          "marketType": "FUTURES",
-          "direction": "LONG",
-          "leverage": 3,
-          "totalTargetQuantity": 7.372,
-          "filledQuantity": 0,
-          "protectedSlQuantity": 3.686,
-          "protectedTpQuantity": 3.686,
-          "protectionCoveragePct": 100,
-          "plannedEntryPrice": 1493.07,
-          "plannedStopLoss": 1484.5,
-          "plannedTakeProfit": 1507,
-          "plannedRiskUsd": 63.18,
-          "splitReason": "分批止盈计划：Leg1 (3.686 @ TP1 1507) + Leg2 (3.686 @ TP2 1511.53)，共用同一计划总风控预算",
-          "lifecycleState": "PROTECTED",
-          "entryLegs": [
-            {
-              "legIndex": 0,
-              "clientOrderId": "qdp_ma_15m_ETH_tq95e01k8t",
-              "exchangeOrderId": "8389766345667757000",
-              "splitIndex": 1,
-              "splitTotal": 2,
-              "quantity": 3.686,
-              "executedQty": 0,
-              "price": 1493.07,
-              "status": "OPEN",
-              "updatedAt": 1797616009
-            }
-          ],
-          "protectiveLegs": [
-            {
-              "kind": "TAKE_PROFIT",
-              "orderType": "TAKE_PROFIT_MARKET",
-              "algoId": "2000001908745568",
-              "clientAlgoId": "qda_TP_ETHUS_5pf43a7e_L1_fv8t",
-              "triggerPrice": 1507,
-              "quantity": 3.686,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797616009,
-              "updatedAt": 1797616009
-            },
-            {
-              "kind": "STOP_LOSS",
-              "orderType": "STOP_MARKET",
-              "algoId": "2000001908745592",
-              "clientAlgoId": "qda_SL_ETHUS_5pf43a7e_L1_yebt",
-              "triggerPrice": 1484.5,
-              "quantity": 3.686,
-              "closePosition": false,
-              "workingType": "MARK_PRICE",
-              "reduceOnly": true,
-              "status": "VERIFIED_ACTIVE",
-              "exchangeStatus": "NEW",
-              "verifiedOnExchange": true,
-              "verifiedAt": 1797616009,
-              "updatedAt": 1797616009
-            }
-          ],
-          "createdAt": 1797616009,
-          "updatedAt": 1797616010
-        },
-        "message": "[Binance 统一账户合约 3x · 开多] 委托成功 · 单号 #8389766345667757000 (NEW) · 已确认保护单(SL #2000001908745592 / TP #2000001908745568)"
       }
     }
   ]

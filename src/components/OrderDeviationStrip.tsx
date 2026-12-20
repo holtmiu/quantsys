@@ -9,6 +9,7 @@ import { cn } from '../lib/utils';
 interface OrderDeviationStripProps {
   decision: ScenarioDecisionSnapshot;
   evaluation: EntryDeviationEvaluation;
+  orderDirection?: 'LONG' | 'SHORT' | 'CLOSE';
   selectedIntent: UserDecisionIntent;
   onSelectIntent: (intent: UserDecisionIntent) => void;
   independentIdeaMode: boolean;
@@ -25,11 +26,36 @@ const QUICK_INTENTS: UserDecisionIntent[] = [
 export function OrderDeviationStrip({
   decision,
   evaluation,
+  orderDirection,
   selectedIntent,
   onSelectIntent,
   independentIdeaMode,
   onToggleIndependentIdea,
 }: OrderDeviationStripProps) {
+  // Never apply an entry-plan deviation strip to a closing/exit order
+  if (orderDirection === 'CLOSE') {
+    return null;
+  }
+
+  // Never show a SHORT plan's SL/TP inside a LONG order ticket (or vice versa)
+  if (orderDirection && orderDirection !== decision.direction) {
+    return (
+      <div
+        data-testid="order-deviation-direction-mismatch"
+        className="rounded-xl border border-[var(--qd-border)] bg-[var(--qd-surface-alt)]/70 px-2.5 py-2 text-[11px] flex items-start gap-2 text-[var(--qd-text-secondary)]"
+      >
+        <Info className="h-3.5 w-3.5 text-[var(--qd-text-muted)] shrink-0 mt-0.5" />
+        <span className="leading-relaxed">
+          当前雷达主场景为{decision.direction === 'SHORT' ? '做空' : '做多'}计划（
+          <span className="font-mono tabular-nums">
+            {evaluation.originalZoneLow}–{evaluation.originalZoneHigh}
+          </span>
+          ），与当前「{orderDirection === 'LONG' ? '买入做多' : '卖出开空'}」方向相反，不套用原计划盈亏比。
+        </span>
+      </div>
+    );
+  }
+
   // Low-distraction rule: when inside plan zone and applicable, keep ultra-quiet 1-line confirmation
   if (evaluation.applicable && !evaluation.isSignificantDeviation && !independentIdeaMode) {
     return (

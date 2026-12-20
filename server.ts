@@ -64,6 +64,7 @@ import {
   fetchUnifiedSentimentFeed,
   testSentimentProvider,
 } from './src/server/sentimentGateway.ts';
+import { fetchLiveOrderBook } from './src/server/orderBookData.ts';
 import {
   fetchRealKlines,
   fetchRealMultiAssetTickers,
@@ -1379,6 +1380,22 @@ async function startServer() {
     const symbol: SymbolId = isValidCanonicalSymbol(rawSymbol) ? rawSymbol : 'BTC/USDT';
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
     const payload = await fetchBinanceDerivativesSentiment(symbol, fetch, bypassCache);
+    if (payload.supported) {
+      globalBackgroundMonitor.recordMarketDataTick();
+    }
+    res.json(payload);
+  });
+
+  app.get('/api/market/orderbook', async (req, res) => {
+    const rawSymbol = String(req.query.symbol ?? 'BTC/USDT').trim().toUpperCase();
+    const symbol: SymbolId = isValidCanonicalSymbol(rawSymbol) ? rawSymbol : 'BTC/USDT';
+    const rawMarketType = String(req.query.marketType ?? 'SPOT').trim().toUpperCase();
+    const marketType = rawMarketType === 'FUTURES' ? 'FUTURES' : 'SPOT';
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    const limit = Number.isFinite(rawLimit) ? Math.max(20, Math.min(100, Math.floor(rawLimit))) : 50;
+    const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    const payload = await fetchLiveOrderBook(symbol, marketType, limit, fetch, { bypassCache });
     if (payload.supported) {
       globalBackgroundMonitor.recordMarketDataTick();
     }

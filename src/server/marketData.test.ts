@@ -9,8 +9,10 @@ import {
 } from '../quant/marketGenerator.ts';
 import {
   aggregateCandles,
+  clearMarketDataQuoteCachesForTest,
   computeRolling24hStatsFromCandles,
   fetchRealKlines,
+  fetchRealMultiAssetTickers,
   normalizeEastMoneyHit,
   normalizeYahooHit,
   parseYahooChartResponse,
@@ -469,6 +471,33 @@ test('computeRolling24hStatsFromCandles computes true 24h change and range inste
   });
   const stats1h = computeRolling24hStatsFromCandles(candles1h, '1h');
   assert.equal(stats1h.change24hPct, -2.0);
+});
+
+test('fetchRealMultiAssetTickers falls back to /fapi/v1/ticker/price and lastRealQuoteCache instead of fake simulated-feed 252.91', async () => {
+  clearMarketDataQuoteCachesForTest();
+
+  // 1. When 24hr endpoint transiently fails but lightweight /fapi/v1/ticker/price succeeds -> returns real 142.38
+  const priceOnlyFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/fapi/v1/ticker/24hr')) {
+      return new Response('rate limited', { status: 429 });
+    }
+    if (url.includes('/fapi/v1/ticker/price?symbol=ANTUSDT')) {
+      return new Response(JSON.stringify({ symbol: 'ANTUSDT', price: '142.38' }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  const first = await fetchRealMultiAssetTickers(['ANT/USDT:PERP'], priceOnlyFetch);
+  assert.equal(first.tickers['ANT/USDT:PERP']?.source, 'live-binance');
+  assert.equal(first.tickers['ANT/USDT:PERP']?.price, 142.38);
+
+  // 2. When BOTH 24hr and price endpoints transiently fail right after a verified live quote ->
+  //    serves stale-while-revalidate 142.38 live quote instead of fabricating simulated-feed 252.91
+  const totalOutageFetch: typeof fetch = (async () => new Response('timeout', { status: 504 })) as typeof fetch;
+  const second = await fetchRealMultiAssetTickers(['ANT/USDT:PERP'], totalOutageFetch);
+  assert.equal(second.tickers['ANT/USDT:PERP']?.source, 'live-binance');
+  assert.equal(second.tickers['ANT/USDT:PERP']?.price, 142.38);
 });
 
 

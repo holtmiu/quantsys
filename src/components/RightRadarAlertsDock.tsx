@@ -83,10 +83,12 @@ import type {
 import { cn } from '../lib/utils';
 import { MarketEnvironmentFilterPanel } from './MarketEnvironmentFilterPanel';
 import { ScenarioDecisionCard } from './ScenarioDecisionCard';
-import type {
-  ExecutionStyle,
-  HoldingIntent,
-  ScenarioDecisionSnapshot,
+import {
+  inferSignalMarketType,
+  validateExecutableRadarSignal,
+  type ExecutionStyle,
+  type HoldingIntent,
+  type ScenarioDecisionSnapshot,
 } from '../quant/scenarioDecision';
 
 interface RightRadarAlertsDockProps {
@@ -575,6 +577,17 @@ export function RightRadarAlertsDock({
       };
     }
     if (sig.tradeSetup) {
+      const sigMarketType = inferSignalMarketType(sig.symbol);
+      const verdict = validateExecutableRadarSignal(sig, {
+        symbol: sig.symbol,
+        marketType: sigMarketType,
+        chartTimeframe: sig.timeframe,
+        currentPrice: sig.symbol === activeSymbol && currentPrice > 0 ? currentPrice : sig.currentPrice,
+        nowSec: Math.floor(Date.now() / 1000),
+      });
+      if (!verdict.executable) {
+        return null;
+      }
       const useAgg = Boolean(
         sig.id === activeSymbolSignal?.id &&
           entryTierChoice === 'AGGRESSIVE' &&
@@ -589,6 +602,7 @@ export function RightRadarAlertsDock({
         id: `dock-${sig.id}-${Date.now()}`,
         symbol: sig.symbol,
         timeframe: sig.timeframe,
+        marketType: sigMarketType,
         side: sig.tradeSetup.direction,
         orderType: isImmediateMarket ? 'MARKET' : 'LIMIT',
         limitPrice: useAgg && agg ? agg.entryPrice : sig.tradeSetup.entryPrice,
@@ -613,6 +627,7 @@ export function RightRadarAlertsDock({
               ? '🚀 放量突破跟进'
               : sig.actionLabel,
         reason: useAgg && agg ? `${sig.symbol} ${agg.basis}` : sig.headline,
+        allowFuturesAutoRoute: false,
       };
     }
     // Never fabricate a directional LONG prefill from spot addPlan when tradeSetup is absent

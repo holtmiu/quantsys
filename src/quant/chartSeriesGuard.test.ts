@@ -3,9 +3,12 @@ import { describe, it } from 'node:test';
 import {
   applyLivePriceToOwnedSeries,
   buildSeriesCacheKey,
+  isLiveMarketDataSource,
+  prioritizeActiveSymbol,
   resolveSeriesTransition,
   sanitizeCandlesForChart,
   selectActiveOwnedCandles,
+  shouldAcceptTickerUpdate,
   shouldCommitAsyncResponse,
   type OwnedCandleSeries,
 } from './chartSeriesGuard';
@@ -185,5 +188,80 @@ describe('chartSeriesGuard — rapid symbol/timeframe switching isolation', () =
     assert.equal(cleaned[1].time, 200);
     assert.equal(cleaned[1].close, 104);
     assert.equal(buildSeriesCacheKey('googl.us', '1h'), 'GOOGL.US::1h');
+  });
+
+  it('blocks simulated-feed fallback price (e.g. 252.91) from patching live-binance candles (142.38)', () => {
+    const antLive5m: OwnedCandleSeries = {
+      symbol: 'ANT/USDT:PERP',
+      timeframe: '5m',
+      candles: makeCandles(142.38, 10),
+      source: 'live-binance',
+      loading: false,
+    };
+
+    // Exact regression from screenshot: simulated-feed 252.91 (+77%) must NEVER touch live 142.38 candle
+    const patchedBySim = applyLivePriceToOwnedSeries(
+      antLive5m,
+      'ANT/USDT:PERP',
+      '5m',
+      252.91,
+      'simulated-feed'
+    );
+    assert.strictEqual(patchedBySim, antLive5m);
+    assert.ok(patchedBySim.candles[patchedBySim.candles.length - 1].high < 145);
+
+    // Even if an unverified/stale tick arrives with live-binance tag, +77% single-tick jump on 5m is blocked
+    const patchedBySpuriousJump = applyLivePriceToOwnedSeries(
+      antLive5m,
+      'ANT/USDT:PERP',
+      '5m',
+      252.91,
+      'live-binance'
+    );
+    assert.strictEqual(patchedBySpuriousJump, antLive5m);
+
+    // Normal live-binance tick (142.85) is still applied cleanly
+    const patchedByReal = applyLivePriceToOwnedSeries(
+      antLive5m,
+      'ANT/USDT:PERP',
+      '5m',
+      142.85,
+      'live-binance'
+    );
+    assert.notStrictEqual(patchedByReal, antLive5m);
+    assert.equal(patchedByReal.candles[patchedByReal.candles.length - 1].close, 142.85);
+  });
+
+  it('shouldAcceptTickerUpdate prevents simulated-feed fallback from downgrading a verified live ticker', () => {
+    assert.equal(isLiveMarketDataSource('live-binance'), true);
+    assert.equal(isLiveMarketDataSource('live-yahoo'), true);
+    assert.equal(isLiveMarketDataSource('simulated-feed'), false);
+
+    assert.equal(
+      shouldAcceptTickerUpdate({ exchangeSource: 'live-binance', price: 142.38 }, 'simulated-feed'),
+      false
+    );
+    assert.equal(
+      shouldAcceptTickerUpdate({ exchangeSource: 'live-binance', price: 142.38 }, 'live-binance'),
+      true
+    );
+    assert.equal(
+      shouldAcceptTickerUpdate({ exchangeSource: 'simulated-feed', price: 252.91 }, 'live-binance'),
+      true
+    );
+    assert.equal(shouldAcceptTickerUpdate(undefined, 'simulated-feed'), true);
+  });
+
+  it('prioritizeActiveSymbol puts active custom perpetual first so slice caps never drop it', () => {
+    const items = [
+      { symbol: 'BTC/USDT' },
+      { symbol: 'ETH/USDT' },
+      { symbol: 'ANT/USDT:PERP' },
+    ];
+    const ordered = prioritizeActiveSymbol(items, 'ANT/USDT:PERP');
+    assert.deepEqual(
+      ordered.map((x) => x.symbol),
+      ['ANT/USDT:PERP', 'BTC/USDT', 'ETH/USDT']
+    );
   });
 });

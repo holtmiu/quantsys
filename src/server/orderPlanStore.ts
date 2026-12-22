@@ -222,6 +222,43 @@ export function saveAllOrderPlans(
   writeStoreAtomic(safePath, store);
 }
 
+/**
+ * Mark an existing order plan as exited via STOP_LOSS so the backend re-entry guard
+ * blocks re-opening the same plan/idea until a new confirmed signal + fresh risk budget
+ * verification are provided.
+ */
+export function markOrderPlanStoppedOut(params: {
+  planId: string;
+  stoppedOutAt?: number;
+  note?: string;
+  planStorePath?: string;
+}): OrderPlanRecord | null {
+  const safePath = resolveSafeStorePath(params.planStorePath);
+  const store = readStore(safePath);
+  const idx = store.plans.findIndex((p) => p.planId === params.planId);
+  if (idx < 0) return null;
+  const nowSec =
+    typeof params.stoppedOutAt === 'number' && Number.isFinite(params.stoppedOutAt) && params.stoppedOutAt > 0
+      ? Math.floor(params.stoppedOutAt)
+      : Math.floor(Date.now() / 1000);
+  const existing = store.plans[idx];
+  const nextNotes = [
+    ...(existing.reconcileNotes ?? []),
+    params.note ?? `已触发止损离场（${new Date(nowSec * 1000).toISOString()}），同一思路须新信号并复核风险预算方可重开`,
+  ].slice(-8);
+  store.plans[idx] = {
+    ...existing,
+    lifecycleState: 'CLOSED',
+    exitReason: 'STOP_LOSS',
+    stoppedOutAt: nowSec,
+    reconcileNotes: nextNotes,
+    updatedAt: Math.max(existing.updatedAt, nowSec),
+  };
+  store.updatedAt = Math.max(store.updatedAt, nowSec);
+  writeStoreAtomic(safePath, store);
+  return store.plans[idx];
+}
+
 export function lookupIdempotentResponse(
   idempotencyKey: string,
   customFilePath?: string

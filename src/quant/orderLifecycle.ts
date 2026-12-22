@@ -1,12 +1,24 @@
+import { isPerpetualSymbol } from './marketGenerator.ts';
 import { doesPositionMatchSymbol } from './provenance.ts';
+import {
+  createFourFactLedgerRecord,
+  type RawPositionFillInput,
+} from './roundTripReview.ts';
 import type {
+  ExchangeId,
   ExecutionMode,
+  MarketDataSource,
+  MarketType,
   OrderLifecycleState,
   OrderPlanEntryLeg,
   OrderPlanRecord,
   OrderRecord,
+  OrderSide,
+  PositionTradeFill,
   ProtectiveOrderLeg,
+  ProvenanceHealthReport,
   ReconciliationDiffItem,
+  TradeStrategyProvenance,
   VenueOpenOrderItem,
   VenuePositionItem,
 } from './types.ts';
@@ -420,17 +432,34 @@ export function computeCanonicalActiveOpenOrders(params: {
  * (both standard orders and Algo/conditional orders), returning updated plan states and
  * concrete reconciliation diffs whenever mismatches or unprotected exposures exist.
  */
+export interface ConfirmedStopLossEvent {
+  planId: string;
+  stoppedOutAt: number;
+  matchedOrderId: string;
+  matchedTradeId?: string;
+}
+
 export function reconcilePlansAgainstExchange(params: {
   plans: OrderPlanRecord[];
   positions: VenuePositionItem[];
   openOrders: VenueOpenOrderItem[];
+  confirmedFills?: Array<{
+    exchangeOrderId?: string;
+    clientOrderId?: string;
+    tradeId?: string;
+    side?: OrderSide;
+    price?: number;
+    timestamp?: number;
+  }>;
   nowSec?: number;
 }): {
   updatedPlans: OrderPlanRecord[];
   diffs: ReconciliationDiffItem[];
+  stoppedOutEvents: ConfirmedStopLossEvent[];
 } {
   const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
   const diffs: ReconciliationDiffItem[] = [];
+  const stoppedOutEvents: ConfirmedStopLossEvent[] = [];
 
   const openByExId = new Map<string, VenueOpenOrderItem>();
   const openByClientId = new Map<string, VenueOpenOrderItem>();
@@ -439,6 +468,15 @@ export function reconcilePlansAgainstExchange(params: {
     if (o.algoId) openByExId.set(o.algoId, o);
     if (o.clientOrderId) openByClientId.set(o.clientOrderId, o);
     if (o.clientAlgoId) openByClientId.set(o.clientAlgoId, o);
+  }
+
+  const confirmedFillByOrderId = new Map<
+    string,
+    { exchangeOrderId?: string; clientOrderId?: string; tradeId?: string; side?: OrderSide; price?: number; timestamp?: number }
+  >();
+  for (const f of params.confirmedFills ?? []) {
+    if (f.exchangeOrderId) confirmedFillByOrderId.set(f.exchangeOrderId, f);
+    if (f.clientOrderId) confirmedFillByOrderId.set(f.clientOrderId, f);
   }
 
   const updatedPlans = params.plans.map((plan) => {
@@ -589,6 +627,52 @@ export function reconcilePlansAgainstExchange(params: {
       });
     }
 
+    // Strict ID-only check: did any confirmed fill match a tracked STOP_LOSS protective leg?
+    const expectedSlCloseSide: OrderSide = plan.direction === 'SHORT' ? 'BUY' : 'SELL';
+    let confirmedSlEvent: ConfirmedStopLossEvent | null = null;
+    for (let i = 0; i < nextProtectiveLegs.length; i++) {
+      const pLeg = nextProtectiveLegs[i];
+      if (pLeg.kind !== 'STOP_LOSS') continue;
+      const matchedFill =
+        (pLeg.algoId ? confirmedFillByOrderId.get(pLeg.algoId) : undefined) ??
+        (pLeg.clientAlgoId ? confirmedFillByOrderId.get(pLeg.clientAlgoId) : undefined);
+      if (!matchedFill) continue;
+      if (matchedFill.side && matchedFill.side !== expectedSlCloseSide) continue;
+      const fillTsRaw = matchedFill.timestamp ?? nowSec;
+      const stoppedAtSec = fillTsRaw > 1e12 ? Math.floor(fillTsRaw / 1000) : Math.floor(fillTsRaw);
+      nextProtectiveLegs[i] = {
+        ...pLeg,
+        verifiedOnExchange: false,
+        status: 'TRIGGERED',
+        exchangeStatus: 'FILLED',
+        updatedAt: stoppedAtSec,
+      };
+      confirmedSlEvent = {
+        planId: plan.planId,
+        stoppedOutAt: stoppedAtSec,
+        matchedOrderId: matchedFill.exchangeOrderId ?? matchedFill.clientOrderId ?? pLeg.algoId ?? pLeg.clientAlgoId,
+        matchedTradeId: matchedFill.tradeId,
+      };
+      stoppedOutEvents.push(confirmedSlEvent);
+      break;
+    }
+
+    if (confirmedSlEvent) {
+      return {
+        ...plan,
+        entryLegs: nextEntryLegs,
+        protectiveLegs: nextProtectiveLegs,
+        lifecycleState: 'CLOSED' as const,
+        exitReason: 'STOP_LOSS' as const,
+        stoppedOutAt: confirmedSlEvent.stoppedOutAt,
+        reconcileNotes: [
+          ...(plan.reconcileNotes ?? []),
+          `实盘对账确认止损单 #${confirmedSlEvent.matchedOrderId} 成交离场，同一思路须新信号并复核风险预算方可重开`,
+        ].slice(-8),
+        updatedAt: Math.max(nowSec, confirmedSlEvent.stoppedOutAt),
+      };
+    }
+
     const computed = computeOrderPlanLifecycle({
       entryLegs: nextEntryLegs,
       protectiveLegs: nextProtectiveLegs,
@@ -661,5 +745,368 @@ export function reconcilePlansAgainstExchange(params: {
     }
   }
 
-  return { updatedPlans, diffs };
+  return { updatedPlans, diffs, stoppedOutEvents };
 }
+
+/**
+ * Classifies whether an order is a conditional/protective or reducing exit order.
+ * Conditional protective orders MUST NEVER be included in stale-entry batch cancellations.
+ */
+export function isConditionalProtectiveOrder(order: {
+  isConditional?: boolean;
+  reduceOnly?: boolean;
+  closePosition?: boolean;
+  futuresAction?: string;
+  type?: string;
+  orderSubType?: string;
+  algoId?: string;
+  clientAlgoId?: string;
+}): boolean {
+  if (order.isConditional) return true;
+  if (order.reduceOnly) return true;
+  if (order.closePosition) return true;
+  if (order.futuresAction === 'CLOSE_LONG' || order.futuresAction === 'CLOSE_SHORT') return true;
+  if (order.algoId || order.clientAlgoId) return true;
+  const subUpper = String(order.orderSubType ?? '').toUpperCase();
+  const typeUpper = String(order.type ?? '').toUpperCase();
+  const combined = `${typeUpper} ${subUpper}`;
+  if (
+    combined.includes('STOP') ||
+    combined.includes('TAKE_PROFIT') ||
+    combined.includes('TRAILING') ||
+    combined.includes('CONDITIONAL')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Selects ONLY non-protective open entry orders whose bound thesis is THESIS_BROKEN.
+ * Strictly excludes all conditional/protective/reduce-only orders so "一键撤失效单"
+ * can never accidentally strip live stop-loss or take-profit protection.
+ */
+export function selectCancelableStaleEntryOrders<
+  T extends {
+    key: string;
+    isConditional?: boolean;
+    reduceOnly?: boolean;
+    closePosition?: boolean;
+    futuresAction?: string;
+    type?: string;
+    orderSubType?: string;
+    algoId?: string;
+    clientAlgoId?: string;
+  },
+>(rows: T[], healthReports: Record<string, ProvenanceHealthReport | undefined>): T[] {
+  return rows.filter(
+    (row) =>
+      !isConditionalProtectiveOrder(row) &&
+      healthReports[row.key]?.status === 'THESIS_BROKEN'
+  );
+}
+
+export interface OrderTriggerDistanceResolution {
+  referencePrice: number | null;
+  referenceSource: 'FUTURES_MARK' | 'EXACT_PERP_TICKER' | 'EXACT_SPOT_TICKER' | 'UNAVAILABLE';
+  distPct: number | null;
+  displayText: string;
+}
+
+/**
+ * Builds a verified real-market price map excluding initial `simulated-feed` placeholder quotes
+ * (e.g. deterministic 8.506 fallback prices) so trigger distance calculations NEVER treat
+ * simulated placeholders as real perpetual or spot prices.
+ */
+export function buildVerifiedRealPriceMap(
+  tickers: Record<string, { price?: number; exchangeSource?: MarketDataSource | string } | undefined>,
+  activeOverride?: { symbol: string; price?: number; source?: MarketDataSource | string }
+): Record<string, number> {
+  const map: Record<string, number> = {};
+  for (const [sym, t] of Object.entries(tickers)) {
+    if (!t || typeof t.price !== 'number' || !Number.isFinite(t.price) || t.price <= 0) continue;
+    if (t.exchangeSource === 'simulated-feed') continue;
+    map[sym] = t.price;
+  }
+  if (
+    activeOverride &&
+    activeOverride.source !== 'simulated-feed' &&
+    typeof activeOverride.price === 'number' &&
+    Number.isFinite(activeOverride.price) &&
+    activeOverride.price > 0
+  ) {
+    map[activeOverride.symbol] = activeOverride.price;
+  }
+  return map;
+}
+
+/**
+ * Computes trigger-distance percentage using ONLY exact same-instrument REAL market quotes:
+ * - Perpetual / FUTURES orders: uses exact perpetual mark price (`futuresMarkPriceMap`)
+ *   or exact `:PERP` live ticker (`exactPriceMap['SYM:PERP']`). NEVER falls back to Spot price
+ *   and NEVER accepts `simulated-feed` placeholder quotes (such as initial 8.506 defaults).
+ * - SPOT orders: uses exact spot live ticker (`exactPriceMap['SYM']`). NEVER reads `:PERP`,
+ *   futures mark price, or `simulated-feed` placeholders.
+ * - If no exact same-instrument real quote is available, returns `distPct: null` and `displayText: '未知'`.
+ */
+export function resolveOrderTriggerDistance(params: {
+  order: {
+    symbol: string;
+    marketType?: MarketType;
+    stopPrice?: number;
+    triggerPrice?: number;
+    price: number;
+  };
+  exactPriceMap: Record<string, number | undefined>;
+  exactPriceSourceMap?: Record<string, MarketDataSource | string | undefined>;
+  futuresMarkPriceMap?: Record<string, number | undefined>;
+}): OrderTriggerDistanceResolution {
+  const { order, exactPriceMap, exactPriceSourceMap, futuresMarkPriceMap } = params;
+  const triggerPx =
+    typeof order.stopPrice === 'number' && Number.isFinite(order.stopPrice) && order.stopPrice > 0
+      ? order.stopPrice
+      : typeof order.triggerPrice === 'number' &&
+          Number.isFinite(order.triggerPrice) &&
+          order.triggerPrice > 0
+        ? order.triggerPrice
+        : order.price;
+
+  if (!Number.isFinite(triggerPx) || triggerPx <= 0) {
+    return {
+      referencePrice: null,
+      referenceSource: 'UNAVAILABLE',
+      distPct: null,
+      displayText: '未知',
+    };
+  }
+
+  const isPerpOrder = order.marketType === 'FUTURES' || isPerpetualSymbol(order.symbol);
+  let referencePrice: number | null = null;
+  let referenceSource: OrderTriggerDistanceResolution['referenceSource'] = 'UNAVAILABLE';
+
+  if (isPerpOrder) {
+    const exactPerpKey = isPerpetualSymbol(order.symbol) ? order.symbol : `${order.symbol}:PERP`;
+    const markPx = futuresMarkPriceMap?.[exactPerpKey] ?? futuresMarkPriceMap?.[order.symbol];
+    if (typeof markPx === 'number' && Number.isFinite(markPx) && markPx > 0) {
+      referencePrice = markPx;
+      referenceSource = 'FUTURES_MARK';
+    } else {
+      const perpSource = exactPriceSourceMap?.[exactPerpKey];
+      const perpTickerPx =
+        perpSource === 'simulated-feed' ? undefined : exactPriceMap[exactPerpKey];
+      if (typeof perpTickerPx === 'number' && Number.isFinite(perpTickerPx) && perpTickerPx > 0) {
+        referencePrice = perpTickerPx;
+        referenceSource = 'EXACT_PERP_TICKER';
+      }
+    }
+  } else if (!isPerpetualSymbol(order.symbol)) {
+    const spotSource = exactPriceSourceMap?.[order.symbol];
+    const spotTickerPx =
+      spotSource === 'simulated-feed' ? undefined : exactPriceMap[order.symbol];
+    if (typeof spotTickerPx === 'number' && Number.isFinite(spotTickerPx) && spotTickerPx > 0) {
+      referencePrice = spotTickerPx;
+      referenceSource = 'EXACT_SPOT_TICKER';
+    }
+  }
+
+  if (referencePrice === null || !Number.isFinite(referencePrice) || referencePrice <= 0) {
+    return {
+      referencePrice: null,
+      referenceSource: 'UNAVAILABLE',
+      distPct: null,
+      displayText: '未知',
+    };
+  }
+
+  const distPct = ((triggerPx - referencePrice) / referencePrice) * 100;
+  return {
+    referencePrice,
+    referenceSource,
+    distPct,
+    displayText: `${distPct >= 0 ? '+' : ''}${distPct.toFixed(2)}%`,
+  };
+}
+
+/**
+ * Builds Round-Trip Review fill inputs strictly from real order / trade / plan / provenance IDs.
+ * FORBIDS inferring linkage or "FOLLOW_PLAN" solely from matching symbol + direction + timestamp.
+ * Any fill without verified ID linkage is explicitly marked `planId: null`, `ideaOrigin: 'UNKNOWN'`,
+ * `executionMethod: 'EXCHANGE_EXTERNAL_FILL'`, `userIntent: 'UNSPECIFIED'`.
+ */
+export function buildStrictReviewFillsFromSyncedTrades(params: {
+  fills: PositionTradeFill[];
+  provenanceRecords: TradeStrategyProvenance[];
+  orderPlans?: OrderPlanRecord[];
+  defaultVenueId: ExchangeId;
+}): RawPositionFillInput[] {
+  const { fills, provenanceRecords, orderPlans = [], defaultVenueId } = params;
+
+  return fills.map((f) => {
+    const tsSec = f.timestamp > 1e12 ? Math.floor(f.timestamp / 1000) : Math.floor(f.timestamp);
+    const venueUpper = (f.venueId || defaultVenueId).toUpperCase();
+    const instrumentKey = `${venueUpper}:${f.symbol}`;
+    const feeKnown = Number.isFinite(f.fee) && f.fee >= 0;
+    const realTradeId = f.tradeId || f.id;
+
+    // 1. Strict ID-only provenance lookup (provenanceId / exchangeOrderId / clientOrderId)
+    const matchedProv =
+      provenanceRecords.find(
+        (p) =>
+          (Boolean(f.provenanceId) && p.id === f.provenanceId) ||
+          (Boolean(f.exchangeOrderId) &&
+            Boolean(p.exchangeOrderId) &&
+            p.exchangeOrderId === f.exchangeOrderId) ||
+          (Boolean(f.clientOrderId) &&
+            Boolean(p.clientOrderId) &&
+            p.clientOrderId === f.clientOrderId)
+      ) ?? null;
+
+    // 2. Strict ID-only orderPlan lookup (planId / leg.exchangeOrderId / leg.clientOrderId)
+    const matchedPlan =
+      orderPlans.find(
+        (plan) =>
+          (Boolean(f.planId) && plan.planId === f.planId) ||
+          plan.entryLegs.some(
+            (leg) =>
+              (Boolean(f.exchangeOrderId) &&
+                Boolean(leg.exchangeOrderId) &&
+                leg.exchangeOrderId === f.exchangeOrderId) ||
+              (Boolean(f.clientOrderId) &&
+                Boolean(leg.clientOrderId) &&
+                leg.clientOrderId === f.clientOrderId)
+          )
+      ) ?? null;
+
+    // Never fabricate pre-trade plan attribution for post-hoc manual bindings or unlinked fills
+    const hasVerifiedSystemLink = Boolean(
+      (matchedProv && matchedProv.origin !== 'MANUAL_BIND') || matchedPlan
+    );
+
+    const linkedOrderId =
+      f.exchangeOrderId ??
+      f.clientOrderId ??
+      matchedProv?.exchangeOrderId ??
+      matchedProv?.clientOrderId ??
+      realTradeId;
+
+    if (hasVerifiedSystemLink) {
+      const linkedPlanId = matchedPlan?.planId ?? matchedProv?.id ?? null;
+      const planCreatedSec = (() => {
+        const raw = matchedPlan?.createdAt ?? matchedProv?.createdAt ?? tsSec;
+        return raw > 1e12 ? Math.floor(raw / 1000) : Math.floor(raw);
+      })();
+      const plannedEntry =
+        matchedPlan?.plannedEntryPrice ?? matchedProv?.plannedEntryPrice ?? 0;
+      const plannedSl =
+        matchedPlan?.plannedStopLoss ?? matchedProv?.plannedStopLoss ?? 0;
+      const plannedTp1 =
+        matchedPlan?.plannedTp1 ??
+        matchedPlan?.plannedTakeProfit ??
+        matchedProv?.plannedTp1 ??
+        0;
+      const direction: 'LONG' | 'SHORT' =
+        matchedPlan?.direction ?? matchedProv?.positionSide ?? (f.side === 'SELL' ? 'SHORT' : 'LONG');
+      const hasProtection = Boolean(
+        matchedPlan
+          ? matchedPlan.protectiveLegs.some((l) => l.kind === 'STOP_LOSS' && l.verifiedOnExchange)
+          : matchedProv?.hasExchangeStopLoss
+      );
+
+      const attr = createFourFactLedgerRecord({
+        planId: linkedPlanId,
+        planVersion: linkedPlanId ? 1 : null,
+        orderId: linkedOrderId,
+        tradeIds: [realTradeId],
+        instrumentKey,
+        direction,
+        ideaOrigin: 'SYSTEM_SCENARIO',
+        executionMethod: 'SYSTEM_MANUAL_CONFIRM',
+        userIntent: 'FOLLOW_PLAN',
+        snapshotA:
+          plannedEntry > 0
+            ? {
+                frozenAtSec: planCreatedSec,
+                scenarioLabel:
+                  matchedProv?.strategyName ||
+                  matchedProv?.strategyMode ||
+                  matchedPlan?.strategySummary ||
+                  '已关联系统计划',
+                zoneLow: plannedEntry,
+                zoneHigh: plannedEntry,
+                referenceEntryPrice: plannedEntry,
+                stopLossPrice: plannedSl,
+                tp1Price: plannedTp1,
+                plannedRr: matchedProv?.plannedRr ?? null,
+                version: 1,
+              }
+            : null,
+        snapshotB: {
+          confirmedAtSec: planCreatedSec,
+          orderType: 'LIMIT',
+          submittedPrice: plannedEntry > 0 ? plannedEntry : f.price,
+          priceAtDecision: plannedEntry > 0 ? plannedEntry : f.price,
+          quantity: f.quantity,
+          stopLossPrice: plannedSl > 0 ? plannedSl : null,
+          tp1Price: plannedTp1 > 0 ? plannedTp1 : null,
+          explicitIntent: 'FOLLOW_PLAN',
+        },
+        snapshotC: {
+          reportedAtSec: tsSec,
+          avgFillPrice: f.price,
+          filledQuantity: f.quantity,
+          feeUsd: feeKnown ? f.fee : null,
+          protectionStatus: hasProtection ? 'VERIFIED' : 'UNVERIFIED',
+        },
+      });
+
+      return {
+        tradeId: realTradeId,
+        orderId: linkedOrderId,
+        instrumentKey,
+        symbol: f.symbol,
+        side: f.side,
+        price: f.price,
+        quantity: f.quantity,
+        feeUsd: feeKnown ? f.fee : null,
+        timestampSec: tsSec,
+        attribution: attr,
+      };
+    }
+
+    // No verified ID linkage: strictly mark as UNKNOWN / EXCHANGE_EXTERNAL_FILL / UNSPECIFIED
+    const unlinkedAttr = createFourFactLedgerRecord({
+      planId: null,
+      planVersion: null,
+      orderId: linkedOrderId,
+      tradeIds: [realTradeId],
+      instrumentKey,
+      direction: f.side === 'SELL' ? 'SHORT' : 'LONG',
+      ideaOrigin: 'UNKNOWN',
+      executionMethod: 'EXCHANGE_EXTERNAL_FILL',
+      userIntent: 'UNSPECIFIED',
+      snapshotA: null,
+      snapshotB: null,
+      snapshotC: {
+        reportedAtSec: tsSec,
+        avgFillPrice: f.price,
+        filledQuantity: f.quantity,
+        feeUsd: feeKnown ? f.fee : null,
+        protectionStatus: 'UNVERIFIED',
+      },
+    });
+
+    return {
+      tradeId: realTradeId,
+      orderId: linkedOrderId,
+      instrumentKey,
+      symbol: f.symbol,
+      side: f.side,
+      price: f.price,
+      quantity: f.quantity,
+      feeUsd: feeKnown ? f.fee : null,
+      timestampSec: tsSec,
+      attribution: unlinkedAttr,
+    };
+  });
+}
+

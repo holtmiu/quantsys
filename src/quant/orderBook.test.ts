@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildTickSizeOptions,
+  createOrderBookHistoryState,
+  pickDefaultStructuralTickSize,
   processOrderBook,
+  updateOrderBookHistory,
   type OrderBookRawLevel,
 } from './orderBook.ts';
 
@@ -104,3 +107,100 @@ test('buildTickSizeOptions yields ascending positive tick intervals for BTC and 
   const smallOpts = buildTickSizeOptions(0.85, 4);
   assert.ok(smallOpts[0] >= 0.0001);
 });
+
+test('pickDefaultStructuralTickSize chooses calm structural buckets rather than 1-dollar BTC micro-ticks', () => {
+  const btcOpts = buildTickSizeOptions(65000, 2);
+  const btcDefault = pickDefaultStructuralTickSize(65000, btcOpts);
+  assert.ok(btcDefault >= 10 && btcDefault <= 25, `expected structural BTC step, got ${btcDefault}`);
+
+  const ethOpts = buildTickSizeOptions(3000, 2);
+  const ethDefault = pickDefaultStructuralTickSize(3000, ethOpts);
+  assert.ok(ethDefault >= 1 && ethDefault <= 2, `expected structural ETH step, got ${ethDefault}`);
+});
+
+test('updateOrderBookHistory distinguishes flash walls, persistent sticky walls, absorbing walls, and pulled spoof walls', () => {
+  const makeSnap = (wallQty: number | null, midShift = 0) =>
+    processOrderBook({
+      bids: [
+        [60000 + midShift, 0.5],
+        [59980 + midShift, 0.6],
+        [59960 + midShift, 0.5],
+        [59940 + midShift, 0.6],
+        ...(wallQty !== null ? ([[59900, wallQty]] as OrderBookRawLevel[]) : []),
+      ],
+      asks: [
+        [60020 + midShift, 0.5],
+        [60040 + midShift, 0.6],
+        [60060 + midShift, 0.5],
+        [60080 + midShift, 0.6],
+      ],
+      tickSize: 20,
+      maxLevels: 10,
+    });
+
+  const keyLevels = [{ price: 59905, label: '计划区', kind: 'ENTRY' as const }];
+  let hist = createOrderBookHistoryState(20);
+
+  // Poll 1: new wall is FLASH_UNVERIFIED (anti-spoof protection) and regime is WARMING_UP
+  let res = updateOrderBookHistory(hist, makeSnap(10), 10_000, keyLevels);
+  hist = res.state;
+  assert.ok(res.insight);
+  assert.equal(res.insight.regime, 'WARMING_UP');
+  assert.equal(res.insight.topBidWall?.status, 'FLASH_UNVERIFIED');
+  assert.equal(res.insight.topBidWall?.nearKeyLevel?.label, '计划区');
+
+  // Poll 2: still present
+  res = updateOrderBookHistory(hist, makeSnap(10), 13_000, keyLevels);
+  hist = res.state;
+  assert.equal(res.insight?.regime, 'WARMING_UP');
+
+  // Poll 3 (9s total, 3 consecutive polls): promoted to VERIFIED_STICKY and regime stabilizes to BUY_DOMINANT
+  res = updateOrderBookHistory(hist, makeSnap(10.2), 19_000, keyLevels);
+  hist = res.state;
+  assert.equal(res.insight?.regime, 'BUY_DOMINANT');
+  assert.equal(res.insight?.topBidWall?.status, 'VERIFIED_STICKY');
+
+  // Poll 4: wall shrinks by >20% (from 10 BTC to 7 BTC, still whale) -> ABSORBING
+  res = updateOrderBookHistory(hist, makeSnap(7.0), 22_000, keyLevels);
+  hist = res.state;
+  assert.equal(res.insight?.topBidWall?.status, 'ABSORBING');
+
+  // Poll 5: wall suddenly disappears while midPrice is still >0.08% above 59900 -> flagged as pulled spoof wall
+  res = updateOrderBookHistory(hist, makeSnap(null, 20), 25_000, keyLevels);
+  hist = res.state;
+  assert.ok(res.insight);
+  assert.equal(res.insight.recentPulledWalls.length, 1);
+  assert.equal(res.insight.recentPulledWalls[0].price, 59900);
+  assert.equal(res.insight.recentPulledWalls[0].side, 'BID');
+});
+
+test('updateOrderBookHistory detects rapid HFT sign-flipping churn as NOISY_CHOP instead of chasing false direction', () => {
+  const makeSideSkewed = (bidHeavy: boolean) =>
+    processOrderBook({
+      bids: [
+        [1000, bidHeavy ? 200 : 30],
+        [999, bidHeavy ? 200 : 30],
+      ],
+      asks: [
+        [1001, bidHeavy ? 30 : 200],
+        [1002, bidHeavy ? 30 : 200],
+      ],
+      tickSize: 1,
+      maxLevels: 10,
+    });
+
+  let hist = createOrderBookHistoryState(1);
+  let lastInsight = null;
+  const sequence = [true, false, true, false, true, false];
+  for (let i = 0; i < sequence.length; i++) {
+    const res = updateOrderBookHistory(hist, makeSideSkewed(sequence[i]), 1000 + i * 3000);
+    hist = res.state;
+    lastInsight = res.insight;
+  }
+
+  assert.ok(lastInsight);
+  assert.equal(lastInsight.isNoisy, true);
+  assert.equal(lastInsight.regime, 'NOISY_CHOP');
+  assert.ok(lastInsight.flipRate >= 0.45);
+});
+

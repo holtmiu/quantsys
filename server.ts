@@ -324,6 +324,10 @@ async function startServer() {
       splitReason?: string;
       planTotalRiskUsd?: number;
       planTotalQuantity?: number;
+      signalId?: string;
+      signalTimestamp?: number;
+      ideaKey?: string;
+      riskBudgetReverified?: boolean;
       allowUnprotectedOpen?: boolean;
       provenance?: unknown;
       executionMode?: ExecutionMode;
@@ -469,6 +473,13 @@ async function startServer() {
       splitReason: typeof body.splitReason === 'string' ? body.splitReason.trim().slice(0, 120) : undefined,
       planTotalRiskUsd: rawPlanRisk !== undefined && Number.isFinite(rawPlanRisk) && rawPlanRisk > 0 ? rawPlanRisk : undefined,
       planTotalQuantity: rawPlanQty !== undefined && Number.isFinite(rawPlanQty) && rawPlanQty > 0 ? rawPlanQty : undefined,
+      signalId: typeof body.signalId === 'string' && body.signalId.trim().length > 0 ? body.signalId.trim().slice(0, 80) : undefined,
+      signalTimestamp:
+        body.signalTimestamp !== undefined && Number.isFinite(Number(body.signalTimestamp)) && Number(body.signalTimestamp) > 0
+          ? Math.floor(Number(body.signalTimestamp))
+          : undefined,
+      ideaKey: typeof body.ideaKey === 'string' && body.ideaKey.trim().length > 0 ? body.ideaKey.trim().slice(0, 120) : undefined,
+      riskBudgetReverified: body.riskBudgetReverified === true,
       allowUnprotectedOpen: body.allowUnprotectedOpen === true,
       executionMode,
       source,
@@ -1391,8 +1402,8 @@ async function startServer() {
     const symbol: SymbolId = isValidCanonicalSymbol(rawSymbol) ? rawSymbol : 'BTC/USDT';
     const rawMarketType = String(req.query.marketType ?? 'SPOT').trim().toUpperCase();
     const marketType = rawMarketType === 'FUTURES' ? 'FUTURES' : 'SPOT';
-    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 50;
-    const limit = Number.isFinite(rawLimit) ? Math.max(20, Math.min(100, Math.floor(rawLimit))) : 50;
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
+    const limit = Number.isFinite(rawLimit) ? Math.max(20, Math.min(500, Math.floor(rawLimit))) : 100;
     const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
 
     const payload = await fetchLiveOrderBook(symbol, marketType, limit, fetch, { bypassCache });

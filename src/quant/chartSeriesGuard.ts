@@ -94,17 +94,58 @@ export function resolveSeriesTransition(
   };
 }
 
+export function isLiveMarketDataSource(source?: MarketDataSource | null): boolean {
+  return source === 'live-binance' || source === 'live-yahoo' || source === 'live-multi';
+}
+
+/**
+ * Prevents transient `simulated-feed` fallback quotes (e.g. deterministic 252.91 placeholders)
+ * from downgrading or overwriting a symbol that already has a verified real exchange quote.
+ */
+export function shouldAcceptTickerUpdate(
+  existing: { exchangeSource?: MarketDataSource; price?: number } | undefined,
+  incomingSource: MarketDataSource
+): boolean {
+  if (
+    existing &&
+    isLiveMarketDataSource(existing.exchangeSource) &&
+    Number.isFinite(existing.price) &&
+    (existing.price ?? 0) > 0 &&
+    !isLiveMarketDataSource(incomingSource)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Ensures `activeSymbol` is always placed first in symbol batches (for REST ticker polls
+ * and Binance WebSocket stream lists) so active custom perps are never truncated by slice caps.
+ */
+export function prioritizeActiveSymbol<T extends { symbol: SymbolId }>(
+  items: readonly T[],
+  activeSymbol: SymbolId
+): T[] {
+  const target = activeSymbol.trim().toUpperCase();
+  const idx = items.findIndex((item) => item.symbol.trim().toUpperCase() === target);
+  if (idx <= 0) return [...items];
+  return [items[idx], ...items.slice(0, idx), ...items.slice(idx + 1)];
+}
+
 /**
  * Safely merges a live ticker price into the last candle of `series`.
- * Guards against BOTH:
- *  1. Cross-symbol / cross-timeframe contamination (`series.symbol !== activeSymbol` or `timeframe` mismatch).
- *  2. Extreme scale mismatch outliers (e.g. >2.5x or <0.4x single-tick jump caused by stale/mismatched quotes).
+ * Guards against:
+ *  1. Source contamination: NEVER patch a real exchange series (`live-binance`/`live-yahoo`)
+ *     with a `simulated-feed` fallback price (prevents fake +77% vertical spikes like 142.38 -> 252.91).
+ *  2. Cross-symbol / cross-timeframe contamination (`series.symbol !== activeSymbol` or `timeframe` mismatch).
+ *  3. Extreme scale mismatch outliers (e.g. >1.35x/<0.65x on fast intraday bars, >2.5x/<0.4x on HTF).
  */
 export function applyLivePriceToOwnedSeries(
   series: OwnedCandleSeries,
   activeSymbol: SymbolId,
   activeTimeframe: Timeframe,
-  livePrice: number | undefined | null
+  livePrice: number | undefined | null,
+  liveSource?: MarketDataSource
 ): OwnedCandleSeries {
   if (!Number.isFinite(livePrice) || !livePrice || livePrice <= 0) {
     return series;
@@ -115,6 +156,10 @@ export function applyLivePriceToOwnedSeries(
   if (series.candles.length === 0) {
     return series;
   }
+  // HARD INVARIANT: A simulated fallback quote must NEVER patch real exchange klines.
+  if (isLiveMarketDataSource(series.source) && liveSource === 'simulated-feed') {
+    return series;
+  }
   const last = series.candles[series.candles.length - 1];
   if (last.close === livePrice) {
     return series;
@@ -122,8 +167,14 @@ export function applyLivePriceToOwnedSeries(
   const referencePrice = last.close > 0 ? last.close : last.open;
   if (referencePrice > 0) {
     const ratio = livePrice / referencePrice;
-    // Reject impossible single-tick scale jumps (e.g., 1320 -> 282 = 0.21x)
-    if (ratio > 2.5 || ratio < 0.4) {
+    const isIntraday =
+      activeTimeframe === '1m' ||
+      activeTimeframe === '5m' ||
+      activeTimeframe === '15m' ||
+      activeTimeframe === '1h';
+    const maxRatio = isIntraday ? 1.35 : 2.5;
+    const minRatio = isIntraday ? 0.65 : 0.4;
+    if (ratio > maxRatio || ratio < minRatio) {
       return series;
     }
   }

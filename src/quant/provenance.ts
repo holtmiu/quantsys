@@ -272,8 +272,9 @@ export function createTradeProvenanceRecord(params: {
 }
 
 /**
- * Triple-association resolver for open or historical orders:
- * 1) `clientOrderId`, 2) `exchangeOrderId`, 3) normalized `symbol + positionSide` (most recent active/open).
+ * Strict ID-only association resolver for open or historical orders:
+ * Matches ONLY via `provenanceId`, `clientOrderId`, or `exchangeOrderId`.
+ * Never guesses linkage solely by symbol, direction, or timestamp proximity.
  */
 export function matchProvenanceForOrder(
   records: TradeStrategyProvenance[],
@@ -303,26 +304,7 @@ export function matchProvenanceForOrder(
     );
     if (byEx) return byEx;
   }
-
-  const targetSide: 'LONG' | 'SHORT' =
-    order.futuresAction === 'OPEN_SHORT' || order.futuresAction === 'CLOSE_SHORT'
-      ? 'SHORT'
-      : 'LONG';
-  const candidates = records
-    .filter(
-      (r) =>
-        doesPositionMatchSymbol(r.symbol, order.symbol) &&
-        r.positionSide === targetSide &&
-        (!order.marketType || r.marketType === order.marketType)
-    )
-    .sort((a, b) => b.updatedAt - a.updatedAt);
-
-  if (candidates.length === 0) return null;
-  if (order.timestamp) {
-    const near = candidates.find((c) => Math.abs(c.createdAt - order.timestamp!) <= 1800);
-    if (near) return near;
-  }
-  return candidates[0];
+  return null;
 }
 
 /**
@@ -1286,6 +1268,11 @@ export function mergeExecutedOrdersIntoPositionFills(params: {
     seenIds.add(candidateId);
     merged.push({
       id: candidateId,
+      tradeId: candidateId,
+      exchangeOrderId: ord.exchangeOrderId,
+      clientOrderId: ord.clientOrderId,
+      planId: ord.planId,
+      provenanceId: ord.provenance?.id,
       symbol: params.symbol,
       venueId: ord.exchange,
       timestamp: ord.timestamp,

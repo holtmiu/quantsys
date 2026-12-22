@@ -8,7 +8,7 @@ import { cn } from '../lib/utils';
 
 interface OrderDeviationStripProps {
   decision: ScenarioDecisionSnapshot;
-  evaluation: EntryDeviationEvaluation;
+  evaluation: EntryDeviationEvaluation | null;
   orderDirection?: 'LONG' | 'SHORT' | 'CLOSE';
   selectedIntent: UserDecisionIntent;
   onSelectIntent: (intent: UserDecisionIntent) => void;
@@ -32,8 +32,14 @@ export function OrderDeviationStrip({
   independentIdeaMode,
   onToggleIndependentIdea,
 }: OrderDeviationStripProps) {
-  // Never apply an entry-plan deviation strip to a closing/exit order
-  if (orderDirection === 'CLOSE') {
+  // Never apply an entry-plan deviation strip to a closing/exit order or when no validated plan exists
+  if (
+    orderDirection === 'CLOSE' ||
+    !decision.hasExecutablePlan ||
+    !decision.plan ||
+    !decision.direction ||
+    !evaluation
+  ) {
     return null;
   }
 

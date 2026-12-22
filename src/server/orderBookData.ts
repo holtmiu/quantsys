@@ -4,7 +4,7 @@ import type { MarketType, SymbolId } from '../quant/types.ts';
 import { parseBinanceProxyBaseUrl } from './liveExecution.ts';
 
 const DEPTH_TIMEOUT_MS = 3200;
-const DEPTH_CACHE_TTL_MS = 800;
+const DEPTH_CACHE_TTL_MS = 1500;
 const USER_AGENT = 'Mozilla/5.0';
 
 interface DepthCacheEntry {
@@ -80,10 +80,11 @@ function parseRawLevels(raw: unknown): OrderBookRawLevel[] {
   return levels;
 }
 
-function normalizeDepthLimit(limit: number): 20 | 50 | 100 {
+function normalizeDepthLimit(limit: number): 20 | 50 | 100 | 500 {
   if (!Number.isFinite(limit) || limit <= 20) return 20;
   if (limit <= 50) return 50;
-  return 100;
+  if (limit <= 100) return 100;
+  return 500;
 }
 
 function resolveExchangePair(symbol: SymbolId): {
@@ -213,7 +214,7 @@ export async function fetchLiveOrderBook(
       : `${resolved.okxBase}-${resolved.okxQuote}`;
     const okxQs = new URLSearchParams({
       instId,
-      sz: String(Math.min(limit, 50)),
+      sz: String(Math.min(limit, 400)),
     });
     const okxRaw = (await fetchJsonSafe(
       `https://www.okx.com/api/v5/market/books?${okxQs.toString()}`,
@@ -247,7 +248,7 @@ export async function fetchLiveOrderBook(
     const bybitQs = new URLSearchParams({
       category: isFutures ? 'linear' : 'spot',
       symbol: resolved.binancePair,
-      limit: String(Math.min(limit, 50)),
+      limit: String(Math.min(limit, isFutures ? 500 : 200)),
     });
     const bybitRaw = (await fetchJsonSafe(
       `https://api.bybit.com/v5/market/orderbook?${bybitQs.toString()}`,

@@ -1,10 +1,17 @@
 import { describeInstrument } from './instrument.ts';
+import { isPerpetualSymbol } from './marketGenerator.ts';
 import { calculateEMA } from './indicators.ts';
-import type { Candle, MarketType, SymbolId, Timeframe } from './types.ts';
+import type {
+  Candle,
+  MarketType,
+  RadarSignalItem,
+  SymbolId,
+  Timeframe,
+} from './types.ts';
 
 export type HoldingIntent = 'INTRADAY' | 'SWING';
 export type ExecutionStyle = 'LEFT_PROBE' | 'RECLAIM_CONFIRM' | 'BREAKOUT_CONFIRM';
-export type ScenarioId = 'STRONG_PULLBACK_LONG' | 'RECLAIM_AFTER_BREAKDOWN';
+export type ScenarioId = 'STRONG_PULLBACK_LONG' | 'RECLAIM_AFTER_BREAKDOWN' | 'OBSERVE_WAIT';
 
 export type ScenarioDecisionStatus =
   | 'IN_PLAN_ZONE'
@@ -12,6 +19,23 @@ export type ScenarioDecisionStatus =
   | 'WAIT_RECLAIM'
   | 'OBSERVE_ONLY'
   | 'INVALIDATED';
+
+export type ObserveReasonCode =
+  | 'EMPTY_SIGNALS'
+  | 'ANOMALY_ONLY'
+  | 'WATCH_ONLY'
+  | 'NO_TRADE'
+  | 'INVALIDATED'
+  | 'EXPIRED'
+  | 'POSITION_MANAGEMENT_ONLY'
+  | 'STALE_DATA'
+  | 'MISSING_PRICE_OR_DIRECTION'
+  | 'MARKET_MISMATCH'
+  | 'VENUE_MISMATCH'
+  | 'TIMEFRAME_MISMATCH'
+  | 'INVALID_GEOMETRY'
+  | 'STOP_HUNT_RISK'
+  | 'RISK_BLOCKED';
 
 export interface PlanGeometry {
   direction: 'LONG' | 'SHORT';
@@ -82,6 +106,11 @@ export interface ScenarioDecisionSnapshot {
   planId: string;
   version: number;
   isSyntheticDemo: boolean;
+  hasExecutablePlan: boolean;
+  canProjectOnChart: boolean;
+  observeReasonCode?: ObserveReasonCode | null;
+  sourceSignalId?: string | null;
+  sourceMarketType?: MarketType;
   instrumentKey: string;
   symbol: SymbolId;
   exchange: string;
@@ -91,7 +120,7 @@ export interface ScenarioDecisionSnapshot {
   holdingIntentLabel: string;
   scenarioId: ScenarioId;
   scenarioLabel: string;
-  direction: 'LONG' | 'SHORT';
+  direction: 'LONG' | 'SHORT' | null;
   style: ExecutionStyle;
   styleLabel: string;
   status: ScenarioDecisionStatus;
@@ -113,7 +142,7 @@ export interface ScenarioDecisionSnapshot {
   marketTimeBeijing: string;
   tradingSessionLabel: string;
   currentPrice: number;
-  plan: PlanGeometry;
+  plan: PlanGeometry | null;
   deviationSummary: EntryDeviationEvaluation | null;
   indicatorEvidence: ScenarioIndicatorEvidence[];
   styleComparisons: StyleComparisonPreview[];
@@ -746,12 +775,26 @@ export function evaluateScenarioDecision(params: {
 
   const planId = params.planId ?? `PLAN-${params.symbol.replace(/[^A-Z0-9]/gi, '')}-V${params.planVersion ?? 1}`;
   const version = params.planVersion ?? 1;
+  const hasExecutablePlan = status !== 'OBSERVE_ONLY' && status !== 'INVALIDATED';
+  const canProjectOnChart = hasExecutablePlan && status !== 'OBSERVE_ONLY';
 
   return {
     decisionId: `DEC-${planId}-${status}-${params.style}`,
     planId,
     version,
     isSyntheticDemo: Boolean(params.isSyntheticDemo),
+    hasExecutablePlan,
+    canProjectOnChart,
+    observeReasonCode:
+      status === 'OBSERVE_ONLY'
+        ? 'STALE_DATA'
+        : status === 'INVALIDATED'
+          ? params.isRiskBlocked
+            ? 'RISK_BLOCKED'
+            : 'INVALIDATED'
+          : null,
+    sourceSignalId: null,
+    sourceMarketType: isPerpetualSymbol(params.symbol) ? 'FUTURES' : 'SPOT',
     instrumentKey,
     symbol: params.symbol,
     exchange: inst.exchange,
@@ -761,7 +804,7 @@ export function evaluateScenarioDecision(params: {
     holdingIntentLabel: HOLDING_INTENT_LABELS[params.holdingIntent],
     scenarioId,
     scenarioLabel,
-    direction: params.direction,
+    direction: status === 'OBSERVE_ONLY' ? null : params.direction,
     style: params.style,
     styleLabel: EXECUTION_STYLE_LABELS[params.style],
     status,
@@ -773,22 +816,747 @@ export function evaluateScenarioDecision(params: {
     nextCondition,
     invalidationCondition,
     invalidationReason,
-    canPrefillNewEntry,
-    canCreateEntryAlert,
+    canPrefillNewEntry: hasExecutablePlan && canPrefillNewEntry,
+    canCreateEntryAlert: hasExecutablePlan && canCreateEntryAlert,
     allowExitAndProtection,
     decisionTimeframe: params.decisionTimeframe,
     triggerTimeframe: params.triggerTimeframe,
     chartTimeframe: params.chartTimeframe,
-    marketTimeUtcSec: nowSec,
-    marketTimeBeijing: formatBeijingDateTime(nowSec),
+    marketTimeUtcSec: params.quoteUpdatedAtSec ?? nowSec,
+    marketTimeBeijing: formatBeijingDateTime(params.quoteUpdatedAtSec ?? nowSec),
     tradingSessionLabel: getSessionLabel(inst.tradingSession),
     currentPrice: params.currentPrice,
-    plan,
-    deviationSummary,
-    indicatorEvidence,
+    plan: status === 'OBSERVE_ONLY' ? null : plan,
+    deviationSummary: status === 'OBSERVE_ONLY' ? null : deviationSummary,
+    indicatorEvidence: status === 'OBSERVE_ONLY' ? [] : indicatorEvidence,
     styleComparisons,
     costDisclaimer: '以上盈亏比仅用于模拟，未计成本；真实预览将同时列示手续费与滑点后的估算。',
   };
+}
+
+// ============================================================================
+// Strict Live Signal Validation, Selection & Market Isolation (Pure Functions)
+// ============================================================================
+
+const SCENARIO_TIMEFRAME_SECONDS: Record<Timeframe, number> = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '1h': 3600,
+  '4h': 14400,
+  '1d': 86400,
+  '1w': 604800,
+  '1M': 2592000,
+};
+
+export interface ExecutableSignalContext {
+  venueId?: string;
+  symbol: SymbolId;
+  marketType: MarketType;
+  chartTimeframe: Timeframe;
+  currentPrice: number;
+  nowSec: number;
+  isRiskBlocked?: boolean;
+  riskBlockReason?: string;
+}
+
+export interface SignalValidationResult {
+  executable: boolean;
+  reasonCode: ObserveReasonCode | null;
+  reasonText: string | null;
+}
+
+export function inferSignalMarketType(
+  symbol: string,
+  explicitMarketType?: MarketType
+): MarketType {
+  if (explicitMarketType === 'FUTURES' || explicitMarketType === 'SPOT') {
+    return explicitMarketType;
+  }
+  return isPerpetualSymbol(symbol) ? 'FUTURES' : 'SPOT';
+}
+
+/**
+ * Exact same-venue, exact same-instrument, exact same-marketType match.
+ * Strictly forbids Spot <-> Perpetual/Futures cross-contamination (e.g. BTC/USDT !== BTC/USDT:PERP,
+ * and BTC/USDT SPOT signal NEVER passes into a BTC/USDT FUTURES ticket).
+ */
+export function isExactInstrumentAndMarketMatch(params: {
+  sourceSymbol: string;
+  sourceMarketType?: MarketType;
+  sourceVenueId?: string;
+  targetSymbol: string;
+  targetMarketType: MarketType;
+  targetVenueId?: string;
+}): { ok: boolean; reasonCode: ObserveReasonCode | null; reasonText: string | null } {
+  const srcSym = params.sourceSymbol.trim().toUpperCase();
+  const tgtSym = params.targetSymbol.trim().toUpperCase();
+  const srcMarket = inferSignalMarketType(srcSym, params.sourceMarketType);
+  const tgtMarket = params.targetMarketType;
+
+  if (
+    params.sourceVenueId &&
+    params.targetVenueId &&
+    params.sourceVenueId.trim().toUpperCase() !== params.targetVenueId.trim().toUpperCase()
+  ) {
+    return {
+      ok: false,
+      reasonCode: 'VENUE_MISMATCH',
+      reasonText: `信号通道 (${params.sourceVenueId.toUpperCase()}) 与当前执行通道 (${params.targetVenueId.toUpperCase()}) 不一致，禁止跨通道透传。`,
+    };
+  }
+
+  if (srcSym !== tgtSym || srcMarket !== tgtMarket) {
+    return {
+      ok: false,
+      reasonCode: 'MARKET_MISMATCH',
+      reasonText: `行情品种/市场 (${srcSym} · ${srcMarket === 'FUTURES' ? '永续合约' : '现货'}) 与执行目标 (${tgtSym} · ${tgtMarket === 'FUTURES' ? '永续合约' : '现货'}) 不一致，禁止现货策略价透传给永续或跨品种复用。`,
+    };
+  }
+
+  return { ok: true, reasonCode: null, reasonText: null };
+}
+
+/**
+ * Validates whether a single RadarSignalItem is strictly eligible as an executable NEW ENTRY plan
+ * for the given venue, exact instrument/market, timeframe, validity window, risk, and geometry.
+ */
+export function validateExecutableRadarSignal(
+  signal: RadarSignalItem & { venueId?: string; marketType?: MarketType },
+  ctx: ExecutableSignalContext
+): SignalValidationResult {
+  if (ctx.isRiskBlocked) {
+    return {
+      executable: false,
+      reasonCode: 'RISK_BLOCKED',
+      reasonText: ctx.riskBlockReason ?? '当前触发风控拦截，禁止新开仓。',
+    };
+  }
+
+  const instCheck = isExactInstrumentAndMarketMatch({
+    sourceSymbol: signal.symbol,
+    sourceMarketType: signal.marketType,
+    sourceVenueId: signal.venueId,
+    targetSymbol: ctx.symbol,
+    targetMarketType: ctx.marketType,
+    targetVenueId: ctx.venueId,
+  });
+  if (!instCheck.ok) {
+    return {
+      executable: false,
+      reasonCode: instCheck.reasonCode,
+      reasonText: instCheck.reasonText,
+    };
+  }
+
+  if (signal.timeframe !== ctx.chartTimeframe) {
+    return {
+      executable: false,
+      reasonCode: 'TIMEFRAME_MISMATCH',
+      reasonText: `信号周期 (${signal.timeframe}) 与当前图表周期 (${ctx.chartTimeframe}) 不一致，禁止跨周期伪造确认。`,
+    };
+  }
+
+  if (signal.kind === 'ANOMALY_MOVE') {
+    return {
+      executable: false,
+      reasonCode: 'ANOMALY_ONLY',
+      reasonText: '当前仅为盘面异动提醒（ANOMALY_MOVE），无可执行开仓计划，只观察不生成开仓价或投影。',
+    };
+  }
+
+  if (signal.kind === 'REDUCE_RISK' || signal.kind === 'PROFIT_PROTECT') {
+    return {
+      executable: false,
+      reasonCode: 'POSITION_MANAGEMENT_ONLY',
+      reasonText: '当前为已有持仓的风险管理/锁利信号，仅保留平仓与保护操作，不生成新开仓计划。',
+    };
+  }
+
+  if (signal.kind !== 'LONG_OPPORTUNITY' && signal.kind !== 'SHORT_OPPORTUNITY') {
+    return {
+      executable: false,
+      reasonCode: 'WATCH_ONLY',
+      reasonText: '非标准开仓方向信号，仅观察。',
+    };
+  }
+
+  if (signal.actionability === 'NO_TRADE') {
+    return {
+      executable: false,
+      reasonCode: 'NO_TRADE',
+      reasonText: '信号标记为禁止交易 (NO_TRADE)，严禁预填或开仓。',
+    };
+  }
+
+  if (signal.actionability !== 'ACTIONABLE') {
+    return {
+      executable: false,
+      reasonCode: 'WATCH_ONLY',
+      reasonText: '信号当前为仅观察状态 (WATCH_ONLY)，不可转为可执行开仓计划。',
+    };
+  }
+
+  if (signal.marketClosed) {
+    return {
+      executable: false,
+      reasonCode: 'WATCH_ONLY',
+      reasonText: '当前处于休市复盘时段，仅观察不生成新开仓单。',
+    };
+  }
+
+  if (
+    signal.opportunityProfile?.lifecycleState === 'INVALIDATED' ||
+    signal.opportunityProfile?.lifecycleState === 'EXPIRED'
+  ) {
+    return {
+      executable: false,
+      reasonCode:
+        signal.opportunityProfile.lifecycleState === 'EXPIRED' ? 'EXPIRED' : 'INVALIDATED',
+      reasonText: '该机会生命周期已失效或过期，禁止继续执行。',
+    };
+  }
+
+  if (signal.negativeExpectancy) {
+    return {
+      executable: false,
+      reasonCode: 'RISK_BLOCKED',
+      reasonText: '策略回测为负期望 (PF < 1.0)，已拦截为仅观察。',
+    };
+  }
+
+  const setup = signal.tradeSetup;
+  if (!setup || (setup.direction !== 'BUY' && setup.direction !== 'SELL')) {
+    return {
+      executable: false,
+      reasonCode: 'MISSING_PRICE_OR_DIRECTION',
+      reasonText: '信号缺少明确方向或交易计划参数，严禁默认补齐做多或自造区间。',
+    };
+  }
+
+  if (
+    (signal.kind === 'LONG_OPPORTUNITY' && setup.direction !== 'BUY') ||
+    (signal.kind === 'SHORT_OPPORTUNITY' && setup.direction !== 'SELL')
+  ) {
+    return {
+      executable: false,
+      reasonCode: 'INVALID_GEOMETRY',
+      reasonText: '信号类型与委托方向矛盾，已拦截。',
+    };
+  }
+
+  if (setup.mtfConstraint?.stopHuntRisk) {
+    return {
+      executable: false,
+      reasonCode: 'STOP_HUNT_RISK',
+      reasonText: '存在跨周期扫止损风险 (stopHuntRisk)，当前仅观察，需重新收复确认后再评估。',
+    };
+  }
+
+  const entry = setup.entryPrice;
+  const sl = setup.stopLossPrice;
+  const tp1 = setup.tp1Price ?? setup.targetPrice;
+  if (
+    !Number.isFinite(ctx.currentPrice) ||
+    ctx.currentPrice <= 0 ||
+    !Number.isFinite(entry) ||
+    entry <= 0 ||
+    !Number.isFinite(sl) ||
+    sl <= 0 ||
+    !Number.isFinite(tp1) ||
+    tp1 <= 0
+  ) {
+    return {
+      executable: false,
+      reasonCode: 'MISSING_PRICE_OR_DIRECTION',
+      reasonText: '缺少有效的现价、入场价、止损价或目标价，仅观察。',
+    };
+  }
+
+  const isLong = setup.direction === 'BUY';
+  if (isLong ? !(sl < entry && tp1 > entry) : !(sl > entry && tp1 < entry)) {
+    return {
+      executable: false,
+      reasonCode: 'INVALID_GEOMETRY',
+      reasonText: '计划止损/入场/目标几何关系无效，已拦截。',
+    };
+  }
+
+  // Already stopped out at current price
+  if (isLong ? ctx.currentPrice <= sl : ctx.currentPrice >= sl) {
+    return {
+      executable: false,
+      reasonCode: 'INVALIDATED',
+      reasonText: `现价 ${ctx.currentPrice} 已触及或击穿止损位 ${sl}，计划失效。`,
+    };
+  }
+
+  // Check explicit invalidation breakout line (cancelIfPriceExceeds)
+  if (
+    typeof setup.cancelIfPriceExceeds === 'number' &&
+    Number.isFinite(setup.cancelIfPriceExceeds) &&
+    setup.cancelIfPriceExceeds > 0 &&
+    setup.entryMode === 'PULLBACK_LIMIT'
+  ) {
+    if (isLong && ctx.currentPrice >= setup.cancelIfPriceExceeds) {
+      return {
+        executable: false,
+        reasonCode: 'INVALIDATED',
+        reasonText: `现价 ${ctx.currentPrice} 已突破挂单作废线 ${setup.cancelIfPriceExceeds}，原回踩计划失效。`,
+      };
+    }
+    if (!isLong && setup.cancelIfPriceExceeds < entry && ctx.currentPrice <= setup.cancelIfPriceExceeds) {
+      return {
+        executable: false,
+        reasonCode: 'INVALIDATED',
+        reasonText: `现价 ${ctx.currentPrice} 已跌破空单挂单作废线 ${setup.cancelIfPriceExceeds}，原反抽计划失效。`,
+      };
+    }
+  }
+
+  // Check TTL expiry via validForBars * timeframe seconds
+  if (
+    typeof setup.validForBars === 'number' &&
+    Number.isFinite(setup.validForBars) &&
+    setup.validForBars > 0 &&
+    Number.isFinite(signal.timestamp) &&
+    signal.timestamp > 0
+  ) {
+    const tfSec = SCENARIO_TIMEFRAME_SECONDS[signal.timeframe] ?? 3600;
+    const expirySec = signal.timestamp + setup.validForBars * tfSec;
+    if (ctx.nowSec > expirySec) {
+      return {
+        executable: false,
+        reasonCode: 'EXPIRED',
+        reasonText: `信号已超过有效期 (${setup.validForBars} 根 ${signal.timeframe} K线)，已过期作废。`,
+      };
+    }
+  }
+
+  return { executable: true, reasonCode: null, reasonText: null };
+}
+
+/**
+ * Filter-first selector: filters all radar signals through `validateExecutableRadarSignal`
+ * BEFORE picking the top executable entry signal for the active venue/instrument/market/timeframe.
+ */
+export function selectExecutableRadarSignal(
+  signals: Array<RadarSignalItem & { venueId?: string; marketType?: MarketType }>,
+  ctx: ExecutableSignalContext
+): {
+  signal: (RadarSignalItem & { venueId?: string; marketType?: MarketType }) | null;
+  reasonCode: ObserveReasonCode | null;
+  reasonText: string | null;
+} {
+  if (ctx.isRiskBlocked) {
+    return {
+      signal: null,
+      reasonCode: 'RISK_BLOCKED',
+      reasonText: ctx.riskBlockReason ?? '当前触发风控限制，禁止新开仓。',
+    };
+  }
+  if (!Number.isFinite(ctx.currentPrice) || ctx.currentPrice <= 0) {
+    return {
+      signal: null,
+      reasonCode: 'MISSING_PRICE_OR_DIRECTION',
+      reasonText: '当前缺少有效实时报价，仅观察。',
+    };
+  }
+  if (!signals || signals.length === 0) {
+    return {
+      signal: null,
+      reasonCode: 'EMPTY_SIGNALS',
+      reasonText: '当前标的与周期暂无可执行开仓信号，保持观察。',
+    };
+  }
+
+  const executableCandidates: Array<RadarSignalItem & { venueId?: string; marketType?: MarketType }> = [];
+  let bestSameSymbolRejection: SignalValidationResult | null = null;
+  let crossMarketRejection: SignalValidationResult | null = null;
+
+  const targetUpper = ctx.symbol.trim().toUpperCase();
+  const targetBase = targetUpper.replace(':PERP', '');
+
+  for (const sig of signals) {
+    const verdict = validateExecutableRadarSignal(sig, ctx);
+    if (verdict.executable) {
+      executableCandidates.push(sig);
+      continue;
+    }
+    const sigUpper = sig.symbol.trim().toUpperCase();
+    const sigBase = sigUpper.replace(':PERP', '');
+    if (sigUpper === targetUpper) {
+      if (!bestSameSymbolRejection) {
+        bestSameSymbolRejection = verdict;
+      }
+    } else if (sigBase === targetBase && verdict.reasonCode === 'MARKET_MISMATCH') {
+      if (!crossMarketRejection) {
+        crossMarketRejection = verdict;
+      }
+    }
+  }
+
+  if (executableCandidates.length > 0) {
+    executableCandidates.sort(
+      (a, b) => (b.score ?? 0) - (a.score ?? 0) || (b.timestamp ?? 0) - (a.timestamp ?? 0)
+    );
+    return {
+      signal: executableCandidates[0],
+      reasonCode: null,
+      reasonText: null,
+    };
+  }
+
+  const chosenRejection = bestSameSymbolRejection ?? crossMarketRejection;
+  if (chosenRejection) {
+    return {
+      signal: null,
+      reasonCode: chosenRejection.reasonCode ?? 'WATCH_ONLY',
+      reasonText: chosenRejection.reasonText ?? '当前无可执行开仓信号，仅观察。',
+    };
+  }
+
+  return {
+    signal: null,
+    reasonCode: 'EMPTY_SIGNALS',
+    reasonText: '当前标的与周期暂无可执行开仓信号，保持观察。',
+  };
+}
+
+/**
+ * Pure, single-source-of-truth live scenario decision builder used by MarketTerminalView,
+ * ScenarioDecisionCard, Radar, Quick Prefill, and Order Submission.
+ * - NEVER defaults missing tradeSetup to LONG.
+ * - NEVER fabricates entry zone or -2%/+6% SL/TP from currentPrice.
+ * - NEVER fabricates fresh timestamps (`Math.max(lastCandleTime, now - 5)`).
+ * - NEVER fabricates cross-timeframe confirmation.
+ */
+export function buildLiveScenarioDecision(params: {
+  venueId: string;
+  symbol: SymbolId;
+  marketType: MarketType;
+  holdingIntent: HoldingIntent;
+  style: ExecutionStyle;
+  chartTimeframe: Timeframe;
+  signals: Array<RadarSignalItem & { venueId?: string; marketType?: MarketType }>;
+  candles: Candle[];
+  currentPrice: number;
+  precision?: number;
+  hasOpenPosition?: boolean;
+  isRiskBlocked?: boolean;
+  riskBlockReason?: string;
+  nowSec?: number;
+  /** Real quote timestamp in unix seconds. If omitted, uses last candle time (NEVER fabricated). */
+  quoteUpdatedAtSec?: number | null;
+}): ScenarioDecisionSnapshot {
+  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+  const lastCandleTime =
+    params.candles.length > 0 && Number.isFinite(params.candles[params.candles.length - 1].time)
+      ? params.candles[params.candles.length - 1].time
+      : 0;
+  const actualQuoteSec =
+    typeof params.quoteUpdatedAtSec === 'number' &&
+    Number.isFinite(params.quoteUpdatedAtSec) &&
+    params.quoteUpdatedAtSec > 0
+      ? params.quoteUpdatedAtSec
+      : lastCandleTime;
+
+  const inst = describeInstrument(params.symbol, {
+    lastPrice: params.currentPrice,
+    quoteUpdatedAtSec: actualQuoteSec > 0 ? actualQuoteSec : undefined,
+    nowSec,
+  });
+  const tfSec = SCENARIO_TIMEFRAME_SECONDS[params.chartTimeframe] ?? 3600;
+  const maxStaleAgeSec = Math.max(180, Math.round(tfSec * 2.5));
+  const ageSec = actualQuoteSec > 0 ? nowSec - actualQuoteSec : Number.POSITIVE_INFINITY;
+  const isDataStale =
+    actualQuoteSec <= 0 ||
+    ageSec > maxStaleAgeSec ||
+    (inst.isDataStale && ageSec > 90);
+  const priceMissing = !Number.isFinite(params.currentPrice) || params.currentPrice <= 0;
+
+  const canonicalInstrumentKey = `${params.venueId.toUpperCase()}:${params.symbol}:${params.marketType}`;
+  const productLabel =
+    params.marketType === 'FUTURES' && !isPerpetualSymbol(params.symbol)
+      ? `${getProductLabel(inst.category)} · 合约账户`
+      : getProductLabel(inst.category);
+
+  const buildObserveSnapshot = (
+    reasonCode: ObserveReasonCode,
+    headline: string,
+    conclusion: string
+  ): ScenarioDecisionSnapshot => {
+    const isBlocked = reasonCode === 'RISK_BLOCKED';
+    const status: ScenarioDecisionStatus = isBlocked ? 'INVALIDATED' : 'OBSERVE_ONLY';
+    return {
+      decisionId: `DEC-OBS-${params.symbol.replace(/[^A-Z0-9]/gi, '')}-${params.marketType}-${reasonCode}`,
+      planId: 'NONE',
+      version: 1,
+      isSyntheticDemo: false,
+      hasExecutablePlan: false,
+      canProjectOnChart: false,
+      observeReasonCode: reasonCode,
+      sourceSignalId: null,
+      sourceMarketType: params.marketType,
+      instrumentKey: canonicalInstrumentKey,
+      symbol: params.symbol,
+      exchange: params.venueId.toUpperCase(),
+      productLabel,
+      quoteCurrency: inst.quoteCurrency,
+      holdingIntent: params.holdingIntent,
+      holdingIntentLabel: HOLDING_INTENT_LABELS[params.holdingIntent],
+      scenarioId: 'OBSERVE_WAIT',
+      scenarioLabel: `${HOLDING_INTENT_LABELS[params.holdingIntent]} · 仅观察（无可执行开仓计划）`,
+      direction: null,
+      style: params.style,
+      styleLabel: EXECUTION_STYLE_LABELS[params.style],
+      status,
+      bullishBias: 'NEUTRAL',
+      actionHeadline: headline,
+      oneLineConclusion: conclusion,
+      strongestSupport: '当前无通过严格同品种/同市场/有效期与几何校验的新开仓信号。',
+      strongestCounterEvidence: conclusion,
+      nextCondition:
+        reasonCode === 'STALE_DATA'
+          ? '等待最新同品种行情与 K 线更新后再评估。'
+          : reasonCode === 'MARKET_MISMATCH'
+            ? '切换至与策略信号完全一致的市场品种后再核对，禁止现货策略价透传至永续。'
+            : '等待当前品种与周期形成有效可执行信号；如需独立操作，请手动输入独立想法参数。',
+      invalidationCondition: '当前处于观察状态，不生成新开仓价、不自动预填、不投影假计划区。',
+      invalidationReason: conclusion,
+      canPrefillNewEntry: false,
+      canCreateEntryAlert: false,
+      allowExitAndProtection: Boolean(params.hasOpenPosition),
+      decisionTimeframe: params.chartTimeframe,
+      triggerTimeframe: params.chartTimeframe,
+      chartTimeframe: params.chartTimeframe,
+      marketTimeUtcSec: actualQuoteSec,
+      marketTimeBeijing: formatBeijingDateTime(actualQuoteSec),
+      tradingSessionLabel: getSessionLabel(inst.tradingSession),
+      currentPrice: Number.isFinite(params.currentPrice) ? params.currentPrice : 0,
+      plan: null,
+      deviationSummary: null,
+      indicatorEvidence: [],
+      styleComparisons: (['LEFT_PROBE', 'RECLAIM_CONFIRM', 'BREAKOUT_CONFIRM'] as ExecutionStyle[]).map(
+        (st) => ({
+          style: st,
+          styleLabel: EXECUTION_STYLE_LABELS[st],
+          allowedInCurrentState: false,
+          actionSummary: '当前为仅观察状态（不可通过切换风格强转为可执行）',
+          triggerCondition: '需等待有效同品种开仓信号生成',
+        })
+      ),
+      costDisclaimer: '当前为观察态，未生成任何默认方向或固定百分比止盈止损参数。',
+    };
+  };
+
+  if (params.isRiskBlocked) {
+    return buildObserveSnapshot(
+      'RISK_BLOCKED',
+      '风控拦截 · 禁止新开仓',
+      params.riskBlockReason ?? '当前触发风控限制，禁止新开仓；已有持仓的平仓与保护不受影响。'
+    );
+  }
+
+  if (priceMissing) {
+    return buildObserveSnapshot(
+      'MISSING_PRICE_OR_DIRECTION',
+      '缺少有效报价 · 仅观察',
+      '当前品种缺少有效实时报价，系统不生成默认开仓价或图表投影。'
+    );
+  }
+
+  if (isDataStale) {
+    const staleDetail =
+      actualQuoteSec <= 0
+        ? '当前 K 线或行情时间戳缺失，数据不可信，仅观察。'
+        : `行情最后更新距今 ${Math.max(0, Math.round(ageSec))} 秒，已超出 ${params.chartTimeframe} 新鲜度阈值，仅观察且不伪造时间。`;
+    return buildObserveSnapshot('STALE_DATA', '行情陈旧 · 仅观察', staleDetail);
+  }
+
+  const selection = selectExecutableRadarSignal(params.signals, {
+    venueId: params.venueId,
+    symbol: params.symbol,
+    marketType: params.marketType,
+    chartTimeframe: params.chartTimeframe,
+    currentPrice: params.currentPrice,
+    nowSec,
+    isRiskBlocked: params.isRiskBlocked,
+    riskBlockReason: params.riskBlockReason,
+  });
+
+  if (!selection.signal || !selection.signal.tradeSetup) {
+    const code = selection.reasonCode ?? 'EMPTY_SIGNALS';
+    const headlineMap: Record<ObserveReasonCode, string> = {
+      EMPTY_SIGNALS: '暂无可执行信号 · 仅观察',
+      ANOMALY_ONLY: '仅异动提醒 · 只观察不开仓',
+      WATCH_ONLY: '仅观察 (WATCH_ONLY)',
+      NO_TRADE: '禁止交易 (NO_TRADE)',
+      INVALIDATED: '计划已失效 · 仅观察',
+      EXPIRED: '信号已过期 · 仅观察',
+      POSITION_MANAGEMENT_ONLY: '持仓管理信号 · 不开新仓',
+      STALE_DATA: '行情陈旧 · 仅观察',
+      MISSING_PRICE_OR_DIRECTION: '缺价或方向 · 仅观察',
+      MARKET_MISMATCH: '市场隔离 · 禁止跨品种透传',
+      VENUE_MISMATCH: '通道不一致 · 仅观察',
+      TIMEFRAME_MISMATCH: '周期不一致 · 仅观察',
+      INVALID_GEOMETRY: '计划几何无效 · 仅观察',
+      STOP_HUNT_RISK: '扫损风险 · 仅观察等收复',
+      RISK_BLOCKED: '风控拦截 · 禁止新开仓',
+    };
+    return buildObserveSnapshot(
+      code,
+      headlineMap[code],
+      selection.reasonText ?? '当前无可执行开仓信号，仅观察。'
+    );
+  }
+
+  const sig = selection.signal;
+  const setup = sig.tradeSetup!;
+  const dir: 'LONG' | 'SHORT' = setup.direction === 'SELL' ? 'SHORT' : 'LONG';
+  const prec = params.precision ?? sig.precision ?? 2;
+  const baseEntry = roundTo(setup.entryPrice, prec);
+  const sl = roundTo(setup.stopLossPrice, prec);
+  const tp1 = roundTo(setup.tp1Price ?? setup.targetPrice, prec);
+  const tp2 = setup.tp2Price ? roundTo(setup.tp2Price, prec) : undefined;
+
+  // Build real entry zone tightly anchored to the signal's real entryPrice (and tier-2 split entry if present)
+  // WITHOUT ever fabricating SL/TP or changing direction!
+  const halfBand = Math.min(Math.abs(baseEntry - sl) * 0.15, baseEntry * 0.0015);
+  const rawZoneLow = dir === 'LONG' ? Math.max(sl + 1e-6, baseEntry - halfBand) : baseEntry;
+  const rawZoneHigh = dir === 'LONG' ? baseEntry : Math.min(sl - 1e-6, baseEntry + halfBand);
+  const zoneLow = roundTo(Math.min(rawZoneLow, rawZoneHigh), prec);
+  const zoneHigh = roundTo(Math.max(rawZoneLow, rawZoneHigh), prec);
+
+  const evaluated = evaluateScenarioDecision({
+    instrumentKey: canonicalInstrumentKey,
+    symbol: params.symbol,
+    holdingIntent: params.holdingIntent,
+    direction: dir,
+    style: params.style,
+    // Strictly keep decision/trigger/chart timeframe honest — NEVER fabricate cross-timeframe confirmation
+    decisionTimeframe: sig.timeframe,
+    triggerTimeframe: sig.timeframe,
+    chartTimeframe: params.chartTimeframe,
+    candles: params.candles,
+    currentPrice: params.currentPrice,
+    planZoneLow: zoneLow,
+    planZoneHigh: zoneHigh,
+    stopLossPrice: sl,
+    tp1Price: tp1,
+    tp2Price: tp2,
+    hasOpenPosition: params.hasOpenPosition,
+    isRiskBlocked: params.isRiskBlocked,
+    riskBlockReason: params.riskBlockReason,
+    planId: sig.id,
+    planVersion: 1,
+    nowSec,
+    quoteUpdatedAtSec: actualQuoteSec,
+    isSyntheticDemo: false,
+  });
+
+  // Allow prefill for validated DIRECT / MOMENTUM_BREAKOUT or IN_PLAN_ZONE setups ONLY
+  const canPrefillValidated =
+    evaluated.hasExecutablePlan &&
+    (evaluated.status === 'IN_PLAN_ZONE' ||
+      ((setup.entryMode === 'DIRECT' || setup.entryMode === 'MOMENTUM_BREAKOUT') &&
+        evaluated.status !== 'INVALIDATED' &&
+        evaluated.status !== 'OBSERVE_ONLY'));
+
+  return {
+    ...evaluated,
+    exchange: params.venueId.toUpperCase(),
+    productLabel,
+    sourceSignalId: sig.id,
+    sourceMarketType: inferSignalMarketType(sig.symbol, sig.marketType),
+    canPrefillNewEntry: canPrefillValidated,
+  };
+}
+
+/**
+ * Shared guard for Scenario Card prefill, Quick Prefill, and Order Submission paths:
+ * ensures observe-only signals cannot be coerced into executable entries and spot strategy prices
+ * cannot leak into perpetual/futures tickets (while keeping explicit independent manual ideas and
+ * exit/protection actions unblocked).
+ */
+export function validateTicketPrefillAndSubmit(params: {
+  intent: 'SCENARIO_PLAN' | 'RADAR_PREFILL' | 'INDEPENDENT_MANUAL_IDEA' | 'EXIT_OR_PROTECTION';
+  decision?: ScenarioDecisionSnapshot | null;
+  sourceSymbol?: string;
+  sourceMarketType?: MarketType;
+  sourceVenueId?: string;
+  targetSymbol: SymbolId;
+  targetMarketType: MarketType;
+  targetVenueId: string;
+}): { ok: boolean; code: string | null; reason: string | null } {
+  if (params.intent === 'EXIT_OR_PROTECTION') {
+    return { ok: true, code: null, reason: null };
+  }
+
+  if (params.intent === 'INDEPENDENT_MANUAL_IDEA') {
+    // Independent manual ideas are allowed without an executable system signal,
+    // but still must NOT cross-contaminate symbol/market if a source symbol was supplied.
+    if (params.sourceSymbol) {
+      const m = isExactInstrumentAndMarketMatch({
+        sourceSymbol: params.sourceSymbol,
+        sourceMarketType: params.sourceMarketType,
+        sourceVenueId: params.sourceVenueId,
+        targetSymbol: params.targetSymbol,
+        targetMarketType: params.targetMarketType,
+        targetVenueId: params.targetVenueId,
+      });
+      if (!m.ok) {
+        return { ok: false, code: m.reasonCode, reason: m.reasonText };
+      }
+    }
+    return { ok: true, code: null, reason: null };
+  }
+
+  // SCENARIO_PLAN or RADAR_PREFILL
+  if (params.sourceSymbol) {
+    const m = isExactInstrumentAndMarketMatch({
+      sourceSymbol: params.sourceSymbol,
+      sourceMarketType: params.sourceMarketType,
+      sourceVenueId: params.sourceVenueId,
+      targetSymbol: params.targetSymbol,
+      targetMarketType: params.targetMarketType,
+      targetVenueId: params.targetVenueId,
+    });
+    if (!m.ok) {
+      return { ok: false, code: m.reasonCode, reason: m.reasonText };
+    }
+  }
+
+  if (params.decision) {
+    const decCheck = isExactInstrumentAndMarketMatch({
+      sourceSymbol: params.decision.symbol,
+      sourceMarketType: params.decision.sourceMarketType,
+      sourceVenueId: params.decision.exchange,
+      targetSymbol: params.targetSymbol,
+      targetMarketType: params.targetMarketType,
+      targetVenueId: params.targetVenueId,
+    });
+    if (!decCheck.ok) {
+      return { ok: false, code: decCheck.reasonCode, reason: decCheck.reasonText };
+    }
+    if (
+      !params.decision.hasExecutablePlan ||
+      !params.decision.plan ||
+      !params.decision.canPrefillNewEntry ||
+      params.decision.status === 'OBSERVE_ONLY' ||
+      params.decision.status === 'INVALIDATED'
+    ) {
+      return {
+        ok: false,
+        code: params.decision.observeReasonCode ?? 'OBSERVE_ONLY',
+        reason:
+          params.decision.invalidationReason ??
+          '当前场景为仅观察或已失效状态，禁止强转为可执行开仓预填。',
+      };
+    }
+  }
+
+  return { ok: true, code: null, reason: null };
 }
 
 export function makeDemoCandles(lastClose: number): Candle[] {

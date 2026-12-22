@@ -447,6 +447,26 @@ interface CacheEntry<T> {
 const searchCache = new Map<string, CacheEntry<MarketSearchHit[]>>();
 const klinesCache = new Map<string, CacheEntry<KlinesFetchResult>>();
 const quoteCache = new Map<string, CacheEntry<LiveQuoteSnapshot>>();
+/** Longer-lived stale-while-revalidate cache of verified real exchange quotes (never simulated) */
+const lastRealQuoteCache = new Map<string, CacheEntry<LiveQuoteSnapshot>>();
+const LAST_REAL_QUOTE_TTL_MS = 10 * 60_000;
+
+function recordRealQuote(symbol: SymbolId, snapshot: LiveQuoteSnapshot, shortTtlMs = 2_000): void {
+  if (snapshot.source === 'simulated-feed' || !Number.isFinite(snapshot.price) || snapshot.price <= 0) {
+    return;
+  }
+  const now = Date.now();
+  quoteCache.set(symbol, { value: snapshot, expiresAt: now + shortTtlMs });
+  if (lastRealQuoteCache.size > 200) {
+    lastRealQuoteCache.clear();
+  }
+  lastRealQuoteCache.set(symbol, { value: snapshot, expiresAt: now + LAST_REAL_QUOTE_TTL_MS });
+}
+
+export function clearMarketDataQuoteCachesForTest(): void {
+  quoteCache.clear();
+  lastRealQuoteCache.clear();
+}
 
 interface BinanceTickerEntry {
   symbol: string;
@@ -1273,6 +1293,7 @@ export async function fetchRealKlines(
           candles: liveCandles,
           quote,
         };
+        recordRealQuote(symbol, quote, 2_000);
         if (klinesCache.size > 140) klinesCache.clear();
         klinesCache.set(cacheKey, { value: result, expiresAt: now + cacheTtlMs });
         return result;
@@ -1291,7 +1312,7 @@ export async function fetchRealKlines(
       quote: yahooData.quote,
     };
     if (yahooData.quote) {
-      quoteCache.set(symbol, { value: yahooData.quote, expiresAt: now + 20_000 });
+      recordRealQuote(symbol, yahooData.quote, 20_000);
     }
     if (klinesCache.size > 140) klinesCache.clear();
     klinesCache.set(cacheKey, { value: result, expiresAt: now + cacheTtlMs });
@@ -1345,7 +1366,7 @@ export async function fetchRealMultiAssetTickers(
 ): Promise<{ source: MarketDataSource; tickers: Record<string, LiveQuoteSnapshot> }> {
   const uniqueSymbols = Array.from(
     new Set(requestedSymbols.filter((s) => isValidCanonicalSymbol(s)))
-  ).slice(0, 30);
+  ).slice(0, 50);
 
   const cryptoSpotSymbols = uniqueSymbols.filter((s) => s.endsWith('/USDT'));
   const cryptoPerpSymbols = uniqueSymbols.filter((s) => isPerpetualSymbol(s));
@@ -1397,7 +1418,7 @@ export async function fetchRealMultiAssetTickers(
         source: 'live-binance',
       };
       combined[matched] = snapshot;
-      quoteCache.set(matched, { value: snapshot, expiresAt: Date.now() + 2_000 });
+      recordRealQuote(matched, snapshot, 2_000);
     };
 
     if (Array.isArray(raw)) {
@@ -1452,6 +1473,36 @@ export async function fetchRealMultiAssetTickers(
             fetchImpl
           );
         }
+        // Lightweight real-price fallback if 24hr stats endpoint briefly rate-limits or times out
+        if (!row || typeof row !== 'object' || !('lastPrice' in row)) {
+          const pxRow =
+            (await fetchJsonWithTimeout(
+              `${futEp.baseUrl}/fapi/v1/ticker/price?symbol=${encodeURIComponent(pair)}`,
+              2000,
+              fetchImpl,
+              futEp.headers
+            )) ??
+            (futEp.baseUrl !== 'https://fapi.binance.com'
+              ? await fetchJsonWithTimeout(
+                  `https://fapi.binance.com/fapi/v1/ticker/price?symbol=${encodeURIComponent(pair)}`,
+                  2000,
+                  fetchImpl
+                )
+              : null);
+          if (pxRow && typeof pxRow === 'object' && 'price' in pxRow) {
+            const prevReal = lastRealQuoteCache.get(sym)?.value;
+            const px = Number((pxRow as Record<string, string>).price);
+            if (Number.isFinite(px) && px > 0) {
+              row = {
+                lastPrice: String(px),
+                priceChangePercent: String(prevReal?.change24hPct ?? 0),
+                highPrice: String(prevReal ? Math.max(prevReal.high24h, px) : px),
+                lowPrice: String(prevReal ? Math.min(prevReal.low24h, px) : px),
+                quoteVolume: String(prevReal?.volume24hQuote ?? 0),
+              };
+            }
+          }
+        }
         return { sym, row };
       })
     );
@@ -1470,7 +1521,7 @@ export async function fetchRealMultiAssetTickers(
         source: 'live-binance',
       };
       combined[res.value.sym] = snapshot;
-      quoteCache.set(res.value.sym, { value: snapshot, expiresAt: Date.now() + 2_000 });
+      recordRealQuote(res.value.sym, snapshot, 2_000);
     }
   }
 
@@ -1483,13 +1534,22 @@ export async function fetchRealMultiAssetTickers(
       if (res.status === 'fulfilled' && res.value.quote) {
         hasYahoo = true;
         combined[res.value.sym] = res.value.quote;
+        recordRealQuote(res.value.sym, res.value.quote, 4_000);
       }
     }
   }
 
-  // 3. Deterministic fallback only for symbols whose upstream quote was unavailable
+  // 3. Stale-while-revalidate real quote BEFORE deterministic fallback (never overwrite a known live symbol with fake prices)
+  const fallbackNow = Date.now();
   for (const sym of uniqueSymbols) {
     if (combined[sym]) continue;
+    const recentReal = lastRealQuoteCache.get(sym);
+    if (recentReal && recentReal.expiresAt > fallbackNow) {
+      combined[sym] = recentReal.value;
+      if (recentReal.value.source === 'live-binance') hasBinance = true;
+      if (recentReal.value.source === 'live-yahoo') hasYahoo = true;
+      continue;
+    }
     const sample = generateDeterministicCandles(sym, '1h', 48);
     const last = sample[sample.length - 1];
     const prev = sample[Math.max(0, sample.length - 24)];

@@ -52,11 +52,16 @@ import { PortfolioRiskBar } from './PortfolioRiskBar';
 import { TradePlanDetailModal } from './TradePlanDetailModal';
 import { OrderDeviationStrip } from './OrderDeviationStrip';
 import { OrderBookPanel } from './OrderBookPanel';
+import type { OrderBookKeyLevel } from '../quant/orderBook';
 import { ResizableSplitter } from './ui/resizable-splitter';
 import {
+  buildLiveScenarioDecision,
   evaluateEntryDeviation,
-  evaluateScenarioDecision,
+  inferSignalMarketType,
+  isExactInstrumentAndMarketMatch,
   validateProductSelectionChange,
+  validateTicketPrefillAndSubmit,
+  type EntryDeviationEvaluation,
   type ExecutionStyle,
   type HoldingIntent,
   type ScenarioDecisionSnapshot,
@@ -72,8 +77,11 @@ import {
   type UserDecisionIntent,
 } from '../quant/roundTripReview';
 import {
+  buildStrictReviewFillsFromSyncedTrades,
+  buildVerifiedRealPriceMap,
   computeCanonicalActiveOpenOrders,
   generateOrderPlanId,
+  isConditionalProtectiveOrder,
   reconcilePlansAgainstExchange,
 } from '../quant/orderLifecycle';
 import {
@@ -642,6 +650,8 @@ export function MarketTerminalView({
   const [sidebarLayout, setSidebarLayout] = useState<SidebarLayoutState>(() => loadSidebarLayout());
   // Freeze initial layout values for react-resizable-panels defaultSize so live drags never re-register panels
   const initialSidebarLayoutRef = useRef<SidebarLayoutState>(sidebarLayout);
+  const sidebarLayoutRef = useRef<SidebarLayoutState>(sidebarLayout);
+  sidebarLayoutRef.current = sidebarLayout;
   const leftPanelRef = useRef<PanelImperativeHandle | null>(null);
   const rightPanelRef = useRef<PanelImperativeHandle | null>(null);
   const chartPanelRef = useRef<PanelImperativeHandle | null>(null);
@@ -694,27 +704,26 @@ export function MarketTerminalView({
 
   const handleToggleSidebar = useCallback(
     (side: 'left' | 'right') => {
-      setSidebarLayout((prev) => {
-        const next = toggleSidebarSide(prev, side);
-        if (isXlViewport) {
-          if (side === 'left') {
-            if (next.leftCollapsed) {
-              leftPanelRef.current?.collapse();
-            } else {
-              leftPanelRef.current?.expand();
-              leftPanelRef.current?.resize(getEffectiveLeftWidthPx(next));
-            }
+      const next = toggleSidebarSide(sidebarLayoutRef.current, side);
+      sidebarLayoutRef.current = next;
+      setSidebarLayout(next);
+      if (isXlViewport) {
+        if (side === 'left') {
+          if (next.leftCollapsed) {
+            leftPanelRef.current?.collapse();
           } else {
-            if (next.rightCollapsed) {
-              rightPanelRef.current?.collapse();
-            } else {
-              rightPanelRef.current?.expand();
-              rightPanelRef.current?.resize(getEffectiveRightWidthPx(next));
-            }
+            leftPanelRef.current?.expand();
+            leftPanelRef.current?.resize(getEffectiveLeftWidthPx(next));
+          }
+        } else {
+          if (next.rightCollapsed) {
+            rightPanelRef.current?.collapse();
+          } else {
+            rightPanelRef.current?.expand();
+            rightPanelRef.current?.resize(getEffectiveRightWidthPx(next));
           }
         }
-        return next;
-      });
+      }
     },
     [isXlViewport]
   );
@@ -799,14 +808,16 @@ export function MarketTerminalView({
     (tab: 'order' | 'orderbook' | 'radar') => {
       setRightDockTab(tab);
       setMobileSection(tab === 'radar' ? 'radar' : tab === 'orderbook' ? 'orderbook' : 'order');
-      setSidebarLayout((prev) => {
-        if (!prev.rightCollapsed) return prev;
+      const prev = sidebarLayoutRef.current;
+      if (prev.rightCollapsed) {
+        const next = { ...prev, rightCollapsed: false };
+        sidebarLayoutRef.current = next;
+        setSidebarLayout(next);
         if (isXlViewport && !immersiveMode) {
           rightPanelRef.current?.expand();
           rightPanelRef.current?.resize(getEffectiveRightWidthPx(prev));
         }
-        return { ...prev, rightCollapsed: false };
-      });
+      }
       if (immersiveMode) {
         setImmersiveRightPanel(tab);
       }
@@ -814,13 +825,17 @@ export function MarketTerminalView({
     [immersiveMode, isXlViewport]
   );
 
-  const handleToggleImmersivePanel = useCallback((panel: 'order' | 'orderbook' | 'radar') => {
-    setImmersiveRightPanel((cur) => {
-      if (cur === panel) return null;
-      setRightDockTab(panel);
-      return panel;
-    });
-  }, []);
+  const handleToggleImmersivePanel = useCallback(
+    (panel: 'order' | 'orderbook' | 'radar') => {
+      if (immersiveRightPanel === panel) {
+        setImmersiveRightPanel(null);
+      } else {
+        setRightDockTab(panel);
+        setImmersiveRightPanel(panel);
+      }
+    },
+    [immersiveRightPanel]
+  );
 
   const handleSelectImmersivePanel = useCallback((panel: 'order' | 'orderbook' | 'radar') => {
     setRightDockTab(panel);
@@ -1989,6 +2004,7 @@ export function MarketTerminalView({
       const m = getSymbolMeta(sym);
       onSelectSymbol(sym);
       setOrderMarketType(isPerpetualSymbol(sym) ? 'FUTURES' : 'SPOT');
+      setRadarPrefill(null);
       setInspectedCandleTime(null);
       setSelectedEventId(null);
       setSelectedRegion(null);
@@ -2023,6 +2039,7 @@ export function MarketTerminalView({
       onSelectRemoteHit(hit);
       const isPerp = hit.marketType === 'FUTURES' || isPerpetualSymbol(hit.symbol);
       setOrderMarketType(isPerp ? 'FUTURES' : 'SPOT');
+      setRadarPrefill(null);
       if (isPerp) {
         setFuturesAction('OPEN_LONG');
       }
@@ -2473,8 +2490,32 @@ export function MarketTerminalView({
         });
         return;
       }
+      const sourceMarketType = inferSignalMarketType(prefill.symbol, prefill.marketType);
+      const isRiskExitPrefill =
+        prefill.badge.includes('减仓') ||
+        prefill.badge.includes('浮盈锁利') ||
+        prefill.futuresAction === 'CLOSE_LONG' ||
+        prefill.futuresAction === 'CLOSE_SHORT';
+      if (!isRiskExitPrefill && prefill.symbol === activeSymbol) {
+        const marketCheck = isExactInstrumentAndMarketMatch({
+          sourceSymbol: prefill.symbol,
+          sourceMarketType,
+          targetSymbol: activeSymbol,
+          targetMarketType: effectiveMarketType,
+        });
+        if (!marketCheck.ok) {
+          setFeedback({
+            ok: false,
+            text:
+              marketCheck.reasonText ??
+              '行情与执行市场类型不一致（现货/永续隔离），禁止跨市场透传策略价。',
+          });
+          return;
+        }
+      }
       if (prefill.symbol !== activeSymbol) {
         handleSelectSymbolWithDefaultQty(prefill.symbol);
+        setOrderMarketType(sourceMarketType);
       }
       if (prefill.timeframe && prefill.timeframe !== activeTimeframe) {
         onSelectTimeframe(prefill.timeframe);
@@ -2834,6 +2875,9 @@ export function MarketTerminalView({
               : ord.side === 'SELL'
                 ? 'SHORT'
                 : 'LONG';
+        if (isConditionalProtectiveOrder(ord)) {
+          continue;
+        }
         const matched = matchProvenanceForOrder(provenanceRecords, {
           symbol: ord.symbol,
           exchangeOrderId: ord.exchangeOrderId,
@@ -2878,6 +2922,7 @@ export function MarketTerminalView({
 
     for (const ord of workspaceOrders) {
       if (ord.status !== 'OPEN') continue;
+      if (isConditionalProtectiveOrder(ord)) continue;
       const posSide: 'LONG' | 'SHORT' =
         ord.futuresAction === 'OPEN_SHORT' || ord.futuresAction === 'CLOSE_SHORT'
           ? 'SHORT'
@@ -3582,46 +3627,37 @@ export function MarketTerminalView({
     setFeedback(null);
   };
 
-  // Batch 1: Single canonical ScenarioDecisionSnapshot computed purely from the live active symbol (zero synthetic demos)
+  // Single canonical ScenarioDecisionSnapshot computed via strict pure filter-first selector
+  // (NEVER defaults missing setup to LONG, NEVER fabricates -2%/+6% or fresh timestamps)
   const activeScenarioDecision = useMemo<ScenarioDecisionSnapshot>(() => {
-    const matchingSig = (radarResult?.signals ?? []).find((s) => s.symbol === activeSymbol);
-    const dir: 'LONG' | 'SHORT' =
-      matchingSig?.tradeSetup?.direction === 'SELL' ? 'SHORT' : 'LONG';
-    const baseEntry = matchingSig?.tradeSetup?.entryPrice ?? currentPrice;
-    const zoneLow = Number((baseEntry * (dir === 'LONG' ? 0.995 : 0.998)).toFixed(meta.precision));
-    const zoneHigh = Number((baseEntry * (dir === 'LONG' ? 1.002 : 1.005)).toFixed(meta.precision));
-    const sl =
-      matchingSig?.tradeSetup?.stopLossPrice ??
-      Number((baseEntry * (dir === 'LONG' ? 0.98 : 1.02)).toFixed(meta.precision));
-    const tp1 =
-      matchingSig?.tradeSetup?.tp1Price ??
-      matchingSig?.tradeSetup?.targetPrice ??
-      Number((baseEntry * (dir === 'LONG' ? 1.06 : 0.94)).toFixed(meta.precision));
-    const canonicalInstrumentKey = `${effectiveVenueId.toUpperCase()}:${activeSymbol}`;
-    const lastCandleTime =
-      candles.length > 0 ? candles[candles.length - 1].time : Math.floor(Date.now() / 1000);
-    return evaluateScenarioDecision({
-      instrumentKey: canonicalInstrumentKey,
+    const realQuoteSec =
+      candles.length > 0 && Number.isFinite(candles[candles.length - 1].time)
+        ? candles[candles.length - 1].time
+        : null;
+
+    return buildLiveScenarioDecision({
+      venueId: effectiveVenueId,
       symbol: activeSymbol,
+      marketType: effectiveMarketType,
       holdingIntent: scenarioHoldingIntent,
-      direction: dir,
       style: scenarioStyle,
-      decisionTimeframe: scenarioHoldingIntent === 'SWING' ? '4h' : '1h',
-      triggerTimeframe: scenarioHoldingIntent === 'SWING' ? '1h' : '5m',
       chartTimeframe: activeTimeframe,
+      signals: radarResult?.signals ?? [],
       candles,
       currentPrice,
-      planZoneLow: zoneLow,
-      planZoneHigh: zoneHigh,
-      stopLossPrice: sl,
-      tp1Price: tp1,
+      precision: meta.precision,
       hasOpenPosition: activeWalletHoldingQty > 1e-8,
+      isRiskBlocked: circuitBreakerTripped,
+      riskBlockReason: circuitBreakerTripped
+        ? '风控熔断已触发，已禁止所有新开仓（保留已有持仓平仓与保护）。'
+        : undefined,
       nowSec: Math.floor(Date.now() / 1000),
-      quoteUpdatedAtSec: Math.max(lastCandleTime, Math.floor(Date.now() / 1000) - 5),
-      isSyntheticDemo: false,
+      quoteUpdatedAtSec: realQuoteSec,
     });
   }, [
+    tickers,
     effectiveVenueId,
+    effectiveMarketType,
     scenarioHoldingIntent,
     scenarioStyle,
     activeTimeframe,
@@ -3631,10 +3667,38 @@ export function MarketTerminalView({
     currentPrice,
     meta.precision,
     activeWalletHoldingQty,
+    circuitBreakerTripped,
   ]);
 
-  // Live Order Preview deviation evaluation (NEVER moves SL/TP when entry changes!)
-  const orderDeviationEvaluation = useMemo(() => {
+  // Read-only key chart/plan levels for OrderBook wall confluence (strictly validated plan + active alerts)
+  const orderBookKeyLevels = useMemo<OrderBookKeyLevel[]>(() => {
+    const levels: OrderBookKeyLevel[] = [];
+    if (activeScenarioDecision.hasExecutablePlan && activeScenarioDecision.plan) {
+      const p = activeScenarioDecision.plan;
+      if (Number.isFinite(p.referenceEntryPrice) && p.referenceEntryPrice > 0) {
+        levels.push({ price: p.referenceEntryPrice, label: '计划区', kind: 'ENTRY' });
+      }
+      if (Number.isFinite(p.stopLossPrice) && p.stopLossPrice > 0) {
+        levels.push({ price: p.stopLossPrice, label: '止损位', kind: 'SL' });
+      }
+      if (Number.isFinite(p.tp1Price) && p.tp1Price > 0) {
+        levels.push({ price: p.tp1Price, label: '目标位', kind: 'TP' });
+      }
+    }
+    const activeSymAlerts = priceAlerts
+      .filter((a) => a.status === 'ACTIVE' && a.symbol === activeSymbol && Number.isFinite(a.targetPrice) && a.targetPrice > 0)
+      .slice(0, 4);
+    for (const alert of activeSymAlerts) {
+      levels.push({ price: alert.targetPrice, label: '提醒位', kind: 'LEVEL' });
+    }
+    return levels;
+  }, [activeScenarioDecision.hasExecutablePlan, activeScenarioDecision.plan, priceAlerts, activeSymbol]);
+
+  // Live Order Preview deviation evaluation (returns null in OBSERVE_ONLY; NEVER moves SL/TP when entry changes!)
+  const orderDeviationEvaluation = useMemo<EntryDeviationEvaluation | null>(() => {
+    if (!activeScenarioDecision.hasExecutablePlan || !activeScenarioDecision.plan) {
+      return null;
+    }
     const proposedPx =
       orderType === 'LIMIT' && Number.isFinite(Number(limitPriceInput)) && Number(limitPriceInput) > 0
         ? Number(limitPriceInput)
@@ -3663,6 +3727,7 @@ export function MarketTerminalView({
     orderType,
     limitPriceInput,
     effectivePrice,
+    activeScenarioDecision.hasExecutablePlan,
     activeScenarioDecision.plan,
     tpSlEnabled,
     parsedStopLoss,
@@ -3711,9 +3776,12 @@ export function MarketTerminalView({
 
   const handleHighlightScenarioZone = useCallback(
     (dec: ScenarioDecisionSnapshot) => {
+      if (!dec.canProjectOnChart || !dec.hasExecutablePlan || !dec.plan || !dec.direction) {
+        return;
+      }
       handleProjectPlan({
         id: dec.decisionId,
-        symbol: activeSymbol,
+        symbol: dec.symbol,
         timeframe: dec.chartTimeframe,
         direction: dec.direction,
         title: `${dec.scenarioLabel} · ${dec.actionHeadline}`,
@@ -3723,62 +3791,109 @@ export function MarketTerminalView({
         tp1Price: dec.plan.tp1Price,
         targetPrice: dec.plan.tp1Price,
         cancelIfPriceExceeds: dec.plan.stopLossPrice,
-        riskRewardRatio: dec.deviationSummary?.originalRr ?? 3,
+        riskRewardRatio: dec.deviationSummary?.originalRr ?? 2,
         tag: `原计划区 ${dec.plan.zoneLow}–${dec.plan.zoneHigh}`,
       });
     },
-    [activeSymbol, handleProjectPlan]
+    [handleProjectPlan]
   );
 
   const handleCreateScenarioReturnAlert = useCallback(
     (dec: ScenarioDecisionSnapshot) => {
-      if (!dec.canCreateEntryAlert) return;
+      if (!dec.canCreateEntryAlert || !dec.hasExecutablePlan || !dec.plan || !dec.direction) return;
       const targetPrice = dec.direction === 'LONG' ? dec.plan.zoneHigh : dec.plan.zoneLow;
       handleAddPriceAlert({
-        symbol: activeSymbol,
+        symbol: dec.symbol,
         targetPrice,
         condition: dec.direction === 'LONG' ? 'BELOW' : 'ABOVE',
         label: `回到计划区 (${dec.plan.zoneLow}–${dec.plan.zoneHigh})`,
         source: 'RADAR_PLAN',
       });
     },
-    [activeSymbol, handleAddPriceAlert]
+    [handleAddPriceAlert]
   );
 
   const handlePrefillFromScenarioDecision = useCallback(
     (dec: ScenarioDecisionSnapshot, asIndependentIdea = false) => {
-      if (dec.status === 'INVALIDATED') {
-        setFeedback({ ok: false, text: '该场景计划已作废，禁止预填新开仓委托。' });
+      if (asIndependentIdea) {
+        const indepCheck = validateTicketPrefillAndSubmit({
+          intent: 'INDEPENDENT_MANUAL_IDEA',
+          sourceSymbol: dec.symbol,
+          sourceMarketType: dec.sourceMarketType,
+          sourceVenueId: dec.exchange,
+          targetSymbol: activeSymbol,
+          targetMarketType: effectiveMarketType,
+          targetVenueId: effectiveVenueId,
+        });
+        if (!indepCheck.ok) {
+          setFeedback({
+            ok: false,
+            text: indepCheck.reason ?? '市场或品种不一致，无法载入独立想法。',
+          });
+          return;
+        }
+        // Explicit independent manual idea: clear system prefill, do NOT fabricate SL/TP when no plan exists
+        setRadarPrefill(null);
+        setIndependentIdeaMode(true);
+        setOrderDeviationIntent('INDEPENDENT_IDEA');
+        setOrderType('LIMIT');
+        if (dec.currentPrice > 0) {
+          setLimitPriceInput(String(dec.currentPrice));
+        }
+        if (dec.hasExecutablePlan && dec.plan) {
+          setTpSlEnabled(true);
+          setStopLossInput(String(dec.plan.stopLossPrice));
+          setTakeProfitInput(String(dec.plan.tp1Price));
+        } else {
+          setTpSlEnabled(false);
+          setStopLossInput('');
+          setTakeProfitInput('');
+        }
+        openRightDockTab('order');
+        return;
+      }
+
+      const prefillGuard = validateTicketPrefillAndSubmit({
+        intent: 'SCENARIO_PLAN',
+        decision: dec,
+        targetSymbol: activeSymbol,
+        targetMarketType: effectiveMarketType,
+        targetVenueId: effectiveVenueId,
+      });
+      if (!prefillGuard.ok || !dec.plan || !dec.direction) {
+        setFeedback({
+          ok: false,
+          text:
+            prefillGuard.reason ??
+            '当前场景为仅观察或已作废状态，禁止预填新开仓委托。',
+        });
         return;
       }
       setOrderType('LIMIT');
-      setLimitPriceInput(
-        String(asIndependentIdea ? dec.currentPrice : dec.plan.referenceEntryPrice)
-      );
+      setLimitPriceInput(String(dec.plan.referenceEntryPrice));
       setTpSlEnabled(true);
       setStopLossInput(String(dec.plan.stopLossPrice));
       setTakeProfitInput(String(dec.plan.tp1Price));
-      setIndependentIdeaMode(asIndependentIdea);
-      setOrderDeviationIntent(asIndependentIdea ? 'INDEPENDENT_IDEA' : 'FOLLOW_PLAN');
+      setIndependentIdeaMode(false);
+      setOrderDeviationIntent('FOLLOW_PLAN');
       setRadarPrefill({
         id: dec.decisionId,
-        symbol: activeSymbol,
+        symbol: dec.symbol,
         timeframe: dec.decisionTimeframe,
+        marketType: dec.sourceMarketType ?? effectiveMarketType,
         side: dec.direction === 'SHORT' ? 'SELL' : 'BUY',
         orderType: 'LIMIT',
-        limitPrice: asIndependentIdea ? dec.currentPrice : dec.plan.referenceEntryPrice,
+        limitPrice: dec.plan.referenceEntryPrice,
         stopLossPrice: dec.plan.stopLossPrice,
         takeProfitPrice: dec.plan.tp1Price,
         actionability: 'ACTIONABLE',
-        badge: asIndependentIdea
-          ? '独立新想法（分开记账）'
-          : `${dec.scenarioLabel} · 按原计划`,
+        badge: `${dec.scenarioLabel} · 按原计划`,
         reason: dec.oneLineConclusion,
         allowFuturesAutoRoute: false,
       });
       openRightDockTab('order');
     },
-    [activeSymbol, openRightDockTab]
+    [activeSymbol, effectiveMarketType, effectiveVenueId, openRightDockTab]
   );
 
   const handleSavePostHocAnnotation = useCallback(
@@ -3821,30 +3936,33 @@ export function MarketTerminalView({
       takeProfitPrice?: number;
     }) => {
       const nowSec = Math.floor(Date.now() / 1000);
-      const isIndep = independentIdeaMode || orderDeviationIntent === 'INDEPENDENT_IDEA';
+      const hasValidPlan = Boolean(activeScenarioDecision.hasExecutablePlan && activeScenarioDecision.plan);
+      const isIndep = independentIdeaMode || orderDeviationIntent === 'INDEPENDENT_IDEA' || !hasValidPlan;
+      const planGeom = activeScenarioDecision.plan;
       const attr = createFourFactLedgerRecord({
-        planId: isIndep ? null : activeScenarioDecision.planId,
-        planVersion: isIndep ? null : activeScenarioDecision.version,
+        planId: isIndep || !hasValidPlan ? null : activeScenarioDecision.planId,
+        planVersion: isIndep || !hasValidPlan ? null : activeScenarioDecision.version,
         orderId: params.orderId,
         tradeIds: [`PAPER-TRD-${params.orderId}`],
         instrumentKey: `${effectiveVenueId.toUpperCase()}:${params.symbol}`,
         direction: params.direction,
         ideaOrigin: isIndep ? 'PERSONAL_PLAN' : 'SYSTEM_SCENARIO',
         executionMethod: 'PAPER_SIM',
-        userIntent: isIndep ? 'INDEPENDENT_IDEA' : orderDeviationIntent,
-        snapshotA: isIndep
-          ? null
-          : {
-              frozenAtSec: activeScenarioDecision.marketTimeUtcSec,
-              scenarioLabel: activeScenarioDecision.scenarioLabel,
-              zoneLow: activeScenarioDecision.plan.zoneLow,
-              zoneHigh: activeScenarioDecision.plan.zoneHigh,
-              referenceEntryPrice: activeScenarioDecision.plan.referenceEntryPrice,
-              stopLossPrice: activeScenarioDecision.plan.stopLossPrice,
-              tp1Price: activeScenarioDecision.plan.tp1Price,
-              plannedRr: activeScenarioDecision.deviationSummary?.originalRr ?? null,
-              version: activeScenarioDecision.version,
-            },
+        userIntent: isIndep ? (independentIdeaMode ? 'INDEPENDENT_IDEA' : orderDeviationIntent) : orderDeviationIntent,
+        snapshotA:
+          isIndep || !planGeom
+            ? null
+            : {
+                frozenAtSec: activeScenarioDecision.marketTimeUtcSec,
+                scenarioLabel: activeScenarioDecision.scenarioLabel,
+                zoneLow: planGeom.zoneLow,
+                zoneHigh: planGeom.zoneHigh,
+                referenceEntryPrice: planGeom.referenceEntryPrice,
+                stopLossPrice: planGeom.stopLossPrice,
+                tp1Price: planGeom.tp1Price,
+                plannedRr: activeScenarioDecision.deviationSummary?.originalRr ?? null,
+                version: activeScenarioDecision.version,
+              },
         snapshotB: {
           confirmedAtSec: nowSec,
           submittedPrice: params.submittedPrice,
@@ -3853,8 +3971,11 @@ export function MarketTerminalView({
           stopLossPrice: params.stopLossPrice ?? null,
           tp1Price: params.takeProfitPrice ?? null,
           priceAtDecision: currentPrice,
-          explicitIntent: isIndep ? 'INDEPENDENT_IDEA' : orderDeviationIntent,
-          independentIdeaOfPlanId: isIndep ? activeScenarioDecision.planId : undefined,
+          explicitIntent: isIndep
+            ? (independentIdeaMode ? 'INDEPENDENT_IDEA' : orderDeviationIntent)
+            : orderDeviationIntent,
+          independentIdeaOfPlanId:
+            isIndep && hasValidPlan ? activeScenarioDecision.planId : undefined,
         },
         snapshotC: {
           reportedAtSec: nowSec,
@@ -3918,6 +4039,32 @@ export function MarketTerminalView({
         text: `币安通道对 ${activeSymbol} 仅支持 U本位美股永续 (${tradFiSym})，不支持直接下美股正股现货。请点上方「切回永续合约」${tokenHint}${brokerHint}。`,
       });
       return;
+    }
+    // Enforce exact same-instrument & same-market isolation if order originates from a radar/scenario prefill
+    if (radarPrefill && !independentIdeaMode && !effectiveReduceOnly) {
+      const isOpeningTicket =
+        effectiveMarketType === 'FUTURES'
+          ? futuresAction === 'OPEN_LONG' || futuresAction === 'OPEN_SHORT'
+          : effectiveTicketSide === 'BUY';
+      if (isOpeningTicket) {
+        const submitGuard = validateTicketPrefillAndSubmit({
+          intent: 'RADAR_PREFILL',
+          sourceSymbol: radarPrefill.symbol,
+          sourceMarketType: inferSignalMarketType(radarPrefill.symbol, radarPrefill.marketType),
+          targetSymbol: activeSymbol,
+          targetMarketType: effectiveMarketType,
+          targetVenueId: effectiveVenueId,
+        });
+        if (!submitGuard.ok) {
+          setFeedback({
+            ok: false,
+            text:
+              submitGuard.reason ??
+              '预填来源品种/市场与当前下单目标不一致，已拦截提交以防跨市场透传策略价。',
+          });
+          return;
+        }
+      }
     }
     if (tpSlValidation && !tpSlValidation.valid) {
       setFeedback({ ok: false, text: tpSlValidation.error ?? '止盈/止损价格方向无效，请检查' });
@@ -4055,6 +4202,57 @@ export function MarketTerminalView({
           });
           return;
         }
+        const fullSplitRiskCheck = validateOrderRisk({
+          order: {
+            symbol: activeSymbol,
+            exchange: effectiveVenueId,
+            side: effectiveTicketSide,
+            type: orderType,
+            quantity: splitAlloc.totalQuantity,
+            price: effectivePrice,
+            takeProfitPrice: parsedTakeProfit,
+            stopLossPrice: parsedStopLoss,
+            marketType: effectiveMarketType,
+            futuresAction: effectiveMarketType === 'FUTURES' ? futuresAction : undefined,
+            leverage: effectiveMarketType === 'FUTURES' ? futuresLeverage : 1,
+            reduceOnly: effectiveReduceOnly,
+            marginMode: effectiveMarketType === 'FUTURES' ? futuresMarginMode : undefined,
+            planId,
+            splitTotal: 2,
+            planTotalRiskUsd: splitAlloc.sharedPlanRiskUsd,
+            planTotalQuantity: splitAlloc.totalQuantity,
+            contractMultiplier: meta.contractMultiplier,
+            executionMode: effectiveExecutionMode,
+            source: 'MANUAL',
+          },
+          accountEquityUsdt: effectiveAccountEquityUsd,
+          positions: isLiveWorkspace && liveAccountSnapshot?.ok
+            ? liveAccountSnapshot.positions.map((p) => ({
+                symbol: p.symbol,
+                exchange: effectiveVenueId,
+                marketType: p.marketType,
+                side: p.side ?? 'LONG',
+                leverage: p.leverage ?? 1,
+                quantity: Math.abs(p.quantity),
+                avgEntryPrice: p.avgEntryPrice,
+                stopLossPrice: 0,
+                takeProfitPrice: 0,
+                openedAt: liveAccountSnapshot.timestamp || Math.floor(Date.now() / 1000),
+              }))
+            : positions,
+          openOrders: workspaceOrders.filter((o) => o.status === 'OPEN'),
+          dailyPnlPct,
+          riskConfig,
+          circuitBreakerTripped,
+        });
+        if (!fullSplitRiskCheck.approved) {
+          setFeedback({
+            ok: false,
+            severity: 'ERROR',
+            text: `拆单前完整计划风控拦截：${fullSplitRiskCheck.reason}`,
+          });
+          return;
+        }
         const baseOrder = {
           symbol: activeSymbol,
           exchange: effectiveVenueId,
@@ -4075,6 +4273,9 @@ export function MarketTerminalView({
           splitReason: splitAlloc.splitReason,
           planTotalRiskUsd: splitAlloc.sharedPlanRiskUsd,
           planTotalQuantity: splitAlloc.totalQuantity,
+          contractMultiplier: meta.contractMultiplier,
+          signalId: activeScenarioDecision.sourceSignalId ?? undefined,
+          signalTimestamp: activeScenarioDecision.marketTimeUtcSec || undefined,
           allowUnprotectedOpen: nakedSlConfirmed,
         };
         const leg1Prov = buildOrderProvenance(leg1Qty, parsedTakeProfit, parsedTakeProfit2);
@@ -4490,108 +4691,21 @@ export function MarketTerminalView({
     [activePositionSummary.rawFills, candles]
   );
 
-  // Build real Round-Trip Review dataset purely from actual synced exchange fills (LIVE) or actual paper fills (PAPER) — zero synthetic samples
+  // Build real Round-Trip Review dataset purely from actual synced exchange fills (LIVE) or actual paper fills (PAPER) — strict ID-only linkage
   const localReviewDataset = useMemo<Batch1ReviewDataset>(() => {
     if (showLiveAccount) {
-      const liveFills: RawPositionFillInput[] = activePositionSummary.rawFills.map((f) => {
-        const tsSec = f.timestamp > 1e12 ? Math.floor(f.timestamp / 1000) : Math.floor(f.timestamp);
-        const venueUpper = (f.venueId || effectiveVenueId).toUpperCase();
-        const instrumentKey = `${venueUpper}:${f.symbol}`;
-        const matchedProv = provenanceRecords.find((p) => {
-          const provTsSec = p.createdAt > 1e12 ? p.createdAt / 1000 : p.createdAt;
-          const matchesSide =
-            (f.side === 'BUY' && p.positionSide === 'LONG') ||
-            (f.side === 'SELL' && p.positionSide === 'SHORT');
-          return p.symbol === f.symbol && matchesSide && Math.abs(provTsSec - tsSec) <= 300;
-        });
-        const feeKnown = Number.isFinite(f.fee) && f.fee >= 0;
-        const provCreatedSec = matchedProv
-          ? matchedProv.createdAt > 1e12
-            ? Math.floor(matchedProv.createdAt / 1000)
-            : Math.floor(matchedProv.createdAt)
-          : tsSec;
-        const attr = matchedProv
-          ? createFourFactLedgerRecord({
-              planId: matchedProv.id,
-              planVersion: 1,
-              orderId: matchedProv.exchangeOrderId ?? matchedProv.clientOrderId ?? f.id,
-              tradeIds: [f.id],
-              instrumentKey,
-              direction: matchedProv.positionSide ?? 'LONG',
-              ideaOrigin: 'SYSTEM_SCENARIO',
-              executionMethod: 'SYSTEM_MANUAL_CONFIRM',
-              userIntent: 'FOLLOW_PLAN',
-              snapshotA: matchedProv.plannedEntryPrice > 0
-                ? {
-                    frozenAtSec: provCreatedSec,
-                    scenarioLabel: matchedProv.strategyName || matchedProv.strategyMode,
-                    zoneLow: matchedProv.plannedEntryPrice,
-                    zoneHigh: matchedProv.plannedEntryPrice,
-                    referenceEntryPrice: matchedProv.plannedEntryPrice,
-                    stopLossPrice: matchedProv.plannedStopLoss ?? 0,
-                    tp1Price: matchedProv.plannedTp1 ?? 0,
-                    plannedRr: matchedProv.plannedRr ?? null,
-                    version: 1,
-                  }
-                : null,
-              snapshotB: {
-                confirmedAtSec: provCreatedSec,
-                orderType: 'LIMIT',
-                submittedPrice: matchedProv.plannedEntryPrice || f.price,
-                priceAtDecision: matchedProv.plannedEntryPrice || f.price,
-                quantity: f.quantity,
-                stopLossPrice: matchedProv.plannedStopLoss ?? null,
-                tp1Price: matchedProv.plannedTp1 ?? null,
-                explicitIntent: 'FOLLOW_PLAN',
-              },
-              snapshotC: {
-                reportedAtSec: tsSec,
-                avgFillPrice: f.price,
-                filledQuantity: f.quantity,
-                feeUsd: feeKnown ? f.fee : null,
-                protectionStatus: matchedProv.hasExchangeStopLoss ? 'VERIFIED' : 'UNVERIFIED',
-              },
-            })
-          : createFourFactLedgerRecord({
-              planId: null,
-              planVersion: null,
-              orderId: f.id,
-              tradeIds: [f.id],
-              instrumentKey,
-              direction: 'LONG',
-              ideaOrigin: 'UNKNOWN',
-              executionMethod: 'EXCHANGE_EXTERNAL_FILL',
-              userIntent: 'UNSPECIFIED',
-              snapshotA: null,
-              snapshotB: null,
-              snapshotC: {
-                reportedAtSec: tsSec,
-                avgFillPrice: f.price,
-                filledQuantity: f.quantity,
-                feeUsd: feeKnown ? f.fee : null,
-                protectionStatus: 'UNVERIFIED',
-              },
-            });
-
-        return {
-          tradeId: f.id,
-          orderId: matchedProv?.exchangeOrderId ?? matchedProv?.clientOrderId ?? f.id,
-          instrumentKey,
-          symbol: f.symbol,
-          side: f.side,
-          price: f.price,
-          quantity: f.quantity,
-          feeUsd: feeKnown ? f.fee : null,
-          timestampSec: tsSec,
-          attribution: attr,
-        };
+      const liveFills: RawPositionFillInput[] = buildStrictReviewFillsFromSyncedTrades({
+        fills: activePositionSummary.rawFills,
+        provenanceRecords,
+        orderPlans,
+        defaultVenueId: effectiveVenueId,
       });
 
       return {
         positionMode: 'ONE_WAY',
         fills: liveFills,
         planSimulations: [],
-        feeBasisNote: `仅统计 ${effectiveVenueId.toUpperCase()} 实盘已同步成交（${activeSymbol} 共 ${liveFills.length} 笔），外部交易所成交不自动贴追价标签。`,
+        feeBasisNote: `仅统计 ${effectiveVenueId.toUpperCase()} 实盘已同步成交（${activeSymbol} 共 ${liveFills.length} 笔），严格按真实订单/成交/计划 ID 关联，无 ID 证据不归入旧计划。`,
         windowLabel: `${effectiveVenueId.toUpperCase()} 实盘成交账本 (${activeSymbol})`,
       };
     }
@@ -4608,9 +4722,48 @@ export function MarketTerminalView({
     activePositionSummary.rawFills,
     effectiveVenueId,
     provenanceRecords,
+    orderPlans,
     activeSymbol,
     batch1ReviewState.paperFills,
   ]);
+
+  // Exact same-instrument perpetual mark prices (keyed by exact perpetual symbol, never mixed with spot quotes)
+  const futuresMarkPriceMap = useMemo<Record<string, number>>(() => {
+    const map: Record<string, number> = {};
+    for (const pos of liveAccountSnapshot?.positions ?? []) {
+      if (pos.marketType === 'FUTURES' && typeof pos.markPrice === 'number' && Number.isFinite(pos.markPrice) && pos.markPrice > 0) {
+        map[pos.symbol] = pos.markPrice;
+        if (!isPerpetualSymbol(pos.symbol)) {
+          map[`${pos.symbol}:PERP`] = pos.markPrice;
+        }
+      }
+    }
+    return map;
+  }, [liveAccountSnapshot?.positions]);
+
+  // Verified live-market trigger prices (strictly excludes initial `simulated-feed` placeholder prices such as 8.506)
+  const verifiedTriggerPriceMap = useMemo<Record<string, number>>(
+    () =>
+      buildVerifiedRealPriceMap(tickers, {
+        symbol: activeSymbol,
+        price: currentPrice,
+        source: dataSource,
+      }),
+    [tickers, activeSymbol, currentPrice, dataSource]
+  );
+
+  const tickerSourceMap = useMemo<Record<string, MarketDataSource>>(() => {
+    const map: Record<string, MarketDataSource> = {};
+    for (const [sym, t] of Object.entries(tickers)) {
+      if (t?.exchangeSource) {
+        map[sym] = t.exchangeSource;
+      }
+    }
+    if (currentPrice > 0) {
+      map[activeSymbol] = dataSource;
+    }
+    return map;
+  }, [tickers, activeSymbol, currentPrice, dataSource]);
 
   const activePaperPosition = useMemo(
     () => positions.find((p) => p.symbol === activeSymbol) ?? null,
@@ -7804,7 +7957,9 @@ export function MarketTerminalView({
                   }
                   provenanceRecords={provenanceRecords}
                   healthReports={healthReports}
-                  priceMap={tickerPriceMap}
+                  priceMap={verifiedTriggerPriceMap}
+                  priceSourceMap={tickerSourceMap}
+                  futuresMarkPriceMap={futuresMarkPriceMap}
                   cancelingOrderId={cancelingId}
                   onCancelLiveOrder={handleCancelLiveOpenOrder}
                   onCancelPaperOrder={handleCancelOrderById}
@@ -8131,6 +8286,7 @@ export function MarketTerminalView({
                     marketType={effectiveMarketType}
                     supportsFutures={supportsFuturesTicket}
                     isPerpetualOnly={isPerpetualSymbol(activeSymbol)}
+                    keyLevels={orderBookKeyLevels}
                     onSelectPrice={(price, pickedSide) => {
                       setOrderType('LIMIT');
                       setLimitPriceInput(price.toFixed(meta.precision));
@@ -9476,8 +9632,17 @@ export function MarketTerminalView({
                       <span className="text-emerald-300">已受理 #{feedback.entryOrderId}</span>
                     </div>
                   )}
-                  {(feedback.protectiveLegs ?? []).map((leg) => (
-                    <div key={leg.id} className="flex items-center justify-between gap-2">
+                  {(feedback.protectiveLegs ?? []).map((leg, idx) => (
+                    <div
+                      key={
+                        leg.id ||
+                        leg.clientAlgoId ||
+                        leg.algoId ||
+                        leg.exchangeOrderId ||
+                        `${leg.kind}-${leg.orderType}-${leg.triggerPrice}-${idx}`
+                      }
+                      className="flex items-center justify-between gap-2"
+                    >
                       <span className="font-sans opacity-80">
                         {leg.kind === 'STOP_LOSS' ? '止损单 (SL)' : '止盈单 (TP)'} @ {leg.triggerPrice}
                       </span>

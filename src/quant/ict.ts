@@ -26,6 +26,72 @@ export interface IctDetectorOptions {
  * Premium / Discount / OTE (61.8%–78.6%) dealing range with zero lookahead leak
  * when queried progressively by bar index.
  */
+/**
+ * Unified freshness predicate for Order Blocks (shared by ict.ts, backtest.ts, and radarEngine.ts).
+ * Rejects any OB that is:
+ *  - not yet formed before `currentIndex`,
+ *  - invalidated / mitigated (`mitigated === true` or `mitigatedIndex <= currentIndex`),
+ *  - never departed by price (`hasDeparted !== true`),
+ *  - already consumed on a prior bar (`consumedIndex !== null && consumedIndex < currentIndex`).
+ */
+export function isFreshIctOrderBlock(ob: IctOrderBlock, currentIndex: number): boolean {
+  if (!ob || ob.index >= currentIndex) return false;
+  if (ob.mitigated) return false;
+  if (ob.mitigatedIndex !== null && ob.mitigatedIndex !== undefined && ob.mitigatedIndex <= currentIndex) {
+    return false;
+  }
+  if (ob.hasDeparted !== true) return false;
+  if (ob.consumedIndex !== null && ob.consumedIndex !== undefined && ob.consumedIndex < currentIndex) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Unified freshness predicate for Fair Value Gaps (shared by ict.ts, backtest.ts, and radarEngine.ts).
+ * Rejects any FVG that is unformed, mitigated, not departed, or already consumed prior to `currentIndex`.
+ */
+export function isFreshIctFvg(fvg: IctFvgZone, currentIndex: number): boolean {
+  if (!fvg || fvg.startIndex >= currentIndex) return false;
+  if (fvg.mitigated) return false;
+  if (
+    fvg.mitigatedIndex !== null &&
+    fvg.mitigatedIndex !== undefined &&
+    fvg.mitigatedIndex <= currentIndex
+  ) {
+    return false;
+  }
+  if (fvg.hasDeparted !== true) return false;
+  if (
+    fvg.consumedIndex !== null &&
+    fvg.consumedIndex !== undefined &&
+    fvg.consumedIndex < currentIndex
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function filterFreshIctOrderBlocks(
+  obs: IctOrderBlock[],
+  currentIndex: number,
+  direction?: IctDirection
+): IctOrderBlock[] {
+  return obs.filter(
+    (ob) => (!direction || ob.direction === direction) && isFreshIctOrderBlock(ob, currentIndex)
+  );
+}
+
+export function filterFreshIctFvgs(
+  fvgs: IctFvgZone[],
+  currentIndex: number,
+  direction?: IctDirection
+): IctFvgZone[] {
+  return fvgs.filter(
+    (fvg) => (!direction || fvg.direction === direction) && isFreshIctFvg(fvg, currentIndex)
+  );
+}
+
 export function analyzeIctPriceAction(
   candles: Candle[],
   options: IctDetectorOptions = {}
@@ -46,6 +112,10 @@ export function analyzeIctPriceAction(
       activeBearishFvgs: [],
       activeBullishObs: [],
       activeBearishObs: [],
+      freshBullishFvgs: [],
+      freshBearishFvgs: [],
+      freshBullishObs: [],
+      freshBearishObs: [],
       highConsolidationBars: 0,
       acceptanceState: 'NEUTRAL',
       acceptanceNote: null,
@@ -398,10 +468,16 @@ export function analyzeIctPriceAction(
   // 3. Compute Dealing Range (Premium / Discount / EQ 50% / OTE 61.8%–78.6%)
   const dealingRange = computeDealingRange(candles, swings, bias);
 
+  const lastIdx = candles.length - 1;
   const activeBullishFvgs = fvgs.filter((z) => z.direction === 'BULLISH' && !z.mitigated);
   const activeBearishFvgs = fvgs.filter((z) => z.direction === 'BEARISH' && !z.mitigated);
   const activeBullishObs = orderBlocks.filter((o) => o.direction === 'BULLISH' && !o.mitigated);
   const activeBearishObs = orderBlocks.filter((o) => o.direction === 'BEARISH' && !o.mitigated);
+
+  const freshBullishFvgs = filterFreshIctFvgs(fvgs, lastIdx, 'BULLISH');
+  const freshBearishFvgs = filterFreshIctFvgs(fvgs, lastIdx, 'BEARISH');
+  const freshBullishObs = filterFreshIctOrderBlocks(orderBlocks, lastIdx, 'BULLISH');
+  const freshBearishObs = filterFreshIctOrderBlocks(orderBlocks, lastIdx, 'BEARISH');
 
   // 4. Compute High-Level Acceptance (以横代跌) vs True Top Rejection (真见顶)
   const acceptance = computeHighAcceptanceState(
@@ -423,6 +499,10 @@ export function analyzeIctPriceAction(
     activeBearishFvgs,
     activeBullishObs,
     activeBearishObs,
+    freshBullishFvgs,
+    freshBearishFvgs,
+    freshBullishObs,
+    freshBearishObs,
     highConsolidationBars: acceptance.highConsolidationBars,
     acceptanceState: acceptance.acceptanceState,
     acceptanceNote: acceptance.acceptanceNote,

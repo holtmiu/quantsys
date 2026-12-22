@@ -10,6 +10,11 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import {
+  isConditionalProtectiveOrder,
+  resolveOrderTriggerDistance,
+  selectCancelableStaleEntryOrders,
+} from '../quant/orderLifecycle.ts';
+import {
   SHORT_STRATEGY_LABELS,
   buildUnifiedExecutionJournal,
   computeStrategyJournalStats,
@@ -18,6 +23,7 @@ import {
 import type {
   ExchangeId,
   ExecutionMode,
+  MarketDataSource,
   MarketType,
   OrderPlanRecord,
   OrderRecord,
@@ -69,6 +75,10 @@ interface OrderBlotterCenterProps {
   provenanceRecords: TradeStrategyProvenance[];
   healthReports: Record<string, ProvenanceHealthReport>;
   priceMap: Record<string, number>;
+  /** Market data source per symbol so simulated-feed placeholders are rejected for trigger distance */
+  priceSourceMap?: Record<string, MarketDataSource | string | undefined>;
+  /** Exact perpetual mark prices keyed by perpetual symbol (e.g. BTC/USDT:PERP) */
+  futuresMarkPriceMap?: Record<string, number>;
   cancelingOrderId: string | null;
   onCancelLiveOrder: (order: VenueOpenOrderItem) => void;
   onCancelPaperOrder?: (orderId: string) => void;
@@ -111,6 +121,8 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
   provenanceRecords,
   healthReports,
   priceMap,
+  priceSourceMap,
+  futuresMarkPriceMap,
   cancelingOrderId,
   onCancelLiveOrder,
   onCancelPaperOrder,
@@ -247,8 +259,7 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
   const effectiveSubView: 'open' | 'journal' | 'rounds' = subView;
 
   const brokenOpenOrders = useMemo(
-    () =>
-      openOrderRows.filter((row) => healthReports[row.key]?.status === 'THESIS_BROKEN'),
+    () => selectCancelableStaleEntryOrders(openOrderRows, healthReports),
     [openOrderRows, healthReports]
   );
 
@@ -452,13 +463,21 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
               </thead>
               <tbody className="divide-y divide-[var(--qd-border)]">
                 {openOrderRows.map((row) => {
-                  const report = healthReports[row.key];
-                  const livePx = priceMap[row.symbol] ?? 0;
-                  const distPct =
-                    livePx > 0 && row.price > 0
-                      ? ((row.price - livePx) / livePx) * 100
-                      : null;
-                  const isBroken = report?.status === 'THESIS_BROKEN';
+                  const isProtective = isConditionalProtectiveOrder(row);
+                  const report = isProtective ? undefined : healthReports[row.key];
+                  const triggerDistance = resolveOrderTriggerDistance({
+                    order: {
+                      symbol: row.symbol,
+                      marketType: row.marketType,
+                      stopPrice: row.stopPrice,
+                      price: row.price,
+                    },
+                    exactPriceMap: priceMap,
+                    exactPriceSourceMap: priceSourceMap,
+                    futuresMarkPriceMap,
+                  });
+                  const distPct = triggerDistance.distPct;
+                  const isBroken = !isProtective && report?.status === 'THESIS_BROKEN';
                   const invProg = report?.invalidationProgressPct ?? null;
 
                   return (
@@ -546,9 +565,12 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
                             <span>
                               距触发{' '}
                               <span className="text-[var(--qd-text-secondary)]">
-                                {distPct >= 0 ? '+' : ''}
-                                {distPct.toFixed(2)}%
+                                {triggerDistance.displayText}
                               </span>
+                            </span>
+                          ) : isProtective || row.marketType === 'FUTURES' ? (
+                            <span>
+                              距触发 <span className="text-amber-400/90">未知</span>
                             </span>
                           ) : (
                             <span>名义 ${row.notionalUsd.toLocaleString('en-US')}</span>
@@ -562,7 +584,14 @@ export const OrderBlotterCenter: React.FC<OrderBlotterCenterProps> = ({
                       </td>
 
                       <td className="py-2.5 px-3 align-top">
-                        {renderHealthBadge(report, row.provenance)}
+                        {isProtective ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400/90">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            持仓保护单 · 不参与失效批量撤单
+                          </span>
+                        ) : (
+                          renderHealthBadge(report, row.provenance)
+                        )}
                         {invProg !== null && row.provenance && (
                           <div className="mt-1.5 max-w-[190px]">
                             <div className="flex items-center justify-between text-[9px] text-[var(--qd-text-muted)] mb-0.5">

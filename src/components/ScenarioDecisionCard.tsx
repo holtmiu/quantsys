@@ -179,7 +179,13 @@ export function ScenarioDecisionCard({
             {decision.exchange} · {decision.symbol}
           </span>
           <span>{decision.productLabel}</span>
-          <span>{decision.direction === 'LONG' ? '做多' : '做空'}</span>
+          <span>
+            {decision.direction === 'LONG'
+              ? '做多'
+              : decision.direction === 'SHORT'
+                ? '做空'
+                : '无方向/观察'}
+          </span>
           <span>
             决策 {decision.decisionTimeframe} / 触发 {decision.triggerTimeframe} / 图 {decision.chartTimeframe}
           </span>
@@ -264,14 +270,21 @@ export function ScenarioDecisionCard({
           </div>
         </div>
 
-        {/* Invalidation Hard Gate Banner (No residual entry suggestions; keeps exit/protection) */}
-        {isInvalidated && (
+        {/* Invalidation or Observe-Only Exit/Protection Banner */}
+        {(isInvalidated || (!decision.hasExecutablePlan && decision.allowExitAndProtection)) && (
           <div
             data-testid="scenario-card-invalidated-banner"
-            className="rounded-xl border border-rose-500/45 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-300 space-y-1.5"
+            className={cn(
+              'rounded-xl border px-2.5 py-2 text-[11px] space-y-1.5',
+              isInvalidated
+                ? 'border-rose-500/45 bg-rose-500/10 text-rose-300'
+                : 'border-[var(--qd-border)] bg-[var(--qd-surface-alt)] text-[var(--qd-text-secondary)]'
+            )}
           >
             <div className="font-semibold">
-              原计划已作废 · 已禁止新开仓预填与挂单建议（切换风格无法重新激活）
+              {isInvalidated
+                ? '原计划已作废 · 已禁止新开仓预填与挂单建议（切换风格无法重新激活）'
+                : '当前为仅观察状态 · 不生成新开仓计划，但保留已有持仓的退出与保护操作'}
             </div>
             {decision.allowExitAndProtection && onOpenExitProtection && (
               <button
@@ -301,13 +314,13 @@ export function ScenarioDecisionCard({
             {whyOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
           </button>
 
-          {!isInvalidated && decision.canPrefillNewEntry && onPrefillFromDecision && (
+          {!isInvalidated && decision.hasExecutablePlan && decision.plan && decision.canPrefillNewEntry && onPrefillFromDecision && (
             <button
               type="button"
               data-testid="scenario-card-prefill-plan-btn"
               onClick={() => {
                 onPrefillFromDecision(decision, false);
-                triggerNotice('已按原计划区预填至模拟委托预览（未改变原计划参数）');
+                triggerNotice('已按原计划区预填至委托预览（未改变原计划参数）');
               }}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/25 text-[11px] font-semibold cursor-pointer"
             >
@@ -315,13 +328,15 @@ export function ScenarioDecisionCard({
             </button>
           )}
 
-          {!isInvalidated && decision.canCreateEntryAlert && onCreateReturnAlert && (
+          {!isInvalidated && decision.hasExecutablePlan && decision.plan && decision.canCreateEntryAlert && onCreateReturnAlert && (
             <button
               type="button"
               data-testid="scenario-card-return-alert-btn"
               onClick={() => {
                 onCreateReturnAlert(decision);
-                triggerNotice(`已添加回踩 ${decision.plan.zoneHigh} 提醒`);
+                if (decision.plan) {
+                  triggerNotice(`已添加回踩 ${decision.plan.zoneHigh} 提醒`);
+                }
               }}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-400 hover:bg-amber-500/20 text-[11px] font-medium cursor-pointer"
             >
@@ -373,7 +388,7 @@ export function ScenarioDecisionCard({
               <span className="text-[11px] font-semibold text-[var(--qd-text)]">
                 底层指标与图上对应区域（Plan {decision.planId} · v{decision.version}）
               </span>
-              {onHighlightChartZone && (
+              {onHighlightChartZone && decision.canProjectOnChart && decision.plan && (
                 <button
                   type="button"
                   data-testid="scenario-card-highlight-chart-btn"

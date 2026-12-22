@@ -222,29 +222,47 @@ export function evaluateOpportunityQuality(params: {
     lifecycleState = 'WATCH';
     bucket = 'WAITING_PULLBACK';
   } else {
-    const isBreakoutTriggered =
-      sig.tradeSetup?.entryMode === 'MOMENTUM_BREAKOUT' &&
-      sig.actionability === 'ACTIONABLE' &&
-      !sig.marketClosed;
-    const isStrikeTriggered =
-      Boolean(sig.inStrikeZone) ||
-      (entryDistancePct !== null && entryDistancePct <= 0.35 && sig.actionability === 'ACTIONABLE');
     const isNearTrigger =
       (entryDistancePct !== null && entryDistancePct <= 2.0) ||
       (atrDistance !== null && atrDistance <= 1.2);
+    const isWatchOrStopHunt =
+      sig.actionability !== 'ACTIONABLE' || Boolean(sig.tradeSetup?.mtfConstraint?.stopHuntRisk);
 
-    if ((isBreakoutTriggered || isStrikeTriggered) && !oppositePeer) {
-      lifecycleState = 'TRIGGERED';
-      bucket = 'TRIGGERED';
-    } else if (isNearTrigger) {
-      lifecycleState = 'PENDING';
-      bucket = 'NEAR_TRIGGER';
-    } else if (sig.tradeSetup) {
-      lifecycleState = 'SETUP';
-      bucket = 'WAITING_PULLBACK';
-    } else {
+    if (isWatchOrStopHunt) {
       lifecycleState = 'WATCH';
-      bucket = 'WAITING_PULLBACK';
+      bucket = isNearTrigger ? 'NEAR_TRIGGER' : 'WAITING_PULLBACK';
+    } else {
+      const setup = sig.tradeSetup;
+      const isBreakoutTriggered =
+        setup?.entryMode === 'MOMENTUM_BREAKOUT' && !sig.marketClosed;
+      const isDirectTriggered =
+        setup?.entryMode === 'DIRECT' &&
+        !sig.marketClosed &&
+        Boolean(targetEntry && targetEntry > 0 && sig.currentPrice > 0);
+      const isPullbackPriceTouched = Boolean(
+        setup &&
+          !sig.marketClosed &&
+          (setup.entryMode === 'PULLBACK_LIMIT' || sig.kind === 'ADD_ZONE_READY') &&
+          targetEntry &&
+          targetEntry > 0 &&
+          sig.currentPrice > 0 &&
+          ((setup.direction === 'BUY' && sig.currentPrice <= targetEntry) ||
+            (setup.direction === 'SELL' && sig.currentPrice >= targetEntry))
+      );
+
+      if ((isBreakoutTriggered || isDirectTriggered || isPullbackPriceTouched) && !oppositePeer) {
+        lifecycleState = 'TRIGGERED';
+        bucket = 'TRIGGERED';
+      } else if (isNearTrigger) {
+        lifecycleState = 'PENDING';
+        bucket = 'NEAR_TRIGGER';
+      } else if (setup) {
+        lifecycleState = 'SETUP';
+        bucket = 'WAITING_PULLBACK';
+      } else {
+        lifecycleState = 'WATCH';
+        bucket = 'WAITING_PULLBACK';
+      }
     }
   }
 

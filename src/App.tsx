@@ -38,9 +38,12 @@ import {
 import {
   applyLivePriceToOwnedSeries,
   buildSeriesCacheKey,
+  isLiveMarketDataSource,
+  prioritizeActiveSymbol,
   resolveSeriesTransition,
   sanitizeCandlesForChart,
   selectActiveOwnedCandles,
+  shouldAcceptTickerUpdate,
   shouldCommitAsyncResponse,
   type CachedSeriesEntry,
   type OwnedCandleSeries,
@@ -968,6 +971,13 @@ export default function App() {
             const live = data.tickers[s.symbol];
             if (live && Number.isFinite(live.price) && live.price > 0) {
               const prevEntry = prev[s.symbol];
+              const incomingSource: MarketDataSource =
+                live.source === 'live-binance' || live.source === 'live-yahoo'
+                  ? live.source
+                  : 'simulated-feed';
+              if (!shouldAcceptTickerUpdate(prevEntry, incomingSource)) {
+                continue;
+              }
               next[s.symbol] = {
                 symbol: s.symbol,
                 name: s.name,
@@ -978,10 +988,7 @@ export default function App() {
                 high24h: live.high24h,
                 low24h: live.low24h,
                 volume24hQuote: live.volume24hQuote ?? prevEntry?.volume24hQuote ?? 0,
-                exchangeSource:
-                  live.source === 'live-binance' || live.source === 'live-yahoo'
-                    ? live.source
-                    : 'simulated-feed',
+                exchangeSource: incomingSource,
               };
             }
           }
@@ -1194,13 +1201,30 @@ export default function App() {
               payload.source === 'live-binance' || payload.source === 'live-yahoo'
                 ? payload.source
                 : 'simulated-feed';
-            saveSeriesToCache(loaded, klineSource);
-            setOwnedSeries({
-              symbol: sym,
-              timeframe: tf,
-              candles: loaded,
-              source: klineSource,
-              loading: false,
+            const existingCached = candlesCacheRef.current.get(buildSeriesCacheKey(sym, tf));
+            const rejectSimulatedDowngrade =
+              klineSource === 'simulated-feed' &&
+              Boolean(existingCached && isLiveMarketDataSource(existingCached.source) && existingCached.candles.length > 0);
+            if (!rejectSimulatedDowngrade) {
+              saveSeriesToCache(loaded, klineSource);
+            }
+            setOwnedSeries((prevOwned) => {
+              if (
+                klineSource === 'simulated-feed' &&
+                prevOwned.symbol === sym &&
+                prevOwned.timeframe === tf &&
+                isLiveMarketDataSource(prevOwned.source) &&
+                prevOwned.candles.length > 0
+              ) {
+                return prevOwned;
+              }
+              return {
+                symbol: sym,
+                timeframe: tf,
+                candles: loaded,
+                source: klineSource,
+                loading: false,
+              };
             });
             const last = loaded[loaded.length - 1];
             const isMacroTf = tf === '1d' || tf === '1w' || tf === '1M';
@@ -1217,6 +1241,9 @@ export default function App() {
             }
             setTickers((prevTickers) => {
               const existing = prevTickers[sym];
+              if (!shouldAcceptTickerUpdate(existing, klineSource)) {
+                return prevTickers;
+              }
               const preserveOfficial24h =
                 Boolean(existing) &&
                 existing.exchangeSource !== 'simulated-feed' &&
@@ -1384,7 +1411,8 @@ export default function App() {
   useEffect(() => {
     let mounted = true;
     let inFlight = false;
-    const symbolParam = catalogSymbols.map((s) => s.symbol).join(',');
+    const prioritizedCatalog = prioritizeActiveSymbol(catalogSymbols, state.activeSymbol);
+    const symbolParam = prioritizedCatalog.map((s) => s.symbol).join(',');
     if (!symbolParam) return;
 
     const pollLiveTickers = async () => {
@@ -1398,10 +1426,17 @@ export default function App() {
 
         setTickers((prev) => {
           const next = { ...prev };
-          for (const meta of catalogSymbols) {
+          for (const meta of prioritizedCatalog) {
             const live = data.tickers[meta.symbol];
             const prevEntry = prev[meta.symbol];
             if (live && Number.isFinite(live.price) && live.price > 0) {
+              const incomingSource: MarketDataSource =
+                live.source === 'live-binance' || live.source === 'live-yahoo'
+                  ? live.source
+                  : 'simulated-feed';
+              if (!shouldAcceptTickerUpdate(prevEntry, incomingSource)) {
+                continue;
+              }
               next[meta.symbol] = {
                 symbol: meta.symbol,
                 name: meta.name,
@@ -1412,10 +1447,7 @@ export default function App() {
                 high24h: live.high24h,
                 low24h: live.low24h,
                 volume24hQuote: live.volume24hQuote ?? prevEntry?.volume24hQuote ?? 0,
-                exchangeSource:
-                  live.source === 'live-binance' || live.source === 'live-yahoo'
-                    ? live.source
-                    : 'simulated-feed',
+                exchangeSource: incomingSource,
               };
             } else if (prevEntry && prevEntry.exchangeSource === 'simulated-feed') {
               // Offline-only fallback symbols still receive gentle synthetic movement
@@ -1448,8 +1480,8 @@ export default function App() {
     // Real-time sub-second WebSocket stream for Binance Spot & USDT-M Futures symbols
     // (silently falls back to the 2s server-side proxy poll if direct WS is geo-restricted)
     const sockets: WebSocket[] = [];
-    const spotCrypto = catalogSymbols.filter((s) => s.symbol.endsWith('/USDT'));
-    const perpCrypto = catalogSymbols.filter((s) => isPerpetualSymbol(s.symbol));
+    const spotCrypto = prioritizedCatalog.filter((s) => s.symbol.endsWith('/USDT'));
+    const perpCrypto = prioritizedCatalog.filter((s) => isPerpetualSymbol(s.symbol));
 
     const connectBinanceStream = (
       wsBase: string,
@@ -1555,9 +1587,11 @@ export default function App() {
         }
       }
     };
-  }, [catalogSymbols]);
+  }, [catalogSymbols, state.activeSymbol]);
 
-  const activeLivePrice = tickers[state.activeSymbol]?.price;
+  const activeLiveTicker = tickers[state.activeSymbol];
+  const activeLivePrice = activeLiveTicker?.price;
+  const activeLiveSource = activeLiveTicker?.exchangeSource;
   useEffect(() => {
     if (!activeLivePrice) return;
     setOwnedSeries((prev) => {
@@ -1565,7 +1599,8 @@ export default function App() {
         prev,
         state.activeSymbol,
         state.activeTimeframe,
-        activeLivePrice
+        activeLivePrice,
+        activeLiveSource
       );
       if (next !== prev && next.candles.length > 0) {
         const key = buildSeriesCacheKey(next.symbol, next.timeframe);
@@ -1577,7 +1612,7 @@ export default function App() {
       }
       return next;
     });
-  }, [state.activeSymbol, state.activeTimeframe, activeLivePrice]);
+  }, [state.activeSymbol, state.activeTimeframe, activeLivePrice, activeLiveSource]);
 
   const priceMap = useMemo(() => {
     const map = {} as Record<SymbolId, number>;

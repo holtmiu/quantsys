@@ -193,6 +193,11 @@ export interface IctAnalysisResult {
   activeBearishFvgs: IctFvgZone[];
   activeBullishObs: IctOrderBlock[];
   activeBearishObs: IctOrderBlock[];
+  /** Fresh zones eligible for pullback/entry selection: unmitigated, departed, and consumedIndex not yet passed */
+  freshBullishFvgs?: IctFvgZone[];
+  freshBearishFvgs?: IctFvgZone[];
+  freshBullishObs?: IctOrderBlock[];
+  freshBearishObs?: IctOrderBlock[];
   /** Number of consecutive recent bars consolidating in upper premium hugging EMA9/EMA26 */
   highConsolidationBars?: number;
   /** Distinguishes high-level acceptance (以横代跌) vs genuine top rejection (真见顶) */
@@ -440,6 +445,12 @@ export interface OrderPlanRecord {
   provenanceId?: string;
   strategySignalId?: string;
   strategySummary?: string;
+  /** Signal / idea tracking for backend stop-loss re-entry guard */
+  signalId?: string;
+  signalTimestamp?: number;
+  ideaKey?: string;
+  exitReason?: 'STOP_LOSS' | 'TAKE_PROFIT' | 'MANUAL_CLOSE' | 'CANCELLED';
+  stoppedOutAt?: number;
   reconcileNotes?: string[];
   createdAt: number;
   updatedAt: number;
@@ -486,6 +497,11 @@ export interface OrderRequest {
   splitReason?: string;
   planTotalRiskUsd?: number;
   planTotalQuantity?: number;
+  contractMultiplier?: number;
+  signalId?: string;
+  signalTimestamp?: number;
+  ideaKey?: string;
+  riskBudgetReverified?: boolean;
   allowUnprotectedOpen?: boolean;
   provenance?: TradeStrategyProvenance;
 }
@@ -573,6 +589,11 @@ export type PositionTradeAction = 'OPEN' | 'ADD' | 'REDUCE' | 'CLOSE';
 
 export interface PositionTradeFill {
   id: string;
+  tradeId?: string;
+  exchangeOrderId?: string;
+  clientOrderId?: string;
+  planId?: string;
+  provenanceId?: string;
   symbol: SymbolId;
   nativeSymbol?: string;
   venueId: ExchangeId;

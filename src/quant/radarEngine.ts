@@ -1,5 +1,9 @@
 import { evaluateDerivativesAndNewsOverlay } from './derivativesOverlay.ts';
-import { analyzeIctPriceAction } from './ict.ts';
+import {
+  analyzeIctPriceAction,
+  filterFreshIctFvgs,
+  filterFreshIctOrderBlocks,
+} from './ict.ts';
 import {
   calculateATR,
   calculateBollingerBands,
@@ -242,11 +246,44 @@ export interface CompositeOpportunityScoreResult {
 }
 
 /**
+ * Unified fresh ICT zone selector for radarEngine (aligned with ict.ts & backtest.ts).
+ * Excludes mitigated, non-departed (`hasDeparted !== true`), and already-consumed
+ * (`consumedIndex < currentIndex`) OBs & FVGs in BOTH directions.
+ */
+export function resolveFreshIctZones(
+  ict: IctAnalysisResult | undefined,
+  currentIndex: number
+) {
+  if (!ict) {
+    return {
+      freshBullishObs: [] as IctAnalysisResult['activeBullishObs'],
+      freshBearishObs: [] as IctAnalysisResult['activeBearishObs'],
+      freshBullishFvgs: [] as IctAnalysisResult['activeBullishFvgs'],
+      freshBearishFvgs: [] as IctAnalysisResult['activeBearishFvgs'],
+    };
+  }
+  const obSource =
+    ict.orderBlocks.length > 0
+      ? ict.orderBlocks
+      : [...ict.activeBullishObs, ...ict.activeBearishObs];
+  const fvgSource =
+    ict.fvgs.length > 0
+      ? ict.fvgs
+      : [...ict.activeBullishFvgs, ...ict.activeBearishFvgs];
+  return {
+    freshBullishObs: filterFreshIctOrderBlocks(obSource, currentIndex, 'BULLISH'),
+    freshBearishObs: filterFreshIctOrderBlocks(obSource, currentIndex, 'BEARISH'),
+    freshBullishFvgs: filterFreshIctFvgs(fvgSource, currentIndex, 'BULLISH'),
+    freshBearishFvgs: filterFreshIctFvgs(fvgSource, currentIndex, 'BEARISH'),
+  };
+}
+
+/**
  * Composite Opportunity Score (0-100):
  *   60% Technical Setup Confluence + 25% Historical Backtest Fitness + 15% Entry Proximity Urgency
  * Hard gates:
  *   - Negative-Expectancy Breaker (PF < 1.0, >= 3 trades): 0.6x discount & hard cap <= 50
- *   - High-PF Reward (PF > 2.0, winRate >= 35%, >= 5 trades): +5 to +15 bonus scaled by sample size (>= 20 full)
+ *   - High-PF Reward (PF > 2.0, winRate >= 35%, >= 20 trades): +10 to +15 bonus (never awarded to small samples < 20, never bypasses hardMaxCap)
  */
 export function computeCompositeOpportunityScore(params: {
   techScore: number;
@@ -262,6 +299,7 @@ export function computeCompositeOpportunityScore(params: {
   const techScore = Math.max(0, Math.min(100, Math.round(params.techScore)));
   const bench = params.benchmark;
   const hasBench = Boolean(bench && bench.totalTrades >= 3);
+  const hasSufficientSample = Boolean(bench && bench.totalTrades >= 20);
 
   let backtestScore = 58; // Neutral fallback when sample size < 3
   let highPfBonus = 0;
@@ -283,11 +321,10 @@ export function computeCompositeOpportunityScore(params: {
 
     if (pf < 1.0) {
       negativeExpectancy = true;
-    } else if (pf > 2.0 && wr >= 35 && bench.totalTrades >= 5) {
+    } else if (pf > 2.0 && wr >= 35 && hasSufficientSample) {
+      // Only statistically meaningful samples (>= 20 trades) may receive high-PF bonus
       const rawBonus = 10 + Math.min(5, (pf - 2.0) * 2.5);
-      const sampleScale =
-        bench.totalTrades >= 20 ? 1.0 : bench.totalTrades >= 10 ? 0.8 : 0.6;
-      highPfBonus = Math.round(rawBonus * sampleScale);
+      highPfBonus = Math.round(rawBonus);
     } else if (pf < 1.2 || wr < 38) {
       mildWeakFactor = 0.9;
     }
@@ -302,7 +339,7 @@ export function computeCompositeOpportunityScore(params: {
 
   let proximityScore: number;
   if (dist <= 0.35) {
-    proximityScore = Math.round(100 - (dist / 0.35) * 5); // 95-100 (🔥 strike zone / direct)
+    proximityScore = Math.round(100 - (dist / 0.35) * 5); // 95-100 (near planned zone, still requires confirmation)
   } else if (dist <= 1.0) {
     proximityScore = Math.round(92 - ((dist - 0.35) / 0.65) * 17); // 75-92
   } else if (dist <= 2.5) {
@@ -326,8 +363,9 @@ export function computeCompositeOpportunityScore(params: {
     );
   } else {
     const adjusted = Math.round(weightedRaw * mildWeakFactor + highPfBonus);
+    // Small samples (< 20 trades) NEVER bypass baseCap or hardMaxCap
     const upperCap =
-      highPfBonus > 0
+      highPfBonus > 0 && hasSufficientSample
         ? (params.hardMaxCap ?? 96)
         : Math.min(params.baseCap ?? 96, params.hardMaxCap ?? 96);
     finalScore = Math.max(30, Math.min(upperCap, adjusted));
@@ -889,7 +927,9 @@ export function buildAddPositionPlan(params: {
       : null;
 
   if (ict) {
-    for (const ob of ict.activeBullishObs) {
+    const { freshBullishObs: addFreshBullObs, freshBullishFvgs: addFreshBullFvgs } =
+      resolveFreshIctZones(ict, Math.max(0, candles.length - 1));
+    for (const ob of addFreshBullObs) {
       const isProximalSteppedOb = steppingFloor !== null && ob.high >= steppingFloor;
       pushCandidate(
         ob.high,
@@ -900,7 +940,7 @@ export function buildAddPositionPlan(params: {
       );
       pushCandidate(ob.midpoint, 'ICT 看涨订单块(OB)中轴', isProximalSteppedOb ? 98 : 90);
     }
-    for (const fvg of ict.activeBullishFvgs) {
+    for (const fvg of addFreshBullFvgs) {
       const isStaleDeepFvg = steppingFloor !== null && fvg.midpoint < steppingFloor;
       pushCandidate(
         fvg.midpoint,
@@ -1329,6 +1369,12 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     nowSec,
   });
 
+  const {
+    freshBullishObs,
+    freshBearishObs,
+    freshBullishFvgs,
+    freshBearishFvgs,
+  } = resolveFreshIctZones(ict, lastIdx);
   const isHighAcceptance = ict.acceptanceState === 'HIGH_ACCEPTANCE';
   const isHighRejection = ict.acceptanceState === 'HIGH_REJECTION';
 
@@ -1380,11 +1426,12 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       if (price >= currentPrice * 0.998 || price <= currentPrice * 0.935) return;
       htfLongAnchors.push({ price: roundPrice(price, precision), shortLabel, basis, weight });
     };
-    for (const fvg of htfIct.activeBullishFvgs) {
+    const htfFreshZones = resolveFreshIctZones(htfIct, Math.max(0, higherTimeframeCandles.length - 1));
+    for (const fvg of htfFreshZones.freshBullishFvgs) {
       pushHtfLong(fvg.midpoint, 'FVG', `${htfTf} 看涨 FVG 缺口回踩位`, 96);
       pushHtfLong(fvg.top, 'FVG上沿', `${htfTf} 看涨 FVG 上沿`, 92);
     }
-    for (const ob of htfIct.activeBullishObs) {
+    for (const ob of htfFreshZones.freshBullishObs) {
       pushHtfLong(ob.high, '多OB', `${htfTf} 看涨订单块(OB)上沿`, 94);
     }
     if (htfIct.dealingRange) {
@@ -1404,10 +1451,10 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       if (price <= currentPrice * 1.002 || price >= currentPrice * 1.065) return;
       htfShortAnchors.push({ price: roundPrice(price, precision), shortLabel, basis, weight });
     };
-    for (const fvg of htfIct.activeBearishFvgs) {
+    for (const fvg of htfFreshZones.freshBearishFvgs) {
       pushHtfShort(fvg.midpoint, '空FVG', `${htfTf} 看跌 FVG 阻力位`, 96);
     }
-    for (const ob of htfIct.activeBearishObs) {
+    for (const ob of htfFreshZones.freshBearishObs) {
       pushHtfShort(ob.low, '空OB', `${htfTf} 看跌订单块(OB)下沿`, 94);
     }
     if (htfIct.dealingRange) {
@@ -1816,7 +1863,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       let exhaustionHit = false;
 
       if (holdingSide === 'LONG') {
-        const nearBearOb = ict.activeBearishObs.find(
+        const nearBearOb = freshBearishObs.find(
           (ob) => ob.low <= currentPrice * 1.012 && ob.high >= currentPrice * 0.985
         );
         const nearVah = Boolean(vpvr && currentPrice >= vpvr.vahPrice * 0.992);
@@ -1846,7 +1893,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
           );
         }
       } else {
-        const nearBullOb = ict.activeBullishObs.find(
+        const nearBullOb = freshBullishObs.find(
           (ob) => ob.high >= currentPrice * 0.988 && ob.low <= currentPrice * 1.015
         );
         const nearVal = Boolean(vpvr && currentPrice <= vpvr.valPrice * 1.008);
@@ -2048,7 +2095,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     : weakBenchmarkDiscount
       ? `⚠ 策略近期实测胜率 ${activeBench!.winRatePct.toFixed(0)}% / PF ${activeBench!.profitFactor.toFixed(2)} 偏低，已纳入回测适配折算`
       : activeBench &&
-          activeBench.totalTrades >= 5 &&
+          activeBench.totalTrades >= 20 &&
           activeBench.profitFactor > 2.0 &&
           activeBench.winRatePct >= 35
         ? `✅ 策略历史回测高度适配（胜率 ${activeBench.winRatePct.toFixed(0)}% · PF ${activeBench.profitFactor.toFixed(2)} · ${activeBench.totalTrades}笔），已给予高 PF 奖励加分`
@@ -2168,9 +2215,9 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       shortScore += activeMode === 'ICT_PRICE_ACTION' ? 14 : 10;
       shortReasons.push(`价格位于区间均衡/溢价区 (${dealingPct.toFixed(0)}%)，拒绝折价区盲目追空`);
     }
-    if (activeMode === 'ICT_PRICE_ACTION' && (ict.activeBearishObs.length > 0 || ict.activeBearishFvgs.length > 0)) {
+    if (activeMode === 'ICT_PRICE_ACTION' && (freshBearishObs.length > 0 || freshBearishFvgs.length > 0)) {
       shortScore += 10;
-      shortReasons.push(`上方存在 ${ict.activeBearishObs.length} 个未消耗空OB / ${ict.activeBearishFvgs.length} 个空FVG 供给区`);
+      shortReasons.push(`上方存在 ${freshBearishObs.length} 个未消耗新鲜空OB / ${freshBearishFvgs.length} 个空FVG 供给区`);
     }
   }
   if (rsiNow !== null && rsiNow >= 46 && rsiNow <= 68 && (maBearish || activeMode === 'ICT_PRICE_ACTION')) {
@@ -2259,9 +2306,9 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       longScore += activeMode === 'ICT_PRICE_ACTION' ? 14 : 8;
       longReasons.push(`价格位于 ICT 折价区 (${ict.dealingRange.currentPricePct.toFixed(0)}%)，低吸盈亏比佳`);
     }
-    if (activeMode === 'ICT_PRICE_ACTION' && (ict.activeBullishObs.length > 0 || ict.activeBullishFvgs.length > 0)) {
+    if (activeMode === 'ICT_PRICE_ACTION' && (freshBullishObs.length > 0 || freshBullishFvgs.length > 0)) {
       longScore += 10;
-      longReasons.push(`下方存在 ${ict.activeBullishObs.length} 个未消耗多OB / ${ict.activeBullishFvgs.length} 个多FVG 需求支撑区`);
+      longReasons.push(`下方存在 ${freshBullishObs.length} 个未消耗新鲜多OB / ${freshBullishFvgs.length} 个多FVG 需求支撑区`);
     }
   }
   if (rsiNow !== null && rsiNow <= 38 && !strongBearTrend) {
@@ -2348,7 +2395,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     const isIntradayFastShortEarly = timeframe === '1m' || timeframe === '5m' || timeframe === '15m';
     const forceReboundShortPullback =
       chaseShortFloorTrap || overlayVerdict.vetoShort || !sniperShortAllowed;
-    const nearestBearOb = ict.activeBearishObs
+    const nearestBearOb = freshBearishObs
       .filter((ob) => ob.low >= currentPrice * 0.995 && ob.low <= currentPrice * 1.04)
       .sort((a, b) => a.low - b.low)[0];
     const reboundAnchorPool = [
@@ -2406,10 +2453,10 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       pushShortTp2Struct(vpvr.valPrice, `VPVR 价值区下沿 VAL (${roundPrice(vpvr.valPrice, precision).toFixed(precision)}) 筹码目标`);
       pushShortTp2Struct(vpvr.pocPrice, `VPVR 最大筹码峰 POC (${roundPrice(vpvr.pocPrice, precision).toFixed(precision)}) 结构目标`);
     }
-    for (const ob of ict.activeBullishObs) {
+    for (const ob of freshBullishObs) {
       pushShortTp2Struct(ob.high, '下方看涨订单块(多OB)结构目标');
     }
-    for (const fvg of ict.activeBullishFvgs) {
+    for (const fvg of freshBullishFvgs) {
       pushShortTp2Struct(fvg.bottom, '下方看涨 FVG 缺口下沿结构目标');
     }
     if (ema200Now !== null && ema200Now < entryPrice * 0.985) {
@@ -2458,10 +2505,10 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         if (buffered > maxShortTp1 || buffered <= targetPrice * 1.002) return;
         shortTp1Candidates.push({ price: buffered, basis });
       };
-      for (const ob of ict.activeBullishObs) {
+      for (const ob of freshBullishObs) {
         pushShortTp1(ob.high, '下方看涨订单块(多OB)上沿前落袋（市场结构 · 止盈 50% 推保本）');
       }
-      for (const fvg of ict.activeBullishFvgs) {
+      for (const fvg of freshBullishFvgs) {
         pushShortTp1(fvg.top, '下方看涨 FVG 缺口前落袋（市场结构 · 止盈 50% 推保本）');
       }
       if (vpvr) {
@@ -2500,8 +2547,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       let shortTier1Note: string | undefined;
       if (shortTp1Rr < 1.15 || shortBlendedRr < 1.5) {
         const higherShortCandidates: Array<{ price: number; basis: string }> = [
-          ...ict.activeBearishObs.map((ob) => ({ price: ob.midpoint, basis: '看跌订单块(OB)中轴反抽空位' })),
-          ...ict.activeBearishFvgs.map((fvg) => ({ price: fvg.top, basis: '看跌 FVG 上沿反抽空位' })),
+          ...freshBearishObs.map((ob) => ({ price: ob.midpoint, basis: '看跌订单块(OB)中轴反抽空位' })),
+          ...freshBearishFvgs.map((fvg) => ({ price: fvg.top, basis: '看跌 FVG 上沿反抽空位' })),
           ...(vpvr ? [{ price: vpvr.pocPrice, basis: 'VPVR 筹码峰 POC 阻力位' }, { price: vpvr.vahPrice, basis: 'VPVR 价值区上沿 VAH 阻力位' }] : []),
           ...(slowNow !== null ? [{ price: slowNow, basis: `${strategyConfig.maType}(${strategyConfig.slowPeriod}) 均线阻力位` }] : []),
           ...(ema200Now !== null ? [{ price: ema200Now, basis: 'EMA(200) 长期趋势阻力位' }] : []),
@@ -2571,14 +2618,19 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         shortEntryMode === 'DIRECT' || currentPrice <= 0
           ? 0
           : (Math.abs(entryPrice - currentPrice) / currentPrice) * 100;
+      const shortStopHuntRisk = Boolean(shortMtfConstraint?.stopHuntRisk);
       const shortComposite = computeCompositeOpportunityScore({
         techScore: Math.min(shortCap, rawClampedShort),
         benchmark: activeBench,
         entryDistancePct: shortEntryDistPct,
         baseCap: shortCap,
+        hardMaxCap: shortStopHuntRisk ? 62 : shortHeadroomPenalty > 0 ? 68 : undefined,
       });
       const clampedScore = shortComposite.score;
       const finalShortReasons = [
+        ...(shortStopHuntRisk
+          ? ['⛔ 扫损风险拦截：上方存在经典扫止损流动性位，当前仅观察，须等扫损后重新收复确认再重新评估']
+          : []),
         ...(overlayVerdict.vetoShort
           ? ['⚠ 衍生品轧空特征：当前负资金费率/空头拥挤，严禁市价追空，仅保留上方阻力反抽限价观察参考']
           : []),
@@ -2649,13 +2701,17 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         symbolName: meta.name,
         timeframe,
         kind: 'SHORT_OPPORTUNITY',
-        actionability: overlayVerdict.pauseShortTermLimits ? 'WATCH_ONLY' : 'ACTIONABLE',
+        actionability:
+          overlayVerdict.pauseShortTermLimits || shortStopHuntRisk
+            ? 'WATCH_ONLY'
+            : 'ACTIONABLE',
         signalDirection: 'SHORT',
-        severity: shortComposite.negativeExpectancy
-          ? 'MEDIUM'
-          : clampedScore >= 78 && !shortMtfConstraint
-            ? 'HIGH'
-            : 'MEDIUM',
+        severity:
+          shortComposite.negativeExpectancy || shortStopHuntRisk
+            ? 'MEDIUM'
+            : clampedScore >= 78 && !shortMtfConstraint
+              ? 'HIGH'
+              : 'MEDIUM',
         score: clampedScore,
         negativeExpectancy: shortComposite.negativeExpectancy,
         scoreBreakdown: shortComposite.breakdown,
@@ -2670,7 +2726,9 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         headline: `${symbol} 反抽阻力区短空观察 · 参考位 ${entryPrice.toFixed(precision)}`,
         summary: `非超卖/非折价区空头共振（50/50 综合盈亏比 ${shortBlendedRr}:1），${stopBasis} ${stopLossPrice.toFixed(precision)}，TP1 ${shortTp1Price.toFixed(precision)} (${shortTp1Rr}R · ${shortTp1Source === 'MARKET_STRUCTURE' ? '结构位' : 'ATR推演'}) / TP2 ${shortTp2Price.toFixed(precision)} (${rr}R · ${shortTp2Source === 'MARKET_STRUCTURE' ? '结构位' : 'ATR推演'})。仅作策略观察参考，严禁无止损重仓扛空。`,
         reasons: finalShortReasons.slice(0, 4),
-        actionLabel: '预填 1x 带止损观察单',
+        actionLabel: shortStopHuntRisk
+          ? '扫损风险 · 仅观察等收复确认'
+          : '预填 1x 带止损观察单',
         tradeSetup: {
           direction: 'SELL',
           entryPrice,
@@ -2743,10 +2801,10 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
     });
   };
 
-  for (const ob of ict.activeBearishObs) {
+  for (const ob of freshBearishObs) {
     pushUnbrokenObstacle(ob.low, '空OB', '上方空头订单块(空OB)下沿前落袋（止盈 50% 推保本）');
   }
-  for (const fvg of ict.activeBearishFvgs) {
+  for (const fvg of freshBearishFvgs) {
     pushUnbrokenObstacle(fvg.bottom, '空FVG', '上方看跌 FVG 缺口前落袋（止盈 50% 推保本）');
   }
   const rangeHighIsPriorResistance = Boolean(
@@ -2852,7 +2910,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         slowNow !== null ? slowNow * 0.996 : 0
       );
 
-      for (const ob of ict.activeBullishObs) {
+      for (const ob of freshBullishObs) {
         const isProximalSteppedOb =
           steppingFloor !== null && ob.high >= steppingFloor && ob.high >= proximalMinPrice;
         pushPullback(
@@ -2886,7 +2944,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         pushPullback(vpvr.pocPrice, 'VPVR 最大筹码峰 POC 回踩位', 91);
       }
 
-      for (const fvg of ict.activeBullishFvgs) {
+      for (const fvg of freshBullishFvgs) {
         const isStaleDeepFvg =
           steppingFloor !== null &&
           fvg.midpoint < Math.max(vpvr!.pocPrice, ema200Now ?? vpvr!.pocPrice) * 0.996;
@@ -2951,7 +3009,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
           nearBullStruct ? 96 : 88
         );
       }
-      for (const ob of ict.activeBullishObs) {
+      for (const ob of freshBullishObs) {
         pushStopLow(ob.low, '看涨订单块(OB)下沿结构止损', 92);
       }
       if (recent18Low !== null) {
@@ -3131,7 +3189,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         basis: `VPVR 价值区上沿 VAH (${roundPrice(vahPrice, precision).toFixed(precision)}) 筹码结构目标`,
       });
     }
-    for (const ob of ict.activeBearishObs) {
+    for (const ob of freshBearishObs) {
       if (ob.low >= minTp2Floor && ob.low <= maxTp2Cap) {
         upperStructuralTargets.push({
           price: ob.low,
@@ -3139,7 +3197,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         });
       }
     }
-    for (const fvg of ict.activeBearishFvgs) {
+    for (const fvg of freshBearishFvgs) {
       if (fvg.bottom >= minTp2Floor && fvg.bottom <= maxTp2Cap) {
         upperStructuralTargets.push({
           price: fvg.bottom,
@@ -3279,7 +3337,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       vahPrice !== null && Math.abs(tp2Price - vahPrice) / Math.max(tp2Price, 1e-8) <= 0.008;
     const hasConfluentBearObNearVah =
       vahPrice !== null &&
-      ict.activeBearishObs.some(
+      freshBearishObs.some(
         (ob) => Math.abs(ob.low - vahPrice) / Math.max(vahPrice, 1e-8) <= 0.01
       );
     let tp2Basis =
@@ -3371,10 +3429,10 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       if (slowNow !== null) {
         pushTier2(slowNow, `${strategyConfig.maType}(${strategyConfig.slowPeriod}) 趋势支撑线`, 90);
       }
-      for (const ob of ict.activeBullishObs) {
+      for (const ob of freshBullishObs) {
         pushTier2(ob.midpoint, '看涨订单块(OB)中轴深接位', 88);
       }
-      for (const fvg of ict.activeBullishFvgs) {
+      for (const fvg of freshBullishFvgs) {
         pushTier2(fvg.bottom, '看涨 FVG 下沿深接位', 84);
       }
       tier2Candidates.sort((a, b) => b.weight - a.weight || b.price - a.price);
@@ -3557,17 +3615,28 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       entryMode === 'DIRECT' || entryMode === 'MOMENTUM_BREAKOUT' || currentPrice <= 0
         ? 0
         : (Math.abs(currentPrice - entryPrice) / currentPrice) * 100;
+    const longStopHuntRisk = Boolean(mtfConstraint?.stopHuntRisk);
     const longComposite = computeCompositeOpportunityScore({
       techScore: preDiscountLongScore,
       benchmark: activeBench,
       entryDistancePct: longEntryDistPct,
       baseCap: effectiveLongScoreCap,
-      hardMaxCap: isBrokenStructureOversoldCatch ? 58 : undefined,
+      hardMaxCap: isBrokenStructureOversoldCatch
+        ? 58
+        : longStopHuntRisk
+          ? 62
+          : headroomBlocked
+            ? 68
+            : undefined,
     });
     const locationAdjustedScore = longComposite.score;
 
-    const finalLongReasons =
-      entryMode === 'MOMENTUM_BREAKOUT' && breakoutContext
+    const stopHuntLongBanner = longStopHuntRisk
+      ? ['⛔ 扫损风险拦截：下方存在经典扫止损流动性位，当前仅观察，须等扫损后重新收复确认再重新评估']
+      : [];
+    const finalLongReasons = [
+      ...stopHuntLongBanner,
+      ...(entryMode === 'MOMENTUM_BREAKOUT' && breakoutContext
         ? [
             `🚀 真突破豁免溢价锁：前12根布林收口蓄力 (${Math.round(breakoutContext.squeezeRatio * 100)}%)，放量 ${breakoutContext.breakoutVolumeRatio.toFixed(1)}x 突破${breakoutContext.necklineBasis} (${breakoutContext.necklinePrice.toFixed(precision)})，偏离仅 ${breakoutContext.distanceFromNecklineAtr.toFixed(2)}×ATR`,
             `窄止损高净空：止损紧贴起爆阳线底部 ${stopLossPrice.toFixed(precision)} · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)`,
@@ -3612,7 +3681,8 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
               `结构防守：${stopBasis}（${stopLossPrice.toFixed(precision)}） · TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)`,
               ...(lowVolumeWarning ? [lowVolumeWarning] : []),
               ...longReasons,
-            ];
+            ]),
+    ];
 
     const defaultCapitalUsd = 1000;
     longCandidate = {
@@ -3694,21 +3764,25 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
       timeframe,
       kind: 'LONG_OPPORTUNITY',
       actionability:
-        isBrokenStructureOversoldCatch || isFarHighAcceptance || overlayVerdict.pauseShortTermLimits
+        isBrokenStructureOversoldCatch ||
+        isFarHighAcceptance ||
+        overlayVerdict.pauseShortTermLimits ||
+        longStopHuntRisk
           ? 'WATCH_ONLY'
           : 'ACTIONABLE',
       signalDirection: 'LONG',
-      severity: longComposite.negativeExpectancy
-        ? 'MEDIUM'
-        : entryMode === 'MOMENTUM_BREAKOUT'
-          ? 'HIGH'
-          : locationAdjustedScore >= 80 && !headroomBlocked && !isBrokenStructureOversoldCatch
+      severity:
+        longComposite.negativeExpectancy || longStopHuntRisk
+          ? 'MEDIUM'
+          : entryMode === 'MOMENTUM_BREAKOUT'
             ? 'HIGH'
-            : entryMode === 'PULLBACK_LIMIT' || mtfConstraint || headroomBlocked
-              ? 'MEDIUM'
-              : locationAdjustedScore >= 76
-                ? 'HIGH'
-                : 'MEDIUM',
+            : locationAdjustedScore >= 80 && !headroomBlocked && !isBrokenStructureOversoldCatch
+              ? 'HIGH'
+              : entryMode === 'PULLBACK_LIMIT' || mtfConstraint || headroomBlocked
+                ? 'MEDIUM'
+                : locationAdjustedScore >= 76
+                  ? 'HIGH'
+                  : 'MEDIUM',
       score: locationAdjustedScore,
       negativeExpectancy: longComposite.negativeExpectancy,
       scoreBreakdown: longComposite.breakdown,
@@ -3751,8 +3825,9 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
                     ? `趋势转多但当前处于溢价高位（不宜追高），已自动将限价买点下移至 ${entryBasis}（${entryPrice.toFixed(precision)}），${stopBasis} ${stopLossPrice.toFixed(precision)}，分批止盈 TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R · 综合 ${blendedRr}R)。`
                     : `多头结构共振（50/50 综合盈亏比 ${blendedRr}:1），${stopBasis} ${stopLossPrice.toFixed(precision)}，TP1 ${tp1Price.toFixed(precision)} (${tp1Rr}R · ${tp1Basis.split('（')[0]}) / TP2 ${tp2Price.toFixed(precision)} (${rr}R)。`,
       reasons: finalLongReasons.slice(0, 4),
-      actionLabel:
-        entryMode === 'MOMENTUM_BREAKOUT'
+      actionLabel: longStopHuntRisk
+        ? '扫损风险 · 仅观察等收复确认'
+        : entryMode === 'MOMENTUM_BREAKOUT'
           ? '🚀 放量突破现价跟进'
           : isBrokenStructureOversoldCatch
             ? '设触价闹钟（勿提前挂单）'
@@ -4182,11 +4257,11 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         });
       } else if (setup.entryMode === 'PULLBACK_LIMIT') {
         items.push({
-          status: distPct <= 0.35 ? 'PASS' : 'WAIT',
-          label: distPct <= 0.35 ? '临近挂单击球区' : '入场位置（防追高）',
+          status: 'WAIT',
+          label: distPct <= 0.35 ? '临近计划区（待确认）' : '入场位置（防追高）',
           detail:
             distPct <= 0.35
-              ? `已回踩至 ${setup.entryPrice.toFixed(precision)} 附近（偏离仅 ${distPct.toFixed(2)}%），可按计划分批挂单`
+              ? `已接近 ${setup.entryPrice.toFixed(precision)}（偏离 ${distPct.toFixed(2)}%），但靠近不等于确认，须等收盘/收复确认后再执行`
               : setup.aggressiveEntryTier
                 ? `稳健档等回踩 ${setup.entryPrice.toFixed(precision)}（-${distPct.toFixed(2)}%）；怕踏空可切换激进顺势档贴 EMA9 (${setup.aggressiveEntryTier.entryPrice.toFixed(precision)}) 浅接`
                 : `现价偏离理想回踩位 ${distPct.toFixed(2)}%，耐心等跌到 ${setup.entryPrice.toFixed(precision)} 再接，不市价追单`,
@@ -4231,6 +4306,12 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         status: 'WARN',
         label: '宏观静默避险',
         detail: `${macroEventLabel || '重大宏观事件'}临近，暂停新挂短线单，防双向扫止损`,
+      });
+    } else if (setup?.mtfConstraint?.stopHuntRisk) {
+      items.push({
+        status: 'WARN',
+        label: `${setup.mtfConstraint.higherTimeframe} 扫损风险（仅观察）`,
+        detail: `存在经典扫止损流动性位，当前仅观察，须等扫损后重新收复确认再重新评估`,
       });
     } else if (setup?.mtfConstraint) {
       items.push({
@@ -4324,8 +4405,11 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         targetEntry && currentPrice > 0
           ? Number(((Math.abs(currentPrice - targetEntry) / currentPrice) * 100).toFixed(2))
           : undefined;
+      // Proximity <= 0.35% is only a proximity cue (never confirmation, never upgrades severity, never fires on WATCH_ONLY / stopHuntRisk)
       const inStrikeZone = Boolean(
         isPullbackEntry &&
+          sig.actionability === 'ACTIONABLE' &&
+          !sig.tradeSetup?.mtfConstraint?.stopHuntRisk &&
           strikeDistPct !== undefined &&
           strikeDistPct <= 0.35 &&
           !equitySession.closed
@@ -4352,10 +4436,7 @@ export function evaluateSymbolRadar(input: EvaluateSymbolRadarInput): SingleSymb
         marketSessionNote: equitySession.note,
         inStrikeZone,
         strikeDistancePct: strikeDistPct,
-        severity:
-          inStrikeZone && sig.severity === 'MEDIUM'
-            ? 'HIGH'
-            : sig.severity,
+        severity: sig.severity,
       };
     });
 
@@ -4464,10 +4545,11 @@ export function buildStrategyChecklistSnapshot(
       label: 'ICT 市场结构',
       detail: `当前结构偏向 ${ict.bias === 'BULLISH' ? '看涨' : ict.bias === 'BEARISH' ? '看跌' : '震荡中性'}`,
     });
+    const noTradeFresh = resolveFreshIctZones(ict, idx);
     checklist.push({
-      status: ict.activeBullishObs.length + ict.activeBullishFvgs.length > 0 ? 'PASS' : 'WAIT',
-      label: '未消耗 OB / FVG 区域',
-      detail: `多头区 ${ict.activeBullishObs.length} OB / ${ict.activeBullishFvgs.length} FVG，空头区 ${ict.activeBearishObs.length} OB / ${ict.activeBearishFvgs.length} FVG`,
+      status: noTradeFresh.freshBullishObs.length + noTradeFresh.freshBullishFvgs.length > 0 ? 'PASS' : 'WAIT',
+      label: '未消耗新鲜 OB / FVG 区域',
+      detail: `多头新鲜区 ${noTradeFresh.freshBullishObs.length} OB / ${noTradeFresh.freshBullishFvgs.length} FVG，空头新鲜区 ${noTradeFresh.freshBearishObs.length} OB / ${noTradeFresh.freshBearishFvgs.length} FVG`,
     });
   } else if (strategyMode === 'ORB_VWAP') {
     checklist.push({

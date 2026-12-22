@@ -326,6 +326,7 @@ describe('Trade Strategy Provenance & Live Symbol/Leverage Safeguards', () => {
         leverage: 3,
         source: 'MANUAL',
         executionMode: 'PAPER',
+        provenanceId: prov.id,
         timestamp: 1_700_003_700,
         notionalUsdt: 540,
         feeUsdt: 0.2,

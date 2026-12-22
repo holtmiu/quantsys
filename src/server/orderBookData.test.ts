@@ -74,3 +74,24 @@ test('fetchLiveOrderBook falls back to OKX public depth when Binance fails', asy
   assert.equal(res.asks[0][0], 46501.2);
   assert.ok(calls.some((c) => c.includes('okx.com')));
 });
+
+test('fetchLiveOrderBook forwards limit=500 for wider structural order book coverage', async () => {
+  const mockFetch = (async (url: string | URL) => {
+    const s = String(url);
+    assert.ok(s.includes('/api/v3/depth?symbol=BTCUSDT&limit=500'), `unexpected url: ${s}`);
+    return new Response(
+      JSON.stringify({
+        lastUpdateId: 12345,
+        bids: [['65000.0', '2.5']],
+        asks: [['65010.0', '3.0']],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const res = await fetchLiveOrderBook('BTC/USDT', 'SPOT', 500, mockFetch, { bypassCache: true });
+  assert.equal(res.supported, true);
+  assert.equal(res.venue, 'BINANCE');
+  assert.equal(res.bids[0][0], 65000);
+});
+

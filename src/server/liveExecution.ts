@@ -26,11 +26,13 @@ import {
   getOrderPlanById,
   getProtectionModuleHealth,
   listOrderPlans,
+  markOrderPlanStoppedOut,
   recordProtectionOutcome,
   resetProtectionModuleHealth,
   saveAllOrderPlans,
   upsertOrderPlan,
 } from './orderPlanStore.ts';
+export { markOrderPlanStoppedOut };
 import type {
   ExchangeId,
   ExecutionMode,
@@ -123,6 +125,11 @@ export interface ExecuteLiveOrderParams {
   splitReason?: string;
   planTotalRiskUsd?: number;
   planTotalQuantity?: number;
+  /** Optional signal/idea metadata for backend stop-loss re-entry protection */
+  signalId?: string;
+  signalTimestamp?: number;
+  ideaKey?: string;
+  riskBudgetReverified?: boolean;
   allowUnprotectedOpen?: boolean;
   /** Optional custom file path for order plan & idempotency persistence (for isolated tests) */
   planStorePath?: string;
@@ -1842,6 +1849,7 @@ export async function fetchVenueSymbolTrades(params: {
   priceMapOverride?: Map<string, number>;
   transfersOverride?: PositionTransferEvent[];
   bypassCache?: boolean;
+  planStorePath?: string;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
 }): Promise<SymbolTradeHistoryPayload> {
@@ -1969,6 +1977,8 @@ export async function fetchVenueSymbolTrades(params: {
           const side: OrderSide = rawSide === 'SELL' || row.buyer === false ? 'SELL' : 'BUY';
           mergedRawFills.push({
             id: `bn-fut-${nativeFuturesPair}-${String(row.id ?? tsSec)}`,
+            tradeId: row.id !== undefined ? String(row.id) : undefined,
+            exchangeOrderId: row.orderId !== undefined ? String(row.orderId) : undefined,
             symbol: params.symbol,
             nativeSymbol: nativeFuturesPair,
             venueId: 'binance',
@@ -2013,6 +2023,16 @@ export async function fetchVenueSymbolTrades(params: {
         costSource: computed.avgCostPrice !== null ? 'EXCHANGE_TRADES' : 'UNAVAILABLE',
         message: `已同步 ${computed.fills.length} 笔币安 U本位合约逐笔成交 (${matchedNativePair})`,
       };
+      if (fetchImpl === fetch || params.planStorePath !== undefined) {
+        try {
+          reconcileConfirmedStopLossFills({
+            fills: computed.fills,
+            planStorePath: params.planStorePath,
+          });
+        } catch {
+          // Non-blocking SL reconciliation
+        }
+      }
       if (useCache) {
         binanceTradeHistoryCache.set(cacheKey, { expiresAt: nowMs + 45_000, payload });
       }
@@ -2035,6 +2055,7 @@ export async function fetchVenueSymbolTrades(params: {
 
   interface BinanceMyTradeRow {
     id?: number | string;
+    orderId?: number | string;
     symbol?: string;
     price?: string;
     qty?: string;
@@ -2081,6 +2102,8 @@ export async function fetchVenueSymbolTrades(params: {
         }
         mergedRawFills.push({
           id: `bn-${pair}-${String(row.id ?? tsSec)}`,
+          tradeId: row.id !== undefined ? String(row.id) : undefined,
+          exchangeOrderId: row.orderId !== undefined ? String(row.orderId) : undefined,
           symbol: params.symbol,
           nativeSymbol: pair,
           venueId: 'binance',
@@ -2274,6 +2297,17 @@ export async function fetchVenueSymbolTrades(params: {
     costSource: computed.avgCostPrice !== null ? 'EXCHANGE_TRADES' : 'UNAVAILABLE',
     message: `已同步 ${computed.fills.length} 笔币安历史成交 (${matchedNativePair}${convertFillCount > 0 ? ` · 含 ${convertFillCount} 笔闪兑` : ''})`,
   };
+
+  if (fetchImpl === fetch || params.planStorePath !== undefined) {
+    try {
+      reconcileConfirmedStopLossFills({
+        fills: computed.fills,
+        planStorePath: params.planStorePath,
+      });
+    } catch {
+      // Non-blocking SL reconciliation
+    }
+  }
 
   if (useCache) {
     binanceTradeHistoryCache.set(cacheKey, { expiresAt: nowMs + 45_000, payload });
@@ -3413,6 +3447,13 @@ export async function fetchLiveAccountSnapshot(
       reconciliationDiffs = reconciled.diffs;
       if (venuePlans.length > 0 && fetchImpl === fetch) {
         saveAllOrderPlans([...reconciled.updatedPlans, ...otherPlans]);
+        for (const ev of reconciled.stoppedOutEvents) {
+          markOrderPlanStoppedOut({
+            planId: ev.planId,
+            stoppedOutAt: ev.stoppedOutAt,
+            note: `实盘快照对账确认止损单 #${ev.matchedOrderId} 成交离场，同一思路须新信号并复核风险预算方可重开`,
+          });
+        }
       }
     } catch {
       // Non-blocking plan reconciliation
@@ -3448,6 +3489,302 @@ export async function fetchLiveAccountSnapshot(
     conditionalOrdersSynced: venueId === 'binance' ? openOrdersSynced : undefined,
     reconciliationDiffs,
     message: testRes.message,
+  };
+}
+
+// ============================================================================
+// Server-Side Authoritative Plan Risk & Stop-Loss Re-Entry Guards
+// ============================================================================
+
+/**
+ * Reconciles confirmed exchange fills against persisted OrderPlanRecord STOP_LOSS legs
+ * strictly by real SL order ID (`algoId === exchangeOrderId` or `clientAlgoId === clientOrderId`)
+ * plus matching closing side. NEVER attributes a stop-loss solely by symbol or price.
+ * Calls `markOrderPlanStoppedOut` so subsequent re-entry on the same plan/idea is blocked
+ * until a new confirmed signal and fresh risk-budget reverification are provided.
+ */
+export function reconcileConfirmedStopLossFills(params: {
+  fills: Array<{
+    exchangeOrderId?: string;
+    clientOrderId?: string;
+    tradeId?: string;
+    symbol?: string;
+    side?: OrderSide;
+    price?: number;
+    timestamp?: number;
+  }>;
+  planStorePath?: string;
+}): { stoppedOutPlanIds: string[]; updatedPlans: OrderPlanRecord[] } {
+  const fills = params.fills ?? [];
+  if (fills.length === 0) {
+    return { stoppedOutPlanIds: [], updatedPlans: [] };
+  }
+
+  const fillByOrderId = new Map<
+    string,
+    { exchangeOrderId?: string; clientOrderId?: string; tradeId?: string; side?: OrderSide; price?: number; timestamp?: number }
+  >();
+  for (const f of fills) {
+    if (f.exchangeOrderId) fillByOrderId.set(f.exchangeOrderId, f);
+    if (f.clientOrderId) fillByOrderId.set(f.clientOrderId, f);
+  }
+  if (fillByOrderId.size === 0) {
+    return { stoppedOutPlanIds: [], updatedPlans: [] };
+  }
+
+  const plans = listOrderPlans(params.planStorePath);
+  const stoppedOutPlanIds: string[] = [];
+  const updatedPlans: OrderPlanRecord[] = [];
+
+  for (const plan of plans) {
+    if (plan.exitReason === 'STOP_LOSS' && typeof plan.stoppedOutAt === 'number' && plan.stoppedOutAt > 0) {
+      continue;
+    }
+    const expectedCloseSide: OrderSide = plan.direction === 'SHORT' ? 'BUY' : 'SELL';
+    let matchedSlFill:
+      | { exchangeOrderId?: string; clientOrderId?: string; tradeId?: string; side?: OrderSide; price?: number; timestamp?: number }
+      | undefined;
+    let matchedSlOrderId = '';
+
+    for (const pLeg of plan.protectiveLegs) {
+      if (pLeg.kind !== 'STOP_LOSS') continue;
+      const hit =
+        (pLeg.algoId ? fillByOrderId.get(pLeg.algoId) : undefined) ??
+        (pLeg.clientAlgoId ? fillByOrderId.get(pLeg.clientAlgoId) : undefined);
+      if (!hit) continue;
+      if (hit.side && hit.side !== expectedCloseSide) continue;
+      matchedSlFill = hit;
+      matchedSlOrderId = hit.exchangeOrderId ?? hit.clientOrderId ?? pLeg.algoId ?? pLeg.clientAlgoId;
+      break;
+    }
+
+    if (!matchedSlFill) continue;
+    const rawTs = matchedSlFill.timestamp ?? Math.floor(Date.now() / 1000);
+    const stoppedOutAt = rawTs > 1e12 ? Math.floor(rawTs / 1000) : Math.floor(rawTs);
+    const updated = markOrderPlanStoppedOut({
+      planId: plan.planId,
+      stoppedOutAt,
+      note: `成交对账确认止损单 #${matchedSlOrderId}${matchedSlFill.tradeId ? ` (trade ${matchedSlFill.tradeId})` : ''} 成交离场，同一思路须新信号并复核风险预算方可重开`,
+      planStorePath: params.planStorePath,
+    });
+    if (updated) {
+      stoppedOutPlanIds.push(plan.planId);
+      updatedPlans.push(updated);
+    }
+  }
+
+  return { stoppedOutPlanIds, updatedPlans };
+}
+
+export function computeAuthoritativePlanTotalRiskUsd(params: {
+  isOpeningOrder: boolean;
+  effectivePlanId: string;
+  clientOrderId: string;
+  finalQty: number;
+  entryPrice: number;
+  stopLossPrice?: number;
+  contractMultiplier: number;
+  planTotalQuantity?: number;
+  clientPlanTotalRiskUsd?: number;
+  existingPlan: OrderPlanRecord | null;
+  openOrders?: OrderRecord[];
+}): number | undefined {
+  if (!params.isOpeningOrder) return undefined;
+  const effectiveSl =
+    typeof params.stopLossPrice === 'number' &&
+    Number.isFinite(params.stopLossPrice) &&
+    params.stopLossPrice > 0
+      ? params.stopLossPrice
+      : params.existingPlan?.plannedStopLoss;
+  if (
+    typeof effectiveSl !== 'number' ||
+    !Number.isFinite(effectiveSl) ||
+    effectiveSl <= 0 ||
+    !Number.isFinite(params.entryPrice) ||
+    params.entryPrice <= 0 ||
+    !Number.isFinite(params.finalQty) ||
+    params.finalQty <= 0
+  ) {
+    return undefined;
+  }
+
+  const mult =
+    Number.isFinite(params.contractMultiplier) && params.contractMultiplier > 0
+      ? params.contractMultiplier
+      : 1;
+  const unitRiskUsd = Math.abs(params.entryPrice - effectiveSl) * mult;
+  const currentLegRiskUsd = unitRiskUsd * params.finalQty;
+
+  const declaredTotalQty = Math.max(
+    params.finalQty,
+    typeof params.planTotalQuantity === 'number' &&
+      Number.isFinite(params.planTotalQuantity) &&
+      params.planTotalQuantity > 0
+      ? params.planTotalQuantity
+      : 0,
+    params.existingPlan?.totalTargetQuantity ?? 0
+  );
+  const declaredPlanRiskUsd = unitRiskUsd * declaredTotalQty;
+
+  // Sum all active/filled sibling legs already persisted on the same planId (excluding same-clientOrderId retries)
+  const seenClientIds = new Set<string>([params.clientOrderId]);
+  const seenExchangeIds = new Set<string>();
+  let siblingPersistedRiskUsd = 0;
+  if (params.existingPlan) {
+    for (const leg of params.existingPlan.entryLegs) {
+      if (leg.clientOrderId === params.clientOrderId) continue;
+      if (leg.status === 'CANCELED' || leg.status === 'REJECTED') continue;
+      seenClientIds.add(leg.clientOrderId);
+      if (leg.exchangeOrderId) seenExchangeIds.add(leg.exchangeOrderId);
+      const legPx =
+        Number.isFinite(leg.price) && leg.price > 0
+          ? leg.price
+          : params.existingPlan.plannedEntryPrice;
+      const legQty = Math.max(leg.quantity || 0, leg.executedQty || 0);
+      if (legQty > 0 && Number.isFinite(legPx) && legPx > 0) {
+        siblingPersistedRiskUsd += Math.abs(legPx - effectiveSl) * legQty * mult;
+      }
+    }
+  }
+
+  // Also include any open sibling orders in riskContext.openOrders sharing the same planId
+  let siblingOpenOrdersRiskUsd = 0;
+  for (const o of params.openOrders ?? []) {
+    if (o.status !== 'OPEN' || o.planId !== params.effectivePlanId) continue;
+    const oIsReducing =
+      o.marketType === 'FUTURES'
+        ? Boolean(
+            o.reduceOnly ||
+              o.futuresAction === 'CLOSE_LONG' ||
+              o.futuresAction === 'CLOSE_SHORT'
+          )
+        : o.side === 'SELL';
+    if (oIsReducing) continue;
+    if (o.clientOrderId && seenClientIds.has(o.clientOrderId)) continue;
+    if (o.exchangeOrderId && seenExchangeIds.has(o.exchangeOrderId)) continue;
+    if (o.clientOrderId) seenClientIds.add(o.clientOrderId);
+    if (o.exchangeOrderId) seenExchangeIds.add(o.exchangeOrderId);
+    const oSl =
+      typeof o.stopLossPrice === 'number' &&
+      Number.isFinite(o.stopLossPrice) &&
+      o.stopLossPrice > 0
+        ? o.stopLossPrice
+        : effectiveSl;
+    const oMult =
+      typeof o.contractMultiplier === 'number' &&
+      Number.isFinite(o.contractMultiplier) &&
+      o.contractMultiplier > 0
+        ? o.contractMultiplier
+        : mult;
+    if (o.quantity > 0 && Number.isFinite(o.price) && o.price > 0) {
+      siblingOpenOrdersRiskUsd += Math.abs(o.price - oSl) * o.quantity * oMult;
+    }
+  }
+
+  const accumulatedLegsRiskUsd =
+    siblingPersistedRiskUsd + siblingOpenOrdersRiskUsd + currentLegRiskUsd;
+  const existingPlanRiskUsd =
+    typeof params.existingPlan?.plannedRiskUsd === 'number' &&
+    Number.isFinite(params.existingPlan.plannedRiskUsd) &&
+    params.existingPlan.plannedRiskUsd > 0
+      ? params.existingPlan.plannedRiskUsd
+      : 0;
+  const clientRiskUsd =
+    typeof params.clientPlanTotalRiskUsd === 'number' &&
+    Number.isFinite(params.clientPlanTotalRiskUsd) &&
+    params.clientPlanTotalRiskUsd > 0
+      ? params.clientPlanTotalRiskUsd
+      : 0;
+
+  return Number(
+    Math.max(
+      currentLegRiskUsd,
+      declaredPlanRiskUsd,
+      accumulatedLegsRiskUsd,
+      existingPlanRiskUsd,
+      clientRiskUsd
+    ).toFixed(4)
+  );
+}
+
+export interface StopLossReentryGuardResult {
+  allowed: boolean;
+  code?: 'STOP_LOSS_REENTRY_BLOCKED';
+  stoppedPlanId?: string;
+  reason?: string;
+}
+
+export function checkStopLossReentryGuard(params: {
+  isOpeningOrder: boolean;
+  source: ExecuteLiveOrderParams['source'];
+  venueId: ExchangeId;
+  symbol: SymbolId;
+  marketType: MarketType;
+  direction: 'LONG' | 'SHORT' | null;
+  effectivePlanId: string;
+  ideaKey?: string;
+  signalId?: string;
+  signalTimestamp?: number;
+  riskBudgetReverified?: boolean;
+  existingPlans: OrderPlanRecord[];
+}): StopLossReentryGuardResult {
+  if (!params.isOpeningOrder || !params.direction || params.source === 'KILL_SWITCH') {
+    return { allowed: true };
+  }
+
+  const stoppedPlans = params.existingPlans
+    .filter(
+      (p) =>
+        p.exitReason === 'STOP_LOSS' ||
+        (typeof p.stoppedOutAt === 'number' && Number.isFinite(p.stoppedOutAt) && p.stoppedOutAt > 0)
+    )
+    .sort((a, b) => (b.stoppedOutAt ?? b.updatedAt) - (a.stoppedOutAt ?? a.updatedAt));
+
+  const matchedStopped = stoppedPlans.find((p) => {
+    if (p.planId === params.effectivePlanId) return true;
+    if (params.ideaKey && p.ideaKey && p.ideaKey === params.ideaKey) return true;
+    return (
+      p.venueId === params.venueId &&
+      p.symbol === params.symbol &&
+      p.marketType === params.marketType &&
+      p.direction === params.direction
+    );
+  });
+
+  if (!matchedStopped) return { allowed: true };
+
+  const stoppedAtSec = matchedStopped.stoppedOutAt ?? matchedStopped.updatedAt;
+  if (matchedStopped.planId === params.effectivePlanId) {
+    return {
+      allowed: false,
+      code: 'STOP_LOSS_REENTRY_BLOCKED',
+      stoppedPlanId: matchedStopped.planId,
+      reason: `计划 ${matchedStopped.planId} 已止损离场，禁止复用同一计划直接重开；须生成新计划、确认止损后的全新信号并完成风险预算复核。`,
+    };
+  }
+
+  const cleanSignalId = typeof params.signalId === 'string' ? params.signalId.trim() : '';
+  const hasNewSignal =
+    cleanSignalId.length > 0 &&
+    cleanSignalId !== (matchedStopped.signalId ?? '').trim() &&
+    typeof params.signalTimestamp === 'number' &&
+    Number.isFinite(params.signalTimestamp) &&
+    params.signalTimestamp > stoppedAtSec;
+  const hasRiskReverified = params.riskBudgetReverified === true;
+
+  if (hasNewSignal && hasRiskReverified) {
+    return { allowed: true };
+  }
+
+  const missingParts: string[] = [];
+  if (!hasNewSignal) missingParts.push('止损后的全新确认信号（新 signalId 且 signalTimestamp > 止损时刻）');
+  if (!hasRiskReverified) missingParts.push('最新风险预算复核确认（riskBudgetReverified）');
+
+  return {
+    allowed: false,
+    code: 'STOP_LOSS_REENTRY_BLOCKED',
+    stoppedPlanId: matchedStopped.planId,
+    reason: `止损后禁止直接重开同一思路（原计划 ${matchedStopped.planId} 已止损离场）：缺少${missingParts.join('及')}。保护/减仓/平仓不受此限制。`,
   };
 }
 
@@ -3592,7 +3929,73 @@ async function executeUnifiedOrderCore(
     }
   }
 
-  // 1. Always enforce server-side pre-trade risk validation
+  const isOpeningOrder = Boolean(openingDir) && !effectiveReduceOnly;
+  const shouldConsultPlanStore =
+    params.executionMode === 'LIVE' ||
+    params.planStorePath !== undefined ||
+    (typeof params.planId === 'string' && params.planId.trim().length > 0) ||
+    Boolean(params.ideaKey) ||
+    Boolean(params.signalId);
+  const existingPlanForRisk = shouldConsultPlanStore
+    ? getOrderPlanById(effectivePlanId, params.planStorePath)
+    : null;
+  const existingPlansForGuard =
+    isOpeningOrder && shouldConsultPlanStore
+      ? listOrderPlans(params.planStorePath)
+      : [];
+
+  // 0b. Backend stop-loss re-entry guard (opening orders only; protective/reduce/close orders unaffected)
+  const reentryGuard = checkStopLossReentryGuard({
+    isOpeningOrder,
+    source: params.source,
+    venueId: params.venueId,
+    symbol: params.symbol,
+    marketType: effectiveMarketType,
+    direction: openingDir,
+    effectivePlanId,
+    ideaKey: params.ideaKey,
+    signalId: params.signalId,
+    signalTimestamp: params.signalTimestamp,
+    riskBudgetReverified: params.riskBudgetReverified,
+    existingPlans: existingPlansForGuard,
+  });
+  if (!reentryGuard.allowed) {
+    return {
+      approved: false,
+      executed: false,
+      executionChannel: params.executionMode === 'LIVE' ? 'TESTNET_API' : 'PAPER_SIM',
+      clientOrderId,
+      planId: effectivePlanId,
+      nativeSymbol: normalized.nativeSymbol,
+      normalizedQty: finalQty,
+      filledPrice: params.price,
+      fee: 0,
+      status: 'REJECTED',
+      rejectCode: reentryGuard.code ?? 'STOP_LOSS_REENTRY_BLOCKED',
+      marketType: effectiveMarketType,
+      futuresAction: effectiveFuturesAction,
+      leverage: effectiveLeverage,
+      message: reentryGuard.reason ?? '止损后禁止直接重开同一思路，须新信号并复核风险预算。',
+    };
+  }
+
+  // 1. Independently recompute authoritative full-plan risk on the server (missing/spoofed/retried values cannot bypass)
+  const authoritativePlanTotalRiskUsd = computeAuthoritativePlanTotalRiskUsd({
+    isOpeningOrder,
+    effectivePlanId,
+    clientOrderId,
+    finalQty,
+    entryPrice: params.price,
+    stopLossPrice: safeSl,
+    contractMultiplier: meta.contractMultiplier,
+    planTotalQuantity: params.planTotalQuantity,
+    clientPlanTotalRiskUsd: params.planTotalRiskUsd,
+    existingPlan: existingPlanForRisk,
+    openOrders: params.riskContext.openOrders,
+  });
+  const effectiveSlForRisk = safeSl ?? existingPlanForRisk?.plannedStopLoss;
+
+  // Always enforce server-side pre-trade risk validation with authoritative planTotalRiskUsd
   const riskCheck = validateOrderRisk({
     order: {
       symbol: params.symbol,
@@ -3607,7 +4010,13 @@ async function executeUnifiedOrderCore(
       reduceOnly: effectiveReduceOnly,
       marginMode: effectiveMarginMode,
       takeProfitPrice: safeTp,
-      stopLossPrice: safeSl,
+      stopLossPrice: effectiveSlForRisk,
+      planId: effectivePlanId,
+      splitIndex: params.splitIndex,
+      splitTotal: params.splitTotal,
+      planTotalQuantity: params.planTotalQuantity,
+      planTotalRiskUsd: authoritativePlanTotalRiskUsd,
+      contractMultiplier: meta.contractMultiplier,
       executionMode: params.executionMode,
       source: params.source,
     },
@@ -3625,6 +4034,7 @@ async function executeUnifiedOrderCore(
       executed: false,
       executionChannel: params.executionMode === 'LIVE' ? 'TESTNET_API' : 'PAPER_SIM',
       clientOrderId,
+      planId: effectivePlanId,
       nativeSymbol: normalized.nativeSymbol,
       normalizedQty: finalQty,
       filledPrice: params.price,
@@ -3681,11 +4091,73 @@ async function executeUnifiedOrderCore(
         : isPendingLimit
           ? '[模拟限价挂单]'
           : '[模拟撮合]';
+    let persistedPaperPlan: OrderPlanRecord | undefined;
+    if (isOpeningOrder && shouldConsultPlanStore) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const paperLeg: OrderPlanEntryLeg = {
+        legIndex: Math.max(0, (params.splitIndex ?? 1) - 1),
+        clientOrderId,
+        splitIndex: params.splitIndex,
+        splitTotal: params.splitTotal,
+        quantity: finalQty,
+        executedQty: isPendingLimit ? 0 : finalQty,
+        price: params.price,
+        status: isPendingLimit ? 'OPEN' : 'FILLED',
+        updatedAt: nowSec,
+      };
+      const combinedPaperLegs = existingPlanForRisk
+        ? [...existingPlanForRisk.entryLegs.filter((l) => l.clientOrderId !== clientOrderId), paperLeg]
+        : [paperLeg];
+      const computedPaperLifecycle = computeOrderPlanLifecycle({
+        entryLegs: combinedPaperLegs,
+        protectiveLegs: existingPlanForRisk?.protectiveLegs ?? [],
+        plannedStopLoss: effectiveSlForRisk,
+        plannedTakeProfit: safeTp ?? existingPlanForRisk?.plannedTakeProfit,
+      });
+      persistedPaperPlan = upsertOrderPlan(
+        {
+          planId: effectivePlanId,
+          symbol: params.symbol,
+          nativeSymbol: normalized.nativeSymbol,
+          venueId: params.venueId,
+          executionMode: params.executionMode,
+          marketType: effectiveMarketType,
+          direction: openingDir ?? (effectiveSide === 'BUY' ? 'LONG' : 'SHORT'),
+          leverage: effectiveLeverage,
+          totalTargetQuantity: Math.max(
+            params.planTotalQuantity ?? 0,
+            existingPlanForRisk?.totalTargetQuantity ?? 0,
+            combinedPaperLegs.reduce((s, l) => s + l.quantity, 0)
+          ),
+          filledQuantity: computedPaperLifecycle.filledQuantity,
+          protectedSlQuantity: computedPaperLifecycle.protectedSlQuantity,
+          protectedTpQuantity: computedPaperLifecycle.protectedTpQuantity,
+          protectionCoveragePct: computedPaperLifecycle.protectionCoveragePct,
+          plannedEntryPrice: existingPlanForRisk?.plannedEntryPrice ?? params.price,
+          plannedStopLoss: effectiveSlForRisk,
+          plannedTakeProfit: safeTp ?? existingPlanForRisk?.plannedTakeProfit,
+          plannedRiskUsd: authoritativePlanTotalRiskUsd ?? existingPlanForRisk?.plannedRiskUsd,
+          splitReason: params.splitReason ?? existingPlanForRisk?.splitReason,
+          signalId: params.signalId ?? existingPlanForRisk?.signalId,
+          signalTimestamp: params.signalTimestamp ?? existingPlanForRisk?.signalTimestamp,
+          ideaKey: params.ideaKey ?? existingPlanForRisk?.ideaKey,
+          lifecycleState: computedPaperLifecycle.lifecycleState,
+          entryLegs: combinedPaperLegs,
+          protectiveLegs: existingPlanForRisk?.protectiveLegs ?? [],
+          createdAt: existingPlanForRisk?.createdAt ?? nowSec,
+          updatedAt: nowSec,
+        },
+        params.planStorePath
+      );
+    }
+
     return {
       approved: true,
       executed: true,
       executionChannel: 'PAPER_SIM',
       clientOrderId,
+      planId: persistedPaperPlan?.planId ?? (params.planId ? effectivePlanId : undefined),
+      orderPlan: persistedPaperPlan,
       nativeSymbol: normalized.nativeSymbol,
       normalizedQty: finalQty,
       filledPrice: params.price,
@@ -4373,6 +4845,7 @@ async function executeUnifiedOrderCore(
                 }`
               );
               return {
+                id: clientAlgoId,
                 kind: legKind,
                 orderType: kind,
                 clientAlgoId,
@@ -4396,11 +4869,13 @@ async function executeUnifiedOrderCore(
             );
             const algoStatus = String(algoRes.data.algoStatus ?? algoRes.data.status ?? 'NEW').toUpperCase();
             recordProtectionOutcome({ ok: true });
+            const resolvedClientAlgoId = String(algoRes.data.clientAlgoId ?? clientAlgoId);
             return {
+              id: confirmedAlgoId || resolvedClientAlgoId,
               kind: legKind,
               orderType: kind,
               algoId: confirmedAlgoId || undefined,
-              clientAlgoId: String(algoRes.data.clientAlgoId ?? clientAlgoId),
+              clientAlgoId: resolvedClientAlgoId,
               triggerPrice: Number(alignedTriggerPrice),
               quantity: hasProtectiveQty ? Number(alignedProtectiveQty) : undefined,
               closePosition: !hasProtectiveQty,
@@ -4486,11 +4961,14 @@ async function executeUnifiedOrderCore(
             protectedSlQuantity: computedLifecycle.protectedSlQuantity,
             protectedTpQuantity: computedLifecycle.protectedTpQuantity,
             protectionCoveragePct: computedLifecycle.protectionCoveragePct,
-            plannedEntryPrice: params.price,
-            plannedStopLoss: safeSl,
-            plannedTakeProfit: safeTp,
-            plannedRiskUsd: params.planTotalRiskUsd,
-            splitReason: params.splitReason,
+            plannedEntryPrice: existingPlan?.plannedEntryPrice ?? params.price,
+            plannedStopLoss: effectiveSlForRisk,
+            plannedTakeProfit: safeTp ?? existingPlan?.plannedTakeProfit,
+            plannedRiskUsd: authoritativePlanTotalRiskUsd ?? params.planTotalRiskUsd ?? existingPlan?.plannedRiskUsd,
+            splitReason: params.splitReason ?? existingPlan?.splitReason,
+            signalId: params.signalId ?? existingPlan?.signalId,
+            signalTimestamp: params.signalTimestamp ?? existingPlan?.signalTimestamp,
+            ideaKey: params.ideaKey ?? existingPlan?.ideaKey,
             lifecycleState: computedLifecycle.lifecycleState,
             entryLegs: combinedEntryLegs,
             protectiveLegs: combinedProtectiveLegs,
@@ -5705,6 +6183,7 @@ export async function submitStandaloneProtectiveTpSl(
       });
       warnings.push(`${kind === 'STOP_MARKET' ? '止损单' : '止盈单'}失败：${errMsg}`);
       return {
+        id: clientAlgoId,
         kind: legKind,
         orderType: kind,
         clientAlgoId,
@@ -5726,11 +6205,13 @@ export async function submitStandaloneProtectiveTpSl(
     const confirmedId = String(res.data.algoId ?? res.data.strategyId ?? res.data.orderId ?? '');
     const algoStatus = String(res.data.algoStatus ?? res.data.status ?? 'NEW').toUpperCase();
     recordProtectionOutcome({ ok: true });
+    const resolvedClientAlgoId = String(res.data.clientAlgoId ?? clientAlgoId);
     return {
+      id: confirmedId || resolvedClientAlgoId,
       kind: legKind,
       orderType: kind,
       algoId: confirmedId || undefined,
-      clientAlgoId: String(res.data.clientAlgoId ?? clientAlgoId),
+      clientAlgoId: resolvedClientAlgoId,
       triggerPrice: Number(alignedTriggerPrice),
       quantity: useClosePos ? undefined : Number(alignedQty),
       closePosition: useClosePos,
